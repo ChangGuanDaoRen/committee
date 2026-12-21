@@ -30,6 +30,13 @@ import { EVENT_TYPES, PRINCIPAL_KINDS, ROLE_SCOPES } from './domain/events.mjs';
 import { ACTION_CATALOG_VERSION, ALL_ACTIONS, SYSTEM_GUARDED_ACTIONS } from './authorization/action-catalog.mjs';
 import { POLICY_VERSION } from './authorization/policy-evaluator.mjs';
 import { TOOL_REGISTRY_VERSION } from './gateway/tool-registry.mjs';
+import { openRunStore } from './runtime/run-store.mjs';
+import { createAdapterRegistry } from './runtime/adapter-registry.mjs';
+import { createRuntimeService } from './runtime/runtime-service.mjs';
+import { createFakeRuntimeAdapter } from './runtime/adapters/fake-runtime-adapter.mjs';
+import { RUNTIME_POLICY_VERSION } from './runtime/runtime-policy-gate.mjs';
+import { RUN_DB_SCHEMA_VERSION, RUN_EVENT_SCHEMA_VERSION, RUN_EVENT_TYPES } from './runtime/run-store-schema.mjs';
+import { RuntimeError, RUNTIME_ERROR } from './runtime/contracts.mjs';
 
 export const MODES = Object.freeze({
   PRODUCTION_LOCKED: 'production_locked',
@@ -50,6 +57,7 @@ export const MODES = Object.freeze({
 export function openCommittee({
   file, journalFile = null, mode = MODES.PRODUCTION_LOCKED,
   authenticator = null, approvalProvider = null, now = () => Date.now(), busyTimeoutMs = 5000,
+  runtimeFile: runtimeFileOption = null, artifactDir: artifactDirOption = null,
 } = {}) {
   if (typeof file !== 'string' || file === '') {
     throw new OrgDomainError(ORG_ERROR.INVALID_INPUT, 'file 必填');
@@ -121,6 +129,34 @@ export function openCommittee({
     assertContext: boundAssertContext,
   });
 
+  // ---- Runtime 事实域（独立数据库，与 org.db / tool-journal.db 分离）----
+  const runtimeFile = runtimeFileOption ?? path.join(path.dirname(file), 'runtime.db');
+  const artifactDir = artifactDirOption ?? path.join(path.dirname(file), 'artifacts');
+  const runStore = openRunStore({ file: runtimeFile, busyTimeoutMs });
+  const adapterRegistry = createAdapterRegistry({ allowTestAdapters: mode === MODES.TEST_ONLY });
+
+  // 测试模式默认注册 Fake Adapter（作为合同参考实现）
+  if (mode === MODES.TEST_ONLY) {
+    const fake = createFakeRuntimeAdapter({ now });
+    adapterRegistry.register({
+      adapter: fake,
+      manifest: fake.describeCapabilities(),
+      enabled: true,
+      testOnly: true,
+      identity: { adapterId: 'fake', identityKind: 'synthetic' },
+    });
+  }
+
+  const runtime = createRuntimeService({
+    runStore,
+    registry: adapterRegistry,
+    orgStore: store,
+    assertContext: boundAssertContext,
+    mode,
+    now,
+    artifactDir,
+  });
+
   const effectiveApprovalProvider = approvalProvider
     ?? (mode === MODES.TEST_ONLY
       ? createTestApprovalProvider({ service: approvals })
@@ -184,16 +220,29 @@ export function openCommittee({
       policyVersion: POLICY_VERSION,
       toolRegistryVersion: TOOL_REGISTRY_VERSION,
       streamId: STREAM_ID,
+      runDbSchemaVersion: RUN_DB_SCHEMA_VERSION,
+      runEventSchemaVersion: RUN_EVENT_SCHEMA_VERSION,
+      runtimePolicyVersion: RUNTIME_POLICY_VERSION,
     }),
     authenticator: effectiveAuthenticator,
     approvalProvider: effectiveApprovalProvider,
     commands,
     queries,
     gateway,
+    runtime,
+    runtimeAdapters: Object.freeze({
+      list: () => adapterRegistry.list().map((r) => ({
+        adapterId: r.adapterId, adapterVersion: r.adapterVersion,
+        enabled: r.enabled, testOnly: r.testOnly,
+        capabilities: r.manifest.capabilities,
+      })),
+    }),
     bootstrap,
     // journal / approvals 是运行期基础设施，只读能力通过 queries 暴露；
     // 不把可写对象直接交给调用方。
     close() {
+      try { adapterRegistry.close(); } catch { /* 已关闭 */ }
+      try { runStore.close(); } catch { /* 已关闭 */ }
       try { journal.close(); } catch { /* 已关闭 */ }
       try { store.close(); } catch { /* 已关闭 */ }
     },
@@ -213,6 +262,9 @@ export function openCommittee({
       inspectOrg: (f) => inspectOrgStore(f),
       journal,
       approvals,
+      runStore,
+      adapterRegistry,
+      runtime,
       // ---- 测试专用钩子（生产代码不要调用）----
       expireApprovalForTests: (id) => approvals.__expireForTests(id),
       setPermitTtlForTests: (ms) => gateway.__setPermitTtlForTests(ms),

@@ -137,7 +137,14 @@ export function openDatabase(file, options = {}) {
         // 事务体内抛出的错误：领域错误（OrgStoreError，code 以 ORG_ 开头）必须原样上抛，
         // 错误码不能被适配层改写；SQLite 原始错误（ERR_SQLITE_ERROR）才需要包装分类。
         if (error instanceof DatabaseError) throw error;
-        if (typeof error?.code === 'string' && error.code.startsWith('ORG_')) throw error;
+        // 领域错误原样上抛，错误码不能被适配层改写：
+        //   ORG_*  —— 组织事实域
+        //   RUN_*  —— Runtime Run 事实域
+        //   JOURNAL_* —— 工具执行事实域
+        if (typeof error?.code === 'string'
+          && (error.code.startsWith('ORG_') || error.code.startsWith('RUN_') || error.code.startsWith('JOURNAL_'))) {
+          throw error;
+        }
         throw wrapSqliteError(error, '事务执行失败');
       }
       // 回调若返回 thenable（如非 AsyncFunction 但内部返回 Promise），同样拒绝：

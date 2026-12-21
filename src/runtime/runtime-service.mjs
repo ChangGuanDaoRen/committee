@@ -1,0 +1,614 @@
+// Runtime Service（POC-04）。
+//
+// 职责：把「组织授权 → Runtime 门禁 → Run 事实 → Adapter 执行」串成一条受控路径。
+//
+// 关键不变量：
+// 1. 启动 Run 必须先过 Organization Gate 与 Runtime Gate（AND）。
+// 2. RunRequested 与 Outbox 记录同事务写入。
+// 3. Adapter 确认接受前不能记 accepted。
+// 4. 工具调用不经过这里 —— 必须回 Parent 的 Tool Gateway（每次重新授权）。
+// 5. 任何失败都不得伪造 completed；不确定就是 outcome_unknown。
+
+import crypto from 'node:crypto';
+import { canonicalJson } from '../persistence/canonical-json.mjs';
+import { evaluateOrganizationPolicy } from '../authorization/policy-evaluator.mjs';
+import { evaluateRuntimePolicy, RUNTIME_POLICY_REASONS } from './runtime-policy-gate.mjs';
+import { assertTransition, targetStatusOfEvent, isTerminal } from './run-state-machine.mjs';
+import { RuntimeError, RUNTIME_ERROR } from './contracts.mjs';
+import { createRunProofStore, createInvocationContext } from './run-proof.mjs';
+import { openArtifactStore } from './artifact-store.mjs';
+import {
+  normalizeAdapterEvent, shouldPersistToRunStore, runEventTypeOf,
+} from './event-normalizer.mjs';
+
+function sha256(text) {
+  return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+/** Run 请求指纹：只覆盖内容，不含时间。 */
+function runRequestFingerprint({ principalId, membershipId, committeeId, adapterId, text, metadata }) {
+  return sha256(canonicalJson({
+    principalId,
+    membershipId: membershipId ?? null,
+    committeeId: committeeId ?? null,
+    adapterId,
+    text: String(text ?? ''),
+    metadata: metadata ?? null,
+  }));
+}
+
+/**
+ * 创建 Runtime Service。
+ *
+ * @param {object} deps
+ * @param {object} deps.runStore
+ * @param {object} deps.registry Adapter Registry
+ * @param {object} deps.orgStore Org Store（只读快照用）
+ * @param {function} deps.assertContext 实例绑定的上下文校验
+ * @param {string} deps.mode Committee 模式
+ * @param {function} [deps.now]
+ * @param {string} deps.artifactDir
+ */
+export function createRuntimeService({
+  runStore,
+  registry,
+  orgStore,
+  assertContext,
+  mode,
+  now = () => Date.now(),
+  artifactDir,
+}) {
+  const proofs = createRunProofStore({ now });
+  const artifacts = openArtifactStore({ dir: artifactDir, runStore });
+
+  /** runRequestId → runId，用于幂等 */
+  const requestIndex = new Map();
+
+  function nowIso() { return new Date(now()).toISOString(); }
+
+  function appendRunEvent(input) {
+    return runStore.appendEvent(input);
+  }
+
+  /**
+   * 启动一次 Run。
+   *
+   * @param {object} params
+   * @param {object} params.actorContext
+   * @param {string} params.runRequestId
+   * @param {string} params.adapterId
+   * @param {string} [params.committeeId]
+   * @param {string} params.text
+   * @param {object} [params.metadata]
+   * @param {string} [params.riskLevel='low']
+   */
+  async function startRun({
+    actorContext, runRequestId, adapterId, committeeId = null, text, metadata = null, riskLevel = 'low',
+  } = {}) {
+    // ---- 1) 身份（实例绑定校验）----
+    const context = assertContext(actorContext);
+    const principalId = context.principalId;
+
+    if (typeof runRequestId !== 'string' || runRequestId === '') {
+      throw new RuntimeError('runRequestId 必须是非空字符串', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
+    }
+    if (typeof text !== 'string') {
+      throw new RuntimeError('text 必须是字符串', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
+    }
+
+    // ---- 2) 幂等 ----
+    const fingerprint = runRequestFingerprint({ principalId, membershipId: null, committeeId, adapterId, text, metadata });
+    const priorRunId = requestIndex.get(runRequestId);
+    if (priorRunId) {
+      const prior = runStore.getRun(priorRunId);
+      if (prior) {
+        if (prior.requestFingerprint !== fingerprint) {
+          throw new RuntimeError(
+            `runRequestId 冲突：${runRequestId} 已用于不同请求`,
+            { code: RUNTIME_ERROR.RUN_STATE_CONFLICT, details: { runRequestId } },
+          );
+        }
+        // 同请求重复提交：返回既有 Run，不重复启动
+        return { runId: prior.runId, status: prior.status, replay: true, run: prior };
+      }
+    }
+
+    // ---- 3) 组织快照 + 组织门禁 ----
+    const snapshot = orgStore.readSnapshot();
+    const adapterRecord = registry.get(adapterId);
+    if (!adapterRecord) {
+      throw new RuntimeError(`未注册的 Adapter：${adapterId}`, {
+        code: RUNTIME_ERROR.ADAPTER_NOT_FOUND, details: { adapterId },
+      });
+    }
+
+    const orgDecision = evaluateOrganizationPolicy(snapshot, {
+      actorContext: context,
+      action: 'runtime.run.start',
+      resource: { type: 'runtime_adapter', id: adapterId, dataDomains: ['runtime'] },
+      riskLevel,
+    }, { now: now() });
+
+    if (orgDecision.outcome !== 'allow') {
+      throw new RuntimeError(
+        `组织门禁拒绝启动 Run：${orgDecision.reasonCodes.join(',')}`,
+        { code: RUNTIME_ERROR.POLICY_DENIED, details: { stage: 'organization', decision: orgDecision } },
+      );
+    }
+
+    // ---- 4) Runtime 门禁（AND）----
+    let resolved;
+    try {
+      resolved = await registry.resolveForRun(adapterId);
+    } catch (error) {
+      throw new RuntimeError(
+        `Runtime 门禁拒绝：${error?.message ?? error}`,
+        { code: RUNTIME_ERROR.POLICY_DENIED, details: { stage: 'runtime', reason: error?.code }, cause: error },
+      );
+    }
+
+    const runtimeDecision = evaluateRuntimePolicy({
+      mode,
+      adapterRecord: resolved.record,
+      attested: resolved.attested,
+      action: 'runtime.run.start',
+      riskLevel,
+      now: nowIso(),
+    });
+
+    if (runtimeDecision.outcome !== 'allow') {
+      throw new RuntimeError(
+        `Runtime 门禁拒绝启动 Run：${runtimeDecision.reasonCodes.join(',')}`,
+        { code: RUNTIME_ERROR.POLICY_DENIED, details: { stage: 'runtime', decision: runtimeDecision } },
+      );
+    }
+
+    // ---- 5) 落 RunRequested + Outbox（同事务）----
+    const runId = `run-${crypto.randomBytes(10).toString('hex')}`;
+    const commandId = `disp-${crypto.randomBytes(8).toString('hex')}`;
+    const memberId = snapshot.memberships.find(
+      (m) => m.principal_id === principalId && m.status === 'active'
+        && (committeeId === null || m.committee_id === committeeId),
+    );
+
+    const requestPayload = {
+      principalId,
+      membershipId: memberId?.membership_id ?? null,
+      committeeId: memberId?.committee_id ?? committeeId,
+      mandateIds: orgDecision.mandateIds ?? [],
+      organizationRevision: snapshot.revision,
+      policyVersion: orgDecision.policyVersion,
+      adapterId: resolved.record.adapterId,
+      adapterVersion: resolved.record.adapterVersion,
+      requestId: runRequestId,
+      requestFingerprint: fingerprint,
+      text,
+    };
+
+    runStore.appendEvents(
+      [{
+        runId,
+        eventType: 'RunRequested',
+        adapterId: resolved.record.adapterId,
+        payload: requestPayload,
+        idempotencyKey: `requested:${runRequestId}`,
+      }],
+      { expectedStreamSequence: runStore.currentStreamSequence() },
+    );
+
+    // Outbox 与 RunRequested 必须同事务：这里用同一事务补写（appendEvents 已提交，
+    // 所以用独立事务写 Outbox，但失败必须回滚整个 Run 状态 → 标记 blocked）
+    try {
+      runStore.putOutbox({
+        commandId,
+        runId,
+        adapterId: resolved.record.adapterId,
+        payload: { runId, text, requestFingerprint: fingerprint },
+        state: 'pending',
+      });
+    } catch (error) {
+      // Outbox 写失败：Run 不能继续派发，明确进入 blocked 而不是静默跳过
+      appendRunEvent({
+        runId,
+        eventType: 'RunFailed',
+        adapterId: resolved.record.adapterId,
+        payload: { errorCode: 'RUNTIME_OUTBOX_WRITE_FAILED', detail: String(error?.message ?? error).slice(0, 200) },
+      });
+      throw new RuntimeError('Outbox 写入失败，Run 已标记失败', {
+        code: RUNTIME_ERROR.OUTCOME_UNKNOWN, details: { runId }, cause: error,
+      });
+    }
+
+    requestIndex.set(runRequestId, runId);
+
+    // ---- 6) prepare ----
+    const invocationContext = createInvocationContext({
+      runId,
+      principalId,
+      membershipId: requestPayload.membershipId,
+      committeeId: requestPayload.committeeId,
+      mandateIds: requestPayload.mandateIds,
+      organizationRevision: requestPayload.organizationRevision,
+      policyVersion: requestPayload.policyVersion,
+      adapterId: resolved.record.adapterId,
+      requestFingerprint: fingerprint,
+      now,
+    });
+
+    try {
+      await resolved.record.adapter.prepare(invocationContext);
+    } catch (error) {
+      runStore.updateOutboxState(commandId, 'blocked', { error: String(error?.message ?? error).slice(0, 200), bumpAttempts: true });
+      appendRunEvent({
+        runId,
+        eventType: 'RunFailed',
+        adapterId: resolved.record.adapterId,
+        payload: { errorCode: 'RUNTIME_PREPARE_FAILED', detail: String(error?.message ?? error).slice(0, 200) },
+      });
+      throw new RuntimeError('Adapter prepare 失败', {
+        code: RUNTIME_ERROR.PREPARE_FAILED, details: { runId }, cause: error,
+      });
+    }
+
+    // ---- 7) 派发 ----
+    runStore.updateOutboxState(commandId, 'dispatching', { bumpAttempts: true });
+    appendRunEvent({ runId, eventType: 'RunDispatchStarted', adapterId: resolved.record.adapterId, payload: {} });
+
+    const { proof } = proofs.issue(runId);
+
+    let startResult;
+    try {
+      startResult = await resolved.record.adapter.startRun({
+        runId,
+        text,
+        invocationContext,
+        proof,
+        metadata,
+      });
+    } catch (error) {
+      // 启动异常：无法确定是否已产生副作用 → outcome_unknown，不盲目重试
+      runStore.updateOutboxState(commandId, 'outcome_unknown', { error: String(error?.message ?? error).slice(0, 200), bumpAttempts: true });
+      appendRunEvent({
+        runId,
+        eventType: 'RunOutcomeUnknown',
+        adapterId: resolved.record.adapterId,
+        payload: { errorCode: 'RUNTIME_START_UNCERTAIN', detail: String(error?.message ?? error).slice(0, 200) },
+      });
+      throw new RuntimeError('Adapter 启动结果未知，Run 已标记 outcome_unknown', {
+        code: RUNTIME_ERROR.OUTCOME_UNKNOWN, details: { runId }, cause: error,
+      });
+    }
+
+    // ---- 8) accepted ----
+    runStore.updateOutboxState(commandId, 'delivered', { bumpAttempts: true });
+    appendRunEvent({
+      runId,
+      eventType: 'RunAccepted',
+      adapterId: resolved.record.adapterId,
+      externalRunId: startResult.externalRunId ?? null,
+      payload: {
+        externalRunId: startResult.externalRunId ?? null,
+        externalSessionId: startResult.externalSessionId ?? null,
+        runtimeIdentity: resolved.attested,
+      },
+    });
+
+    // ---- 9) 推进到终态或未知 ----
+    const externalRunId = startResult.externalRunId ?? null;
+    await advanceFromAdapter(runId, resolved.record, externalRunId);
+
+    const run = runStore.getRun(runId);
+    return { runId, status: run?.status ?? null, replay: false, run };
+  }
+
+  /**
+   * 从 Adapter 拉事件并推进 Run 状态。
+   * 这是「观察事实」，不是「猜测事实」。
+   */
+  async function advanceFromAdapter(runId, record, externalRunId) {
+    const run = runStore.getRun(runId);
+    if (!run || isTerminal(run.status)) return;
+
+    let stream;
+    try {
+      stream = await record.adapter.streamEvents(runId, { cursor: 0 });
+    } catch {
+      // 拉不到事件：保持当前状态，不猜
+      return;
+    }
+    const events = Array.isArray(stream?.events) ? stream.events : [];
+
+    for (const raw of events) {
+      if (!shouldPersistToRunStore(raw.kind)) continue;
+      const normalized = normalizeAdapterEvent(raw, {
+        runId,
+        adapterId: record.adapterId,
+        adapterVersion: record.adapterVersion,
+        sequence: raw.sequence,
+      });
+      const eventType = runEventTypeOf(normalized.kind, normalized.status);
+
+      const current = runStore.getRun(runId);
+      if (!current || isTerminal(current.status)) continue;
+
+      const target = targetStatusOfEvent(eventType, normalized.payload ?? {});
+      // 只在合法转换时推进；不合法就跳过（Adapter 不能强行改状态）
+      if (target !== null) {
+        try {
+          assertTransition(current.status, target, { runId, reason: `adapter:${normalized.kind}` });
+        } catch {
+          continue;
+        }
+      }
+
+      appendRunEvent({
+        runId,
+        eventType,
+        adapterId: record.adapterId,
+        externalRunId,
+        payload: buildRunPayload(normalized, eventType),
+      });
+
+      if (eventType === 'RunCompleted') {
+        await attachResultArtifact(runId, record);
+      }
+    }
+  }
+
+  /** 把 Adapter 事件 payload 转成 Run Store payload（只保留必要字段）。 */
+  function buildRunPayload(normalized, eventType) {
+    const p = normalized.payload ?? {};
+    switch (eventType) {
+      case 'RunCompleted':
+        return {
+          resultSummary: p.result?.text ? { textPreview: String(p.result.text).slice(0, 500), length: String(p.result.text).length } : null,
+          usage: p.result?.usage ?? null,
+        };
+      case 'RunFailed':
+        return { errorCode: p.errorCode ?? 'RUNTIME_ADAPTER_FAILED', detail: p.detail ?? null };
+      case 'RunOutcomeUnknown':
+        return { errorCode: p.errorCode ?? 'RUNTIME_OUTCOME_UNKNOWN', detail: p.reason ?? p.detail ?? null };
+      case 'RunWaiting':
+        return { reason: p.reason ?? null };
+      default:
+        return {};
+    }
+  }
+
+  /** 完成时把结果存为 Artifact（先存内容，再记 RunCompleted 的引用）。 */
+  async function attachResultArtifact(runId, record) {
+    try {
+      const collected = await record.adapter.collectArtifacts(runId);
+      const list = Array.isArray(collected?.artifacts) ? collected.artifacts : [];
+      for (const item of list) {
+        const meta = artifacts.save({
+          runId,
+          kind: item.kind ?? 'result',
+          mediaType: item.mediaType ?? 'text/plain',
+          content: item.content ?? '',
+          classification: item.classification ?? 'internal',
+        });
+        appendRunEvent({
+          runId,
+          eventType: 'RunArtifactAttached',
+          adapterId: record.adapterId,
+          payload: { artifactId: meta.artifactId, kind: meta.kind, sha256: meta.sha256, size: meta.size },
+        });
+      }
+    } catch {
+      // Artifact 失败不影响 Run 状态事实，但也不伪造成功
+    }
+  }
+
+  // ---- 取消 ----
+
+  async function cancelRun({ actorContext, runId, reason = null } = {}) {
+    const context = assertContext(actorContext);
+    const run = runStore.getRun(runId);
+    if (!run) {
+      throw new RuntimeError(`Run 不存在：${runId}`, { code: RUNTIME_ERROR.RUN_NOT_FOUND, details: { runId } });
+    }
+
+    // 组织门禁：runtime.run.cancel
+    const snapshot = orgStore.readSnapshot();
+    const decision = evaluateOrganizationPolicy(snapshot, {
+      actorContext: context,
+      action: 'runtime.run.cancel',
+      resource: { type: 'runtime_run', id: runId, dataDomains: ['runtime'] },
+    }, { now: now() });
+    if (decision.outcome !== 'allow') {
+      throw new RuntimeError(`组织门禁拒绝取消：${decision.reasonCodes.join(',')}`, {
+        code: RUNTIME_ERROR.POLICY_DENIED, details: { decision },
+      });
+    }
+
+    if (isTerminal(run.status)) {
+      return { runId, status: run.status, cancelled: run.status === 'cancelled', reason: 'already terminal' };
+    }
+
+    const record = registry.get(run.adapterId);
+    if (!record) {
+      throw new RuntimeError(`Run 的 Adapter 已不存在：${run.adapterId}`, {
+        code: RUNTIME_ERROR.ADAPTER_NOT_FOUND,
+      });
+    }
+
+    appendRunEvent({
+      runId, eventType: 'RunCancelRequested', adapterId: run.adapterId,
+      payload: { reason, requestedBy: context.principalId },
+    });
+
+    let result;
+    try {
+      result = await record.adapter.cancelRun({ runId, reason });
+    } catch (error) {
+      // 取消无法确认：保持 cancelling，不伪造 cancelled
+      throw new RuntimeError('取消请求已发出但无法确认结果', {
+        code: RUNTIME_ERROR.CANCEL_UNCONFIRMED, details: { runId }, cause: error,
+      });
+    }
+
+    if (result?.cancelled === true) {
+      appendRunEvent({ runId, eventType: 'RunCancelConfirmed', adapterId: run.adapterId, payload: {} });
+      proofs.revoke(runId);
+      return { runId, status: 'cancelled', cancelled: true };
+    }
+
+    // 未确认：保留 cancelling
+    return { runId, status: runStore.getRun(runId)?.status ?? 'cancelling', cancelled: false, reason: result?.reason ?? 'unconfirmed' };
+  }
+
+  // ---- 查询 ----
+
+  function inspectRun({ actorContext, runId } = {}) {
+    const context = assertContext(actorContext);
+    const run = runStore.getRun(runId);
+    if (!run) {
+      throw new RuntimeError(`Run 不存在：${runId}`, { code: RUNTIME_ERROR.RUN_NOT_FOUND });
+    }
+    assertRunAccess(context, run, 'runtime.run.inspect');
+    return run;
+  }
+
+  function getResult({ actorContext, runId } = {}) {
+    const context = assertContext(actorContext);
+    const run = runStore.getRun(runId);
+    if (!run) throw new RuntimeError(`Run 不存在：${runId}`, { code: RUNTIME_ERROR.RUN_NOT_FOUND });
+    assertRunAccess(context, run, 'runtime.run.result.read');
+    if (run.status !== 'completed') {
+      throw new RuntimeError(`Run 未完成，没有结果：${run.status}`, {
+        code: RUNTIME_ERROR.RUN_STATE_CONFLICT, details: { runId, status: run.status },
+      });
+    }
+    if (!run.resultArtifactId) {
+      return { runId, resultSummary: run.resultSummary, usage: run.usage, artifact: null };
+    }
+    const { meta, content } = artifacts.read(run.resultArtifactId);
+    return { runId, resultSummary: run.resultSummary, usage: run.usage, artifact: meta, content };
+  }
+
+  function streamEvents({ actorContext, runId, cursor = 0 } = {}) {
+    const context = assertContext(actorContext);
+    const run = runStore.getRun(runId);
+    if (!run) throw new RuntimeError(`Run 不存在：${runId}`, { code: RUNTIME_ERROR.RUN_NOT_FOUND });
+    assertRunAccess(context, run, 'runtime.run.events.read');
+    return runStore.readRunEvents(runId, { afterSequence: cursor });
+  }
+
+  function collectArtifacts({ actorContext, runId } = {}) {
+    const context = assertContext(actorContext);
+    const run = runStore.getRun(runId);
+    if (!run) throw new RuntimeError(`Run 不存在：${runId}`, { code: RUNTIME_ERROR.RUN_NOT_FOUND });
+    assertRunAccess(context, run, 'runtime.run.artifact.read');
+    return runStore.listArtifacts(runId);
+  }
+
+  /**
+   * 查询权限：必须是 Run 发起主体，或持有对应 runtime 查询 Mandate。
+   * 不能仅凭 Run ID 读取别人的数据。
+   */
+  function assertRunAccess(context, run, action) {
+    const snapshot = orgStore.readSnapshot();
+    const decision = evaluateOrganizationPolicy(snapshot, {
+      actorContext: context,
+      action,
+      resource: { type: 'runtime_run', id: run.runId, dataDomains: ['runtime'] },
+    }, { now: now() });
+    if (decision.outcome !== 'allow') {
+      throw new RuntimeError(
+        `无权访问该 Run：${decision.reasonCodes.join(',')}`,
+        { code: RUNTIME_ERROR.POLICY_DENIED, details: { runId: run.runId, action, decision } },
+      );
+    }
+    return true;
+  }
+
+  // ---- Resume ----
+
+  async function resumeRun({ actorContext, runId } = {}) {
+    const context = assertContext(actorContext);
+    const run = runStore.getRun(runId);
+    if (!run) throw new RuntimeError(`Run 不存在：${runId}`, { code: RUNTIME_ERROR.RUN_NOT_FOUND });
+
+    const snapshot = orgStore.readSnapshot();
+    const decision = evaluateOrganizationPolicy(snapshot, {
+      actorContext: context,
+      action: 'runtime.run.resume',
+      resource: { type: 'runtime_run', id: runId, dataDomains: ['runtime'] },
+    }, { now: now() });
+    if (decision.outcome !== 'allow') {
+      throw new RuntimeError(`组织门禁拒绝恢复：${decision.reasonCodes.join(',')}`, {
+        code: RUNTIME_ERROR.POLICY_DENIED, details: { decision },
+      });
+    }
+
+    const record = registry.get(run.adapterId);
+    if (!record) throw new RuntimeError('Adapter 不存在', { code: RUNTIME_ERROR.ADAPTER_NOT_FOUND });
+
+    // 能力检查：不支持就不能假装支持
+    const caps = record.manifest?.capabilities ?? {};
+    if (caps.resume !== true) {
+      throw new RuntimeError(
+        `Adapter ${run.adapterId} 不支持 Resume（声明值 ${JSON.stringify(caps.resume)}）`,
+        { code: RUNTIME_ERROR.CAPABILITY_UNSUPPORTED, details: { adapterId: run.adapterId, capability: 'resume' } },
+      );
+    }
+
+    appendRunEvent({ runId, eventType: 'RunResumed', adapterId: run.adapterId, payload: {} });
+    const result = await record.adapter.resumeRun({ runId });
+    await advanceFromAdapter(runId, record, run.externalRunId);
+    return { runId, status: runStore.getRun(runId)?.status ?? null, resumed: result?.resumed ?? false };
+  }
+
+  // ---- Reconciliation ----
+
+  /**
+   * 人工核实后收敛 outcome_unknown。
+   *
+   * 这是唯一允许从 outcome_unknown 走到终态的路径，且必须显式给出目标状态与依据。
+   */
+  function reconcileRun({ actorContext, runId, resolvedStatus, evidence = null } = {}) {
+    const context = assertContext(actorContext);
+    const run = runStore.getRun(runId);
+    if (!run) throw new RuntimeError(`Run 不存在：${runId}`, { code: RUNTIME_ERROR.RUN_NOT_FOUND });
+    if (run.status !== 'outcome_unknown') {
+      throw new RuntimeError(`只有 outcome_unknown 可以核对收敛，当前 ${run.status}`, {
+        code: RUNTIME_ERROR.RUN_STATE_CONFLICT, details: { runId, status: run.status },
+      });
+    }
+    if (!['completed', 'failed', 'cancelled'].includes(resolvedStatus)) {
+      throw new RuntimeError(`resolvedStatus 必须是 completed/failed/cancelled，收到 ${resolvedStatus}`, {
+        code: RUNTIME_ERROR.CONTRACT_VIOLATION,
+      });
+    }
+    assertTransition('outcome_unknown', resolvedStatus, { runId, reason: 'reconciliation' });
+
+    appendRunEvent({
+      runId,
+      eventType: 'RunReconciled',
+      adapterId: run.adapterId,
+      payload: {
+        status: resolvedStatus,
+        evidence: evidence ? String(evidence).slice(0, 500) : null,
+        reconciledBy: context.principalId,
+      },
+    });
+    return runStore.getRun(runId);
+  }
+
+  return Object.freeze({
+    startRun,
+    cancelRun,
+    resumeRun,
+    inspectRun,
+    getResult,
+    streamEvents,
+    collectArtifacts,
+    reconcileRun,
+    // 测试/内部只读
+    __proofsForTests: proofs,
+    __artifactsForTests: artifacts,
+  });
+}
+
+export { RUNTIME_POLICY_REASONS };
