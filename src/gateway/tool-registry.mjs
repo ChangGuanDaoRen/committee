@@ -88,6 +88,8 @@ export function createToolRegistry({ adapter = null } = {}) {
       action: tool.action,
       argsSchema: tool.argsSchema,
       handler: tool.handler,
+      // 允许的资源类型。未声明时默认只允许 'demo'（本阶段唯一合成资源域）。
+      resourceTypes: Object.freeze([...(tool.resourceTypes ?? ['demo'])]),
       enabled: tool.enabled !== false,
       description: tool.description ?? '',
     }));
@@ -113,6 +115,19 @@ export function createToolRegistry({ adapter = null } = {}) {
     const argCheck = validateArgs(tool.argsSchema, args ?? {});
     if (!argCheck.ok) {
       return { ok: false, code: AUTH_ERROR.POLICY_DENIED, reason: `参数不合法：${argCheck.reason}` };
+    }
+    // 资源类型：工具声明了 resourceTypes 后，请求必须显式提供匹配的类型。
+    // fail-closed：缺 resource 或缺 type 一律拒绝，不得跳过检查。
+    if (tool.resourceTypes.length > 0) {
+      if (!resource || typeof resource !== 'object') {
+        return { ok: false, code: AUTH_ERROR.UNKNOWN_RESOURCE, reason: '缺少资源描述，无法校验资源类型' };
+      }
+      if (typeof resource.type !== 'string' || !tool.resourceTypes.includes(resource.type)) {
+        return {
+          ok: false, code: AUTH_ERROR.UNKNOWN_RESOURCE,
+          reason: `资源类型不允许：${String(resource.type)}（允许 ${tool.resourceTypes.join(',')}）`,
+        };
+      }
     }
     if (resource && resource.id !== undefined) {
       try { assertSafeResourceId(resource.id, 'resource.id'); }

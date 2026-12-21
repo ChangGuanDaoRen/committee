@@ -187,6 +187,10 @@ export function openCommittee({
       backupOrg: (target) => store.backupTo(target),
       backupJournal: (target) => journal.backupTo(target),
       inspectOrg: (f) => inspectOrgStore(f),
+      // ---- 测试专用钩子（生产代码不要调用）----
+      expireApprovalForTests: (id) => approvals.__expireForTests(id),
+      setPermitTtlForTests: (ms) => gateway.__setPermitTtlForTests(ms),
+      breakJournalForTests: () => journal.__failNextAppendForTests(),
     }),
     close() {
       try { journal.close(); } catch { /* 已关闭 */ }

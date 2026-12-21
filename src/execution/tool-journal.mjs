@@ -48,7 +48,15 @@ export function openToolJournal({ file, busyTimeoutMs = 5000 } = {}) {
     END;
   `);
 
+  /** 测试用故障注入：非 null 时 appendEvents 直接抛出。生产代码不要设置。 */
+  let failNextAppends = null;
+
   function appendEvents(inputs) {
+    if (failNextAppends) {
+      const err = new Error(failNextAppends);
+      err.code = 'JOURNAL_INJECTED_FAILURE';
+      throw err;
+    }
     if (!Array.isArray(inputs) || inputs.length === 0) {
       throw new JournalError('JOURNAL_INVALID_INPUT', 'appendEvents 需要非空数组');
     }
@@ -161,6 +169,8 @@ export function openToolJournal({ file, busyTimeoutMs = 5000 } = {}) {
     close,
     /** 测试辅助 */
     __rawDatabaseForTests: db,
+    /** 测试用：让后续 appendEvents 持续抛出（传 null 恢复），验证「审计失败不得执行」。 */
+    __failNextAppendForTests(message = 'injected journal failure') { failNextAppends = message; },
   };
 }
 

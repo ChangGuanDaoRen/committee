@@ -102,14 +102,14 @@ test('TG11：action 与工具声明不一致拒绝', () => {
 test('TG12：medium / high 风险需要审批', () => {
   const w = evaluateTechnicalPolicy({
     registry, toolId: 'demo.write', action: 'tool.invoke.write',
-    args: { resourceId: 'doc-1', payload: 'hi' },
+    args: { resourceId: 'doc-1', payload: 'hi' }, resource: { type: 'demo', id: 'doc-1' },
   });
   assert.equal(w.outcome, 'allow');
   assert.equal(w.approval, 'required');
 
   const p = evaluateTechnicalPolicy({
     registry, toolId: 'demo.process', action: 'tool.invoke.process',
-    args: { command: 'ls' },
+    args: { command: 'ls' }, resource: { type: 'demo', id: 'proc-1' },
   });
   assert.equal(p.outcome, 'allow');
   assert.equal(p.approval, 'required');
@@ -132,6 +132,39 @@ test('TG14：技术门禁异常不 fail-open', () => {
   });
   assert.equal(d.outcome, 'deny');
   assert.ok(d.reasonCodes.includes('AUTH_POLICY_EVALUATION_FAILED'));
+});
+
+test('TG16：未启用工具拒绝', () => {
+  const custom = createSimulatedToolRegistry();
+  // 注册一个 enabled=false 的工具
+  custom.registry.register({
+    toolId: 'demo.disabled', version: '1.0.0', riskLevel: 'low',
+    action: 'tool.invoke.read', argsSchema: {}, enabled: false,
+    handler: async () => ({ ok: true }),
+  });
+  const d = evaluateTechnicalPolicy({
+    registry: custom.registry, toolId: 'demo.disabled', action: 'tool.invoke.read', args: {},
+  });
+  assert.equal(d.outcome, 'deny');
+  assert.ok(d.reasonCodes.includes('AUTH_UNKNOWN_TOOL'));
+});
+
+test('TG17：未知资源类型拒绝（fail-closed）', () => {
+  // demo.read 声明只接受 resourceType=demo
+  const d = evaluateTechnicalPolicy({
+    registry, toolId: 'demo.read', action: 'tool.invoke.read',
+    args: { resourceId: 'doc-1' }, resource: { type: 'unknown-type', id: 'doc-1' },
+  });
+  assert.equal(d.outcome, 'deny');
+});
+
+test('TG18：resource 缺失时资源约束不 fail-open', () => {
+  // 工具声明了 resourceTypes，请求却不给 resource → 必须拒绝
+  const d = evaluateTechnicalPolicy({
+    registry, toolId: 'demo.read', action: 'tool.invoke.read',
+    args: { resourceId: 'doc-1' }, resource: null,
+  });
+  assert.equal(d.outcome, 'deny', 'resource 缺失不得跳过资源约束');
 });
 
 test('TG15：模拟工具不产生真实副作用', async () => {

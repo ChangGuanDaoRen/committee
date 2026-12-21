@@ -169,6 +169,13 @@ export function createApprovalService({ now = () => Date.now(), ttlMs = APPROVAL
     getApproval,
     listApprovals,
     ttlMs,
+    /** 测试用：把票据强制标记为已过期。生产代码不要调用。 */
+    __expireForTests(approvalId) {
+      const record = approvals.get(approvalId);
+      if (!record) return null;
+      record.ticket = Object.freeze({ ...record.ticket, expiresAtMs: 0 });
+      return record.ticket;
+    },
   });
 }
 

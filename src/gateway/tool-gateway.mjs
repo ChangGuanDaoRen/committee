@@ -45,6 +45,9 @@ export function createToolGateway({
   /** 当前生效的 adapter（可被测试替换，用于统计真实调用）。 */
   let activeAdapter = adapter;
 
+  /** Permit 有效期。测试可改为 0 以验证过期路径。 */
+  let permitTtlMs = PERMIT_TTL_MS;
+
   function journalEvent(invocationId, eventType, payload) {
     return journal.appendEvent({ invocationId, eventType, payload });
   }
@@ -287,7 +290,7 @@ export function createToolGateway({
       fingerprint,
       mandateIds: [...orgDecision.mandateIds].sort(),
       issuedAtMs: now(),
-      expiresAtMs: now() + PERMIT_TTL_MS,
+      expiresAtMs: now() + permitTtlMs,
     });
     PERMITS.add(permit);
     journalEvent(invocationId, 'PermitIssued', { permitId });
@@ -360,5 +363,7 @@ export function createToolGateway({
     __invocationsForTests: () => new Map(invocations),
     /** 测试用：替换 Adapter，统计真实调用次数。生产代码不要调用。 */
     __setAdapterForTests(fn) { activeAdapter = fn; },
+    /** 测试用：调整 Permit 有效期（毫秒）。生产代码不要调用。 */
+    __setPermitTtlForTests(ms) { permitTtlMs = ms; },
   });
 }
