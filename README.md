@@ -2,7 +2,7 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**研究阶段已完成第一轮；POC-01 存储原型已完成并加固；POC-02 组织领域内核已实现，等待验收。** 尚未实现任何真实组织，也没有接入真实委员。
+当前状态：**研究阶段已完成第一轮；POC-01 存储原型已完成并加固；POC-02 组织领域内核已实现；POC-03 授权体系与 Tool Gateway 双门禁已实现，等待验收。** 尚未实现任何真实组织，也没有接入真实委员或真实工具。
 
 ---
 
@@ -17,6 +17,7 @@ Committee 不是又一个 Agent 框架，也不是聊天面板。
 | 层 | 负责什么 | 由谁掌握 |
 |---|---|---|
 | **组织治理内核** | 根治理、委员会、成员、职务、授权、会议、决议、责任链、组织事件与档案 | Committee 自己（不可外包） |
+| **授权与执行门禁** | Mandate、Delegation、默认拒绝策略、Tool Gateway、审批、执行审计 | Committee 自己 |
 | **Agent Runtime** | 真正跑模型、调工具、维持会话、中断恢复 | 可替换的执行引擎，通过统一 Adapter 接入 |
 | **工具执行** | 每一次真实动作的技术门禁、参数校验、审批、证据留存 | Committee 的 Tool Gateway |
 | **知识档案** | 个人知识、职务记忆、委员会公共知识、正式档案、运行日志分域存放 | Committee，分域授权 |
@@ -57,11 +58,14 @@ POC-01（已完成初版）
   └─ Org Store：持久化、事件追加、版本控制、幂等、并发、投影重建、完整性、备份恢复
 POC-01.1（已完成，待审阅）
   └─ 存储契约加固：只追加保护、完整请求指纹、严格 JSON、单流契约、双版本、异步事务拒绝、真并发竞争
-POC-02（已实现，待验收）
+POC-02（已实现）
   └─ 最小组织实体：Principal / Committee / Membership / RoleDefinition / RoleAssignment
      含级联撤销、原子批量事件、v3 迁移、历史事件兼容、五类投影重建
-POC-03 起（未开始）
-  └─ 授权与 Tool Gateway、Runtime Adapter、会议与决议、界面与迁移
+POC-03（已实现，待验收）
+  └─ Mandate / Delegation、可信 ActorContext、默认拒绝组织策略、
+     独立技术门禁、Tool Gateway 双门禁、精确指纹审批、独立执行日志
+POC-04 起（未开始）
+  └─ Runtime Adapter、会议与决议、界面与迁移
 ```
 
 完整路线见 [`docs/PROJECT-ROADMAP.md`](docs/PROJECT-ROADMAP.md)。
@@ -82,16 +86,27 @@ POC-03 起（未开始）
 | [`docs/poc/poc-01-org-store.md`](docs/poc/poc-01-org-store.md) | POC-01 / POC-01.1 实施记录、测试结果、已知限制 |
 | [`docs/poc/poc-02-domain-model-design.md`](docs/poc/poc-02-domain-model-design.md) | POC-02 领域模型设计（设计原文，顶部附实施状态） |
 | [`docs/poc/poc-02-domain-core.md`](docs/poc/poc-02-domain-core.md) | POC-02 实施报告：领域模型、不变量、事件、迁移、测试矩阵、已知限制 |
+| [`docs/poc/poc-03-authority-and-tool-gateway.md`](docs/poc/poc-03-authority-and-tool-gateway.md) | POC-03 实施报告：Mandate/Delegation、双门禁、审批指纹、执行日志、威胁边界 |
+| [`docs/security/poc-03-threat-model.md`](docs/security/poc-03-threat-model.md) | POC-03 威胁模型：保护什么、不保护什么、信任边界 |
+| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001/002/003） |
 
 ## 六、当前正在做什么
 
-POC-01 与 POC-01.1 已完成。POC-02（Organization Domain Core）已实现，**等待你验收**。
+POC-01、POC-01.1、POC-02 已完成。POC-03（授权体系与 Tool Gateway）已实现，**等待你验收**。
 
-已能做的事：注册主体、建立多级委员会（含环检测）、授予与撤销成员资格、定义与任命职务、级联撤销、查询组织树与成员列表、从事件重建投影、备份与恢复。
+已能做的事：注册主体、建立多级委员会（含环检测）、授予与撤销成员资格、定义与任命职务、级联撤销、签发与撤销 Mandate、建立受限委派、通过双门禁执行模拟工具、精确指纹审批、执行审计与重建。
 
-还不能做的事：没有任何身份认证与授权（能调用 API 就能写）、没有会议、没有 Runtime、没有界面。
+还不能做的事：没有真实 Root 身份与凭据、没有真实工具（全部是模拟工具）、没有会议、没有 Runtime、没有界面。
 
-代码在 `src/persistence/`（存储）与 `src/domain/`（领域），测试在 `tests/persistence/` 与 `tests/domain/`。
+**重要边界**：`production_locked` 是默认模式，没有真实认证提供方时**所有写命令与工具调用都会被拒绝**。`test_only` 模式只用于测试与演示，必须显式启用。
+
+代码结构：
+- `src/persistence/` 存储层（SQLite 适配、事件、投影、迁移）
+- `src/domain/` 组织领域（实体、不变量、Mandate/Delegation）
+- `src/authorization/` 身份、策略、组织门禁、Bootstrap
+- `src/gateway/` 工具注册表、技术门禁、审批、Tool Gateway
+- `src/execution/` 独立执行日志
+- 测试在 `tests/{persistence,domain,authorization,gateway}/`
 
 ## 七、运行与测试
 
@@ -104,14 +119,23 @@ npm test
 # 只跑存储测试（77 项）
 npm run test:persistence
 
-# 只跑领域测试（103 项）
+# 只跑领域测试（110 项）
 npm run test:domain
+
+# 只跑授权测试（64 项）
+npm run test:authorization
+
+# 只跑网关测试（34 项）
+npm run test:gateway
 
 # POC-01 演示：存储层写入→重建→备份→恢复
 npm run poc01
 
 # POC-02 演示：组织领域内核 21 步（含级联撤销、环拒绝、迁移兼容）
 npm run poc02
+
+# POC-03 演示：授权与双门禁 20 步（含生产锁定对照、扩权拒绝、审批、重放）
+npm run poc03
 ```
 
 测试全部使用系统临时目录，不读取、不写入任何真实项目数据。
@@ -123,8 +147,8 @@ npm run poc02
 | 研究阶段 | 总体架构、组织模型、前人工作 | 已完成第一轮 |
 | POC-01 | Org Store、事务、事件、投影、恢复 | 已完成初版 |
 | POC-01.1 | 存储契约加固 | 已完成 |
-| POC-02 | 最小组织实体（委员会、成员、职务） | 已实现，待验收 |
-| POC-03 | 授权与 Tool Gateway 双门禁 | 待批准 |
+| POC-02 | 最小组织实体（委员会、成员、职务） | 已实现 |
+| POC-03 | 授权与 Tool Gateway 双门禁 | 已实现，待验收 |
 | POC-04 | Runtime Adapter 与 my-agent 接入 | 待批准 |
 | POC-05 | Meeting / Proposal / Vote / Decision | 待批准 |
 | POC-06 | 界面、知识档案、旧项目迁移 | 待批准 |
@@ -137,7 +161,7 @@ npm run poc02
 
 - 不实现真实 Root 身份与根凭据。`user-root` 目前只是领域类型与合成测试数据。
 - 不初始化真实中央委员会，不任命真实委员。
-- 不实现授权判定（Mandate / Tool Gateway）。**当前领域服务不做鉴权**：能调用 API 就能写。
+- 不接真实工具：`demo.read` / `demo.write` / `demo.process` 全部是模拟实现，不碰文件、进程、网络。
 - 不实现完整会议与表决制度。
 - 不接模型、不接 MCP、不接 Agent Runtime。
 - 不做前端管理面板。

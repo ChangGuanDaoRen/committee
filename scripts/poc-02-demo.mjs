@@ -28,11 +28,13 @@ let restored = null;
 try {
   console.log(`临时目录：${dir}`);
   instance = openCommittee({ file });
-  const { org, store } = instance;
+  // POC-03 起公开 API 收敛为 { commands, queries, gateway }；
+  // 本演示展示的是 POC-02 的组织领域层，因此通过 __internal 取底层服务。
+  const { org, store } = instance.__internal;
 
   step(1, '创建临时数据库');
-  kv('库结构版本', store.dbSchemaVersion);
-  kv('事件结构版本', store.eventSchemaVersion);
+  kv('库结构版本', instance.meta.dbSchemaVersion);
+  kv('事件结构版本', instance.meta.eventSchemaVersion);
 
   step(2, '注册合成 Principal（含一个 user-root，仅作类型演示）');
   org.registerPrincipal({ principalId: 'p-root', kind: 'user-root', displayName: '根（合成，未认证）', actorRef: 'demo:setup' });
@@ -160,13 +162,14 @@ try {
 
   step(21, '从备份恢复并核对');
   restored = openCommittee({ file: backupFile });
-  kv('恢复库事件数', restored.store.readAllEvents().length);
-  kv('恢复库委员会数', restored.org.listCommittees().length);
-  kv('恢复库成员关系数', restored.store.readProjection().memberships.length);
-  kv('恢复库职务任命数', restored.store.readProjection().roleAssignments.length);
-  kv('恢复库不变量', restored.org.checkInvariants().ok);
-  kv('恢复库投影一致', restored.store.verifyProjectionConsistency().ok);
-  kv('恢复库完整性', restored.store.checkIntegrity().ok);
+  const restoredInternal = restored.__internal;
+  kv('恢复库事件数', restoredInternal.store.readAllEvents().length);
+  kv('恢复库委员会数', restoredInternal.org.listCommittees().length);
+  kv('恢复库成员关系数', restoredInternal.store.readProjection().memberships.length);
+  kv('恢复库职务任命数', restoredInternal.store.readProjection().roleAssignments.length);
+  kv('恢复库不变量', restoredInternal.org.checkInvariants().ok);
+  kv('恢复库投影一致', restoredInternal.store.verifyProjectionConsistency().ok);
+  kv('恢复库完整性', restoredInternal.store.checkIntegrity().ok);
 
   console.log('\n演示完成：全部检查通过。');
   console.log('说明：所有主体、委员会、成员关系与职务均为合成测试数据，');

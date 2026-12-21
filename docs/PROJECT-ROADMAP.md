@@ -20,8 +20,9 @@
 | 研究阶段 | 总体架构、组织模型、前人工作研究 | **已完成第一轮** |
 | POC-01 | Org Store、事务、事件、Projection、恢复 | **已完成初版** |
 | POC-01.1 | 存储契约加固 | **已完成** |
-| POC-02 | 最小组织实体（Organization Domain Core） | **已实现，待验收** |
-| POC-03 | 授权与 Tool Gateway | 待批准 |
+| POC-01.2 | 快照与 revision 一致性修复 | **已完成** |
+| POC-02 | 最小组织实体（Organization Domain Core） | **已完成** |
+| POC-03 | 授权与 Tool Gateway 双门禁 | **已实现，待验收** |
 | POC-04 | Runtime Adapter 和 my-agent 接入 | 待批准 |
 | POC-05 | Meeting、Proposal、Vote、Decision | 待批准 |
 | POC-06 | 用户界面、知识档案和旧项目迁移 | 待批准 |
@@ -68,6 +69,16 @@
 
 已知边界：只追加保护只挡 SQL 层，不防文件级篡改（已实测记录）。
 
+### POC-01.2 —— 已完成
+
+POC-03 前置修复：领域服务原先分两步读状态（readProjection 再 currentRevision），
+中间若有别人提交，就会用旧快照的判断结果配新 revision 提交，版本校验形同虚设。
+
+修复：新增 `store.readSnapshot()` 在单一读事务内取全部投影与 revision；
+所有领域写命令改用同一快照的 revision 提交。
+
+验证：7 项一致性测试（`tests/domain/snapshot-consistency.test.mjs`）。
+
 ### POC-02 —— 已实现，待验收
 
 目标：在 Org Store 之上建立最小组织实体，验证「组织事实能表达制度结构」。
@@ -93,18 +104,30 @@
 
 **本阶段不做**：Root 认证、真实组织、授权、会议、Runtime、界面、数据迁移。
 
-### POC-03 —— 待批准
+### POC-03 —— 已实现，待验收
 
 目标：验证双门禁——组织授权与技术执行权限必须同时通过。
 
-候选范围：
+已实现（均有测试）：
 
-- Mandate（授权范围、期限、撤销链）。
-- 组织策略评估（默认拒绝）。
-- Tool Gateway 骨架与技术侧校验。
-- 审批与授权绑定、指纹失效。
+- **Mandate**：完整字段、30 天期限上限、固定 action 目录、结构化 resourceScope 与 constraints。
+- **Delegation**：18 条不扩权校验（子集、风险、时间、深度、委员会、自派、环）。
+- **级联撤销**：父撤销 → 全部后代；委派撤销 → 子授权及后代；按深度降序提交。
+- **可信身份**：`WeakSet` 标记的 ActorContext、`UnavailableAuthenticator` 生产锁定、`TestAuthenticator` 仅测试。
+- **组织策略**：默认拒绝、纯函数确定性、不按职务名放行、异常不 fail-open。
+- **技术门禁**：工具白名单、参数 schema、路径穿越、风险降级、超时、禁网络。
+- **Tool Gateway**：双门禁 + 审批 + 一次性 Permit + 幂等 + 重放防护。
+- **审批**：绑定精确指纹，参数/工具版本/授权链/组织版本变化即失效，5 分钟、一次性。
+- **执行日志**：独立 SQLite 事实域，10 类事件，可重建，与 org_event 完全分离。
+- **Bootstrap**：仅 test_only、仅空组织、动作集合固定、全程可审计。
 
-不做：真实工具接入、真实 MCP。
+测试：285 项全部通过（存储 77 + 领域 110 + 授权 64 + 网关 34）。
+
+测试驱动发现并修复 7 个真实缺陷，详见 `docs/poc/poc-03-authority-and-tool-gateway.md` 第 10.3 节。
+
+**未验收原因**：需你审阅实施报告与威胁模型。
+
+**本阶段不做**：真实 Root、真实工具、真实文件/进程/网络、会议、Runtime、界面。
 
 ### POC-04 —— 待批准
 
