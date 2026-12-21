@@ -28,6 +28,7 @@
     "poc05": "node scripts/poc-05-demo.mjs",
     "test:knowledge": "node --test tests/knowledge/",
     "test:migration": "node --test tests/migration/",
-    "legacy:inventory": "node scripts/legacy-inventory.mjs"
+    "legacy:inventory": "node scripts/legacy-inventory.mjs",
+    "test:server": "node --test tests/server/"
   }
 }

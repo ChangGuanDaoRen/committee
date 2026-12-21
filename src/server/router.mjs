@@ -8,6 +8,38 @@ import {
   assertSameOrigin, readJsonBody, securityHeaders,
 } from './http-security.mjs';
 
+/**
+ * 把领域错误映射成 HTTP 状态码。
+ *
+ * 授权/归属/不存在类错误必须映射到 4xx，不能被当成 500 —— 否则
+ * 客户端无法区分「没权限」与「服务器坏了」，日志也会误报。
+ */
+function mapDomainError(error) {
+  if (Number.isInteger(error?.status)) {
+    return { status: error.status, message: error.message ?? '请求失败' };
+  }
+  const code = String(error?.code ?? '');
+  const message = String(error?.message ?? '请求失败').slice(0, 300);
+
+  // 授权 / 归属 / 分类
+  if (/AUTH_|_ACCESS_DENIED|_OWNER_REQUIRED|_SCOPE_MISMATCH|_ROLE_ASSIGNMENT_REQUIRED|_CLASSIFICATION_MISMATCH/.test(code)) {
+    return { status: 403, message };
+  }
+  // 不存在
+  if (/_NOT_FOUND$/.test(code)) {
+    return { status: 404, message };
+  }
+  // 输入 / 校验
+  if (/INVALID|UNKNOWN_FIELD|UNKNOWN_ACTION|TOO_LARGE|NOT_IMPLEMENTED|_CONFLICT$|REVISION_CONFLICT/.test(code)) {
+    return { status: 400, message };
+  }
+  // 其它领域错误：保守当 400（有明确错误码说明是业务拒绝，不是内部故障）
+  if (code !== '' && !/^HTTP_INTERNAL$/.test(code)) {
+    return { status: 400, message };
+  }
+  return { status: 500, message: '服务器内部错误' };
+}
+
 /** 写方法集合。 */
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -223,12 +255,11 @@ export function createRouter({
 
       throw new HttpError(404, HTTP_ERROR.NOT_FOUND, '接口不存在');
     } catch (error) {
-      // 统一错误响应：不泄漏内部细节
-      const status = Number.isInteger(error?.status) ? error.status : 500;
+      const { status, message } = mapDomainError(error);
       sendJson(res, status, {
         error: {
           code: error?.code ?? HTTP_ERROR.INTERNAL,
-          message: status >= 500 ? '服务器内部错误' : (error?.message ?? '请求失败'),
+          message,
         },
       }, securityHeaders({ isApi: true }));
     }
