@@ -14,9 +14,30 @@ function line(label, value) {
   console.log(`${label.padEnd(22)} ${value}`);
 }
 
+/** Windows 上刚关闭的 SQLite 句柄可能延迟释放，删除要重试。 */
+function cleanup(target, retries = 10) {
+  for (let i = 0; i <= retries; i += 1) {
+    try {
+      fs.rmSync(target, { recursive: true, force: true });
+      return true;
+    } catch (error) {
+      if (i === retries) {
+        console.log(`（临时目录未能删除，可手动清理：${target}）`);
+        return false;
+      }
+      const until = Date.now() + 50 * (i + 1);
+      while (Date.now() < until) { /* 短暂等待句柄释放 */ }
+    }
+  }
+  return false;
+}
+
+let store = null;
+let restored = null;
+
 try {
   console.log(`临时目录：${dir}\n`);
-  const store = openOrgStore({ file });
+  store = openOrgStore({ file });
 
   const events = [
     { streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1', displayName: '合成主体一', kind: 'agent' }, idempotencyKey: 'demo-p1' },
@@ -25,8 +46,8 @@ try {
   ];
   for (const event of events) store.appendEvent(event);
 
-  line('事件条数', store.readEvents('org').length);
-  line('当前流版本', store.currentRevision('org'));
+  line('事件条数', store.readEvents().length);
+  line('当前流版本', store.currentRevision());
 
   const duplicate = store.appendEvent(events[0]);
   line('重复提交幂等', duplicate.duplicate);
@@ -37,34 +58,81 @@ try {
     line('过期版本被拒', error.code);
   }
 
-  const before = store.readProjection();
-  store.db.transaction(() => {
-    store.db.exec('DELETE FROM org_projection_membership');
-    store.db.exec('DELETE FROM org_projection_committee');
-    store.db.exec('DELETE FROM org_projection_principal');
-    store.db.exec('DELETE FROM org_projection_state');
+  // 同一 eventId、不同语义：必须冲突，不得静默去重
+  const fixedId = 'demo-fixed-event';
+  store.appendEvent({
+    streamId: 'org',
+    eventType: 'PrincipalRegistered',
+    payload: { principalId: 'p-fixed', displayName: '固定 id 主体', kind: 'agent' },
+    eventId: fixedId,
+    actorRef: 'actor:A',
   });
-  store.rebuildProjection();
+  try {
+    store.appendEvent({
+      streamId: 'org',
+      eventType: 'PrincipalRegistered',
+      payload: { principalId: 'p-fixed', displayName: '固定 id 主体', kind: 'agent' },
+      eventId: fixedId,
+      actorRef: 'actor:B',
+    });
+  } catch (error) {
+    line('同 eventId 异语义被拒', error.code);
+  }
+
+  // 同一幂等键、不同语义：也必须冲突
+  try {
+    store.appendEvent({
+      streamId: 'org',
+      eventType: 'PrincipalRegistered',
+      payload: { principalId: 'p-other' },
+      idempotencyKey: 'demo-p1',
+    });
+  } catch (error) {
+    line('同幂等键异语义被拒', error.code);
+  }
+
+  // 单流约束
+  try {
+    store.appendEvent({ streamId: 'other', eventType: 'PrincipalRegistered', payload: { principalId: 'x' } });
+  } catch (error) {
+    line('非 org 流被拒', error.code);
+  }
+
+  const before = store.readProjection();
+  const result = store.rebuildProjection();
   const after = store.readProjection();
+  line('重建事件数', result.applied);
   line('重建后与原来一致', JSON.stringify(after) === JSON.stringify(before));
   line('投影与事件一致', store.verifyProjectionConsistency().ok);
   line('完整性检查', store.checkIntegrity().ok);
+  line('库结构版本', store.dbSchemaVersion);
 
   const info = await store.backupTo(backupFile);
   line('备份字节', info.bytes);
   store.close();
+  store = null;
 
   const inspected = inspectOrgStore(backupFile);
   line('备份内事件数', inspected.eventCount);
   line('备份完整性', inspected.integrity.ok);
 
-  const restored = openOrgStore({ file: backupFile });
-  line('恢复库流版本', restored.currentRevision('org'));
-  line('恢复库可继续写', restored.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-2', displayName: '恢复后新增', kind: 'agent' }, expectedRevision: 3 }).event.streamRevision);
+  restored = openOrgStore({ file: backupFile });
+  const restoredRevision = restored.currentRevision();
+  line('恢复库流版本', restoredRevision);
+  const appended = restored.appendEvent({
+    streamId: 'org',
+    eventType: 'PrincipalRegistered',
+    payload: { principalId: 'p-2', displayName: '恢复后新增', kind: 'agent' },
+    expectedRevision: restoredRevision,
+  });
+  line('恢复库可继续写', appended.event.streamRevision);
   restored.close();
+  restored = null;
 
   console.log('\n演示完成：全部检查通过。');
 } finally {
-  fs.rmSync(dir, { recursive: true, force: true });
-  console.log(`已清理临时目录：${dir}`);
+  try { store?.close(); } catch { /* 已关闭 */ }
+  try { restored?.close(); } catch { /* 已关闭 */ }
+  const removed = cleanup(dir);
+  console.log(`临时目录已清理：${removed}`);
 }

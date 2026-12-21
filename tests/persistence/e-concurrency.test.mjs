@@ -11,6 +11,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openOrgStore } from '../../src/persistence/org-store.mjs';
 import { makeTempDir, removeDir, dbPath } from './helpers.mjs';
+import { openStoreWithRawAccess, rawQuery } from './raw-access.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -141,7 +142,7 @@ test('E4：并发下重复幂等键只落一条', async (t) => {
 test('E5：文件锁与 WAL 侧车文件存在（证明用了 WAL 而非回滚日志）', async (t) => {
   const dir = makeTempDir('committee-e5-');
   const file = dbPath(dir);
-  const store = openOrgStore({ file });
+  const store = openStoreWithRawAccess({ file });
   t.after(() => { store.close(); removeDir(dir); });
 
   store.appendEvent({
@@ -150,7 +151,7 @@ test('E5：文件锁与 WAL 侧车文件存在（证明用了 WAL 而非回滚�
     payload: { principalId: 'p-1', displayName: '主体一', kind: 'agent' },
   });
 
-  const journalMode = store.db.get('PRAGMA journal_mode').journal_mode;
+  const journalMode = rawQuery(store, 'PRAGMA journal_mode')[0].journal_mode;
   assert.equal(journalMode, 'wal');
   const files = fs.readdirSync(dir);
   assert.ok(files.includes('org.db'), '主库文件应存在');

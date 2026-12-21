@@ -1,8 +1,23 @@
 # POC-01：Org Store 技术原型
 
-> 日期：2026-12-21
-> 阶段：POC-01（受控技术验证）
-> 结论：**Org Store 原型的七项验收目标全部达成，31 项自动化测试通过。** 但这是存储层原型，不代表组织系统已可用。
+> 日期：2026-12-21（初版），2026-12-21 加固（POC-01.1）
+> 阶段：POC-01 / POC-01.1（受控技术验证）
+> 结论：**Org Store 原型已达成七项验收目标；POC-01.1 完成六项边界加固，测试从 31 项增至 77 项全部通过。** 这仍是存储层原型，不代表组织系统已可用。
+
+## 0. POC-01.1 加固摘要
+
+初版通过后重新审查，发现六个真实边界问题（均有复现读数），已修复：
+
+| 问题 | 初版实际行为 | 加固后 |
+|---|---|---|
+| 暴露原始数据库连接 | `store.db` 可直接 `DELETE FROM org_event`，历史被静默抹除 | 不再暴露；测试需用专用辅助模块显式开启 |
+| 事件无数据库级保护 | 任何拿到连接的人可 UPDATE/DELETE 历史 | 加 BEFORE UPDATE / BEFORE DELETE 触发器，抛 `ORG_EVENT_APPEND_ONLY` |
+| 幂等指纹不完整 | 只比 eventType + payloadHash；不同 streamId、不同 actorRef 被判为重复 | 指纹覆盖 streamId + eventType + payload + actorRef；时间戳不参与 |
+| JSON 规范化有碰撞与非法输出 | `[undefined]` 与 `[null]` 都成 `"[null]"`；`{a:fn}` 输出非法 JSON `{"a":undefined}` | 严格子集：拒绝 undefined 数组元素、function、symbol、bigint、循环引用、非普通对象、NaN/Infinity |
+| 单流契约未落地 | 任意 streamId 可写，投影却只有单一 `org` 标识 | 只接受 `org`，其它值抛 `ORG_UNKNOWN_STREAM` |
+| 数据库版本缺失 | 靠 `CREATE TABLE IF NOT EXISTS` 静默兼容 | `PRAGMA user_version` 独立版本；低于当前则显式迁移，高于当前则拒绝打开 |
+| 异步事务静默失效 | `transaction(async fn)` 先 COMMIT 再跑 await，事务语义丢失 | 拒绝 async 回调与返回 Promise 的回调，错误码 `DB_ASYNC_TRANSACTION_UNSUPPORTED` |
+| 并发竞争未真验证 | E2 是同线程顺序调用两次 | 新增 worker_threads + SharedArrayBuffer 屏障的真并发测试 |
 
 ## 1. 本轮要验证什么
 
@@ -46,18 +61,24 @@
 
 | 字段 | 说明 |
 |---|---|
-| `event_id` | 主键；重复提交同 id 且内容相同视为幂等 |
-| `stream_id` | 流标识（本轮统一 `org`，按实体分流是后续设计） |
+| `event_id` | 主键；重复提交同 id 时按请求指纹判定是否同一件事 |
+| `stream_id` | 流标识（POC-01/POC-02 固定 `org`） |
 | `stream_revision` | 流内版本，从 1 开始，与 `stream_id` 组成唯一约束 |
 | `event_type` | 本轮仅 `PrincipalRegistered` / `CommitteeCreated` / `MembershipGranted` |
-| `schema_version` | 事件结构版本 |
-| `occurred_at` / `recorded_at` | 业务发生时间 / 落库时间 |
-| `actor_ref` | 操作者引用（测试为合成值） |
+| `schema_version` | **事件结构版本**（`EVENT_SCHEMA_VERSION`），与数据库版本无关 |
+| `occurred_at` / `recorded_at` | 业务发生时间（调用方可给）/ 落库时间（系统生成） |
+| `actor_ref` | 操作者引用（测试为合成值）；**参与请求指纹** |
 | `idempotency_key` | 可空；非空时全表唯一 |
-| `payload_json` | 规范化 JSON（键排序） |
-| `payload_hash` | 规范化 JSON 的 SHA-256，用于判定「同键不同内容」 |
+| `payload_json` | 规范 JSON（键排序） |
+| `payload_hash` | payload 规范化后的 SHA-256 |
+| `request_hash` | **请求指纹**：streamId + eventType + payload + actorRef 的 SHA-256 |
 
-**没有 UPDATE 路径，也没有 DELETE 路径。** 代码里不存在对 `org_event` 的修改语句。
+**只追加有两层保护**：
+
+1. 应用层：`org_event` 没有任何 UPDATE/DELETE 代码路径。
+2. 数据库层：`BEFORE UPDATE` / `BEFORE DELETE` 触发器 `RAISE(ABORT, 'ORG_EVENT_APPEND_ONLY: ...')`。
+
+**必须如实说明的边界**：以上两层只能挡住「通过 SQL 连接」的修改。拥有数据库文件写权限的人可以绕过 SQLite 直接改字节，本设计不试图防范这种攻击。若需要防篡改，必须引入哈希链、外部签名或外部审计副本——那是后续阶段的事，不是当前能力。
 
 ### 3.2 流版本（并发仲裁点）
 
@@ -83,9 +104,14 @@
 | 能力 | 实现位置 | 状态 |
 |---|---|---|
 | 数据库打开/关闭、WAL、busy_timeout、外键 | `database-adapter.mjs` | 已实现、已测试 |
+| 数据库结构版本（`PRAGMA user_version`）与显式迁移 | `database-adapter.mjs` / `org-store.mjs` | 已实现、已测试 |
+| 同步事务（拒绝异步回调） | `database-adapter.mjs` | 已实现、已测试 |
 | 事件追加（含 payload 规范化与哈希） | `org-store.mjs` `appendEvent` | 已实现、已测试 |
 | 事件读取（按流、按版本） | `readEvents` / `readAllEvents` / `currentRevision` | 已实现、已测试 |
-| 幂等（eventId、幂等键，同内容成功、异内容冲突） | `appendEvent` | 已实现、已测试 |
+| 幂等（请求指纹：streamId+eventType+payload+actorRef） | `appendEvent` / `requestFingerprint` | 已实现、已测试 |
+| 只追加保护（应用层 + 数据库触发器） | `schema.mjs` `TRIGGERS_SQL` | 已实现、已测试 |
+| 不暴露原始数据库连接 | `openOrgStore` 返回对象 | 已实现、已测试 |
+| 单流契约（只接受 `org`） | `assertStreamId` | 已实现、已测试 |
 | 版本冲突检测 | `appendEvent` `expectedRevision` | 已实现、已测试 |
 | 投影同步更新 | `applyEventToProjection` | 已实现、已测试 |
 | 投影重建 | `rebuildProjection` | 已实现、已测试 |
@@ -93,48 +119,63 @@
 | 完整性检查（integrity_check / quick_check / foreign_key_check） | `checkIntegrity` | 已实现、已测试 |
 | 只读检查（不改字节） | `inspectOrgStore` | 已实现、已测试 |
 | 在线备份 | `backupTo` | 已实现、已测试 |
+| 严格 JSON 规范化 | `canonical-json.mjs` | 已实现、已测试 |
 
 ## 5. 测试结果
 
 命令：`npm run test:persistence`（等价 `node --test tests/persistence/`）
 
 ```
-ℹ tests 31
-ℹ pass 31
+ℹ tests 77
+ℹ pass 77
 ℹ fail 0
 ℹ skipped 0
-ℹ duration_ms ≈ 1200–2500（随机器负载浮动）
+ℹ duration_ms ≈ 3000
 ```
 
 按验收项对应：
 
-| 验收项 | 测试 | 结果 |
-|---|---|---|
-| A 基本写入 | `a-basic.test.mjs` A/A2/A3 | 通过 |
-| B 幂等 | `b-idempotency.test.mjs` B1–B5 | 通过 |
-| C 版本冲突 | `c-revision.test.mjs` C1–C4 | 通过 |
-| D 投影重建 | `d-rebuild.test.mjs` D1–D5 | 通过 |
-| E 并发写入 | `e-concurrency.test.mjs` E1–E5 | 通过 |
-| F 完整性与损坏检测 | `f-integrity.test.mjs` F1–F5 | 通过 |
-| G 备份与恢复 | `g-backup.test.mjs` G1–G4 | 通过 |
+| 验收项 | 测试文件 | 项数 | 结果 |
+|---|---|---|---|
+| A 基本写入 | `a-basic.test.mjs` | 3 | 通过 |
+| B 幂等 | `b-idempotency.test.mjs` | 5 | 通过 |
+| C 版本冲突 | `c-revision.test.mjs` | 4 | 通过 |
+| D 投影重建 | `d-rebuild.test.mjs` | 5 | 通过 |
+| E 并发写入 | `e-concurrency.test.mjs` | 5 | 通过 |
+| F 完整性与损坏检测 | `f-integrity.test.mjs` | 5 | 通过 |
+| G 备份与恢复 | `g-backup.test.mjs` | 4 | 通过 |
+| H 只追加边界（POC-01.1） | `h-append-only.test.mjs` | 7 | 通过 |
+| I 幂等请求语义（POC-01.1） | `i-idempotency-semantics.test.mjs` | 10 | 通过 |
+| J JSON 规范化边界（POC-01.1） | `j-canonical-json.test.mjs` | 12 | 通过 |
+| K 单流/版本/异步事务（POC-01.1） | `k-contracts.test.mjs` | 13 | 通过 |
+| L 真并发版本竞争（POC-01.1） | `l-revision-race.test.mjs` | 4 | 通过 |
 
 ### 5.1 关键测试的做法
 
-- **E3 真并发**：用 `worker_threads` 起 20 个线程同时写同一数据库文件，断言事件总数 20、eventId 无重复、版本连续 1..20、完整性通过。不是「顺序调用假装并发」。
+- **E3 真并发写入**：用 `worker_threads` 起 20 个线程同时写同一数据库文件，断言事件总数 20、eventId 无重复、版本连续 1..20、完整性通过。
 - **E4 并发幂等**：8 个线程用同一 `eventId` + 同一幂等键同时写，断言最终只有 1 条事件。
+- **L1–L4 真并发版本竞争**（POC-01.1 新增）：`worker_threads` + `SharedArrayBuffer` 屏障，所有 worker 先读到同一 `expectedRevision`，再由最后一个到达者 `Atomics.notify` 放行，同时进入提交。断言恰好 1 个成功、其余全部 `ORG_REVISION_CONFLICT`、只新增 1 条事件、版本连续、投影一致、失败者无任何副作用。**这不是顺序调用两次冒充并发**。
 - **F2 截断文件**：把数据库截断到 1/3，断言报 `DB_CORRUPT` 或 malformed，并断言文件字节数与内容未被改写。
 - **F4 页级损坏**：把数据页字节改成 `0xff`，断言 `integrity_check` 发现异常，且检测过程不改写文件。
 - **G3 损坏后恢复**：破坏主库后从备份复制恢复，断言事件数、投影与备份时刻一致，且备份文件本身未被改动。
+- **H2/H3 只追加**：直接用原始连接执行 `UPDATE` / `DELETE`，断言被触发器 `ORG_EVENT_APPEND_ONLY` 阻断，且事件内容未变。
+- **H4 已知边界**：故意摘掉触发器改历史，断言「投影与事件重放不一致」可被发现，并明确记录「有文件控制权的人能改」不在防护范围。
+- **K6 老库迁移**：手工造一个 POC-01 结构（无 `request_hash`、`user_version=0`）的库，断言打开时自动迁移到当前版本、老事件保留、可继续写入、且旧行不会被误判为新请求的幂等命中。
+- **K8/K9 异步事务**：断言 `transaction(async fn)` 与「返回 Promise 的同步函数」都被拒绝且整体回滚，不留部分提交。
 
 ### 5.2 测试中发现并修复的真实缺陷
 
-第一轮测试中 C2、E2 失败：错误码是 `DB_ERROR`，期望 `ORG_REVISION_CONFLICT`。
+**第一轮（POC-01）**：C2、E2 失败，错误码是 `DB_ERROR`，期望 `ORG_REVISION_CONFLICT`。
 
 原因：`database-adapter.mjs` 的事务包装把事务体内抛出的领域错误统一包成了 `DatabaseError`，吃掉了 `OrgStoreError.code`。
 
 修复：事务体内抛出的 `ORG_*` 领域错误原样上抛，只有 SQLite 原始错误才包装分类。
 
-这条修复是测试驱动出来的，不是事后补的；修复后 C2、E2 通过。
+**第二轮（POC-01.1）**：K1 首次运行失败。
+
+原因：测试把 `streamId: undefined` 期望为「拒绝」，但实现把 `undefined` 当默认值取 `'org'`。
+
+判定：这是**测试写错了，不是实现错了**。`undefined` 取默认值是有意行为（与读接口默认参数一致）。已修正测试为「`undefined` 取默认、`null`/空串/其它值拒绝」，而不是改实现去迎合错误断言。
 
 ## 6. 数据安全
 
@@ -160,6 +201,9 @@
 6. **没有事件 schema 演进机制**。`schema_version` 字段存在，但没有 upcast/迁移路径。
 7. **没有加密**。数据库文件是明文的。未来若存敏感组织信息，需要文件级或字段级加密方案。
 8. **没有访问控制**。Org Store 本身不做鉴权，任何能打开文件的人都能读写。这在 POC-01 范围内，但 POC-03 之前必须补上边界。
+9. **只追加保护不是防篡改**。触发器只挡 SQL 层 UPDATE/DELETE；有数据库文件写权限的人可绕过（H4 已实测并记录）。防篡改需哈希链或外部签名，未实现。
+10. **单流全局串行**。所有写入排在同一流，事件量上去后写入吞吐受限。这是有意的简化，不是疏忽。
+11. **`org_projection_membership.role` 是技术债**。POC-01 把职务放在成员表里，与 POC-02 设计（职务独立为 RoleAssignment）冲突，需在 POC-02 迁移掉。
 
 ### 7.2 未验证的假设
 
@@ -172,18 +216,21 @@
 
 ## 8. 是否建议进入 POC-02
 
-**建议进入，但有两个前置条件。**
+**建议进入，但有一个阻塞性待决项。**
 
 理由：
 
-- POC-01 的七项验收全部达成，且有自动化测试守住。
-- 存储层抽象已隔离驱动，后续换驱动不需要重写领域层。
-- 事件 + 投影 + 版本 + 幂等这套骨架，足够支撑 POC-02 的实体建模。
+- POC-01 七项验收 + POC-01.1 六项加固全部达成，77 项测试守住。
+- 存储层抽象已隔离驱动，后续换驱动不需重写领域层。
+- 事件 + 投影 + 版本 + 幂等 + 只追加这套骨架，足够支撑 POC-02 的实体建模。
+- 单流选择已明确落地（非“假接口”），POC-02 不再受此阻塞。
+- POC-02 领域模型设计已交付：`docs/poc/poc-02-domain-model-design.md`。
 
-前置条件：
+阻塞项：
 
-1. 你先确认 POC-02 的范围（哪些实体、哪些不变量、是否包含 Charter 版本）。
-2. 先明确「流」的划分方式（单流还是按实体分流），因为这会直接影响 POC-02 的实体设计。本轮用单流是为了简化，不代表最终设计。
+- **D-8：撤销成员资格时，其有效职务是级联撤销还是挂起。** 这是唯一会改变核心不变量（「任何 `active` RoleAssignment 的 Membership 必然 `active`」）的选择。未定之前不应开始 POC-02 实现，否则要返工。
+
+其余 D-1～D-14 多数只影响事件目录大小或后续扩展，可以边实现边定，但 D-8 不行。
 
 不建议现在做的：
 
@@ -203,16 +250,25 @@ npm run poc01           # 临时目录演示，结束自动清理
 
 | 文件 | 作用 |
 |---|---|
-| `src/persistence/database-adapter.mjs` | 唯一接触 `node:sqlite` 的适配层 |
-| `src/persistence/schema.mjs` | 表结构、事件类型、schema 版本 |
-| `src/persistence/org-store.mjs` | 事件追加、幂等、版本、投影、重建、完整性、备份 |
+| `src/persistence/database-adapter.mjs` | 唯一接触 `node:sqlite` 的适配层；同步事务、版本、完整性、备份 |
+| `src/persistence/canonical-json.mjs` | 严格 JSON 规范化（拒绝 undefined/function/symbol/bigint/循环/非普通对象） |
+| `src/persistence/schema.mjs` | 表结构、触发器、迁移、DB/事件双版本、单流常量 |
+| `src/persistence/org-store.mjs` | 事件追加、请求指纹、单流约束、版本、投影、重建、完整性、备份 |
 | `tests/persistence/helpers.mjs` | 临时目录、清理、样例事件 |
-| `tests/persistence/a-basic.test.mjs` | 测试 A |
-| `tests/persistence/b-idempotency.test.mjs` | 测试 B |
-| `tests/persistence/c-revision.test.mjs` | 测试 C |
-| `tests/persistence/d-rebuild.test.mjs` | 测试 D |
-| `tests/persistence/e-concurrency.test.mjs` | 测试 E |
-| `tests/persistence/e-writer.worker.mjs` | E 测试的写线程 |
-| `tests/persistence/f-integrity.test.mjs` | 测试 F |
-| `tests/persistence/g-backup.test.mjs` | 测试 G |
+| `tests/persistence/raw-access.mjs` | 测试专用：显式开启原始连接、绕过触发器 |
+| `tests/persistence/a-basic.test.mjs` | A 基本写入（3） |
+| `tests/persistence/b-idempotency.test.mjs` | B 幂等（5） |
+| `tests/persistence/c-revision.test.mjs` | C 版本冲突（4） |
+| `tests/persistence/d-rebuild.test.mjs` | D 投影重建（5） |
+| `tests/persistence/e-concurrency.test.mjs` | E 并发写入（5） |
+| `tests/persistence/e-writer.worker.mjs` | E 写线程 |
+| `tests/persistence/f-integrity.test.mjs` | F 完整性与损坏检测（5） |
+| `tests/persistence/g-backup.test.mjs` | G 备份与恢复（4） |
+| `tests/persistence/h-append-only.test.mjs` | H 只追加边界（7，POC-01.1） |
+| `tests/persistence/i-idempotency-semantics.test.mjs` | I 幂等请求语义（10，POC-01.1） |
+| `tests/persistence/j-canonical-json.test.mjs` | J JSON 规范化边界（12，POC-01.1） |
+| `tests/persistence/k-contracts.test.mjs` | K 单流/版本/异步事务（13，POC-01.1） |
+| `tests/persistence/l-revision-race.test.mjs` | L 真并发版本竞争（4，POC-01.1） |
+| `tests/persistence/e-race.worker.mjs` | L 屏障竞争线程 |
 | `scripts/poc-01-demo.mjs` | 端到端演示脚本 |
+| `docs/poc/poc-02-domain-model-design.md` | POC-02 领域模型设计（只设计，未实现） |

@@ -2,7 +2,7 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**研究阶段已完成第一轮，正在做受控技术验证（POC-01）。** 尚未实现任何真实组织，也没有接入真实委员。
+当前状态：**研究阶段已完成第一轮；POC-01 存储原型已完成并加固；POC-02 领域模型设计已交付，等待批准。** 尚未实现任何真实组织，也没有接入真实委员。
 
 ---
 
@@ -53,10 +53,14 @@ Committee 要补的正是这一层。它不重造 Runtime，而是把制度做�
 ```
 研究阶段（已完成第一轮）
   └─ 前人工作与项目对比、组织模型、技术路线、TDR 草案
-POC-01（本轮）
+POC-01（已完成初版）
   └─ Org Store：持久化、事件追加、版本控制、幂等、并发、投影重建、完整性、备份恢复
-POC-02 起（未开始，未批准）
-  └─ 最小组织实体、授权与 Tool Gateway、Runtime Adapter、会议与决议、界面与迁移
+POC-01.1（已完成，待审阅）
+  └─ 存储契约加固：只追加保护、完整请求指纹、严格 JSON、单流契约、双版本、异步事务拒绝、真并发竞争
+POC-02（设计已交付，待批准）
+  └─ 最小组织实体：Principal / Committee / Membership / RoleDefinition / RoleAssignment
+POC-03 起（未开始）
+  └─ 授权与 Tool Gateway、Runtime Adapter、会议与决议、界面与迁移
 ```
 
 完整路线见 [`docs/PROJECT-ROADMAP.md`](docs/PROJECT-ROADMAP.md)。
@@ -74,13 +78,12 @@ POC-02 起（未开始，未批准）
 | [`docs/research/20261221-committee-prior-art-and-project-comparison.md`](docs/research/20261221-committee-prior-art-and-project-comparison.md) | 主报告：前人工作、项目源码审查、许可证、四种技术路线与推荐架构 |
 | [`docs/research/20261221-committee-project-comparison-matrix.md`](docs/research/20261221-committee-project-comparison-matrix.md) | 能力矩阵、成熟度评分、复用边界 |
 | [`docs/research/20261221-committee-technical-decision-records.md`](docs/research/20261221-committee-technical-decision-records.md) | 20 条 TDR 草案（建议，待批准） |
-| [`docs/poc/poc-01-org-store.md`](docs/poc/poc-01-org-store.md) | POC-01 实施记录、测试结果、已知限制 |
+| [`docs/poc/poc-01-org-store.md`](docs/poc/poc-01-org-store.md) | POC-01 / POC-01.1 实施记录、测试结果、已知限制 |
+| [`docs/poc/poc-02-domain-model-design.md`](docs/poc/poc-02-domain-model-design.md) | POC-02 领域模型设计（只设计，未实现） |
 
 ## 六、当前正在做什么
 
-POC-01：验证组织数据能否可靠保存、更新、恢复、重建。
-
-只做存储层，不做 Root、不做真实委员、不做会议、不接 Runtime、不接工具。
+POC-01 已完成（含 POC-01.1 加固）。POC-02 的设计已交付，但**尚未开始实现**，因为有一个制度选择需要你先定：撤销成员资格时，其有效职务是级联撤销还是挂起。
 
 代码在 `src/persistence/`，测试在 `tests/persistence/`。
 
@@ -106,8 +109,9 @@ npm run poc01
 | 阶段 | 目标 | 状态 |
 |---|---|---|
 | 研究阶段 | 总体架构、组织模型、前人工作 | 已完成第一轮 |
-| POC-01 | Org Store、事务、事件、投影、恢复 | 本轮实施 |
-| POC-02 | 最小组织实体（委员会、成员、职务） | 待批准 |
+| POC-01 | Org Store、事务、事件、投影、恢复 | 已完成初版 |
+| POC-01.1 | 存储契约加固 | 已完成，待审阅 |
+| POC-02 | 最小组织实体（委员会、成员、职务） | 设计已交付，待批准 |
 | POC-03 | 授权与 Tool Gateway 双门禁 | 待批准 |
 | POC-04 | Runtime Adapter 与 my-agent 接入 | 待批准 |
 | POC-05 | Meeting / Proposal / Vote / Decision | 待批准 |
