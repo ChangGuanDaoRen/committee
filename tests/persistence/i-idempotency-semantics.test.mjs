@@ -43,7 +43,7 @@ test('I3：同 eventId 但 eventType 不同 → 冲突', (t) => {
   const s = store(t, 'committee-i3-');
   s.appendEvent({ ...base, eventId: 'e3' });
   assert.throws(
-    () => s.appendEvent({ ...base, eventId: 'e3', eventType: 'CommitteeCreated', payload: { committeeId: 'c-1' } }),
+    () => s.appendEvent({ ...base, eventId: 'e3', eventType: 'CommitteeCreated', payload: { committeeId: 'c-1', name: '合成委员会', parentCommitteeId: null } }),
     (e) => e.code === 'ORG_EVENT_ID_CONFLICT',
   );
 });
@@ -84,7 +84,7 @@ test('I7：同幂等键但 payload 不同 → 冲突', (t) => {
   const s = store(t, 'committee-i7-');
   s.appendEvent({ ...base, idempotencyKey: 'k2' });
   assert.throws(
-    () => s.appendEvent({ ...base, idempotencyKey: 'k2', payload: { principalId: 'p-9' } }),
+    () => s.appendEvent({ ...base, idempotencyKey: 'k2', payload: { principalId: 'p-9', displayName: '另一个', kind: 'agent' } }),
     (e) => e.code === 'ORG_IDEMPOTENCY_CONFLICT',
   );
 });
@@ -107,7 +107,7 @@ test('I9：请求指纹覆盖四个语义字段，且与时间无关', () => {
   assert.notEqual(a, requestFingerprint({ ...base, actorRef: 'actor:B' }), 'actorRef 必须进入指纹');
   assert.notEqual(a, requestFingerprint({ ...base, eventType: 'CommitteeCreated' }), 'eventType 必须进入指纹');
   assert.notEqual(a, requestFingerprint({ ...base, streamId: 'other' }), 'streamId 必须进入指纹');
-  assert.notEqual(a, requestFingerprint({ ...base, payload: { principalId: 'p-2' } }), 'payload 必须进入指纹');
+  assert.notEqual(a, requestFingerprint({ ...base, payload: { principalId: 'p-2', displayName: '主体一', kind: 'agent' } }), 'payload 必须进入指纹');
 });
 
 test('I10：payload 键顺序不影响指纹', (t) => {

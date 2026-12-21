@@ -1,5 +1,19 @@
 # POC-02 领域模型设计：最小组织实体
 
+> **实施状态（2026-12-21 追加）**：本设计已在 POC-02 中实施，实施报告见
+> [`poc-02-domain-core.md`](poc-02-domain-core.md)。以下为设计原文，保留不改。
+>
+> **实施中被采纳的决定**：Principal 三类型与 Root 唯一性；Member 不作独立实体（读模型）；
+> Committee 单 active 顶级、环检测、归档前置条件；Membership 独立有效期、重加入新 id、
+> 不承载 Role；RoleDefinition 与 RoleAssignment 分离；**D-8 采用级联撤销**（active RoleAssignment
+> ⇒ active Membership）。
+>
+> **实施中被推迟的**：`charterRevisionRef` 仅保留字段，未实现章程内容；成员有效期与自动到期；
+> 职务继承；代理任命；委员会改名与 Principal 改名事件；职务定义撤销事件。
+>
+> **实施中新增的**：`CommitteeArchived` 会级联撤销该委员会全部 active 成员与职务（设计原文只写了
+> 「撤销该委员会所有 active RoleAssignment / Membership」，实施时确认顺序为「先职务后成员」）。
+
 > 日期：2026-12-21
 > 阶段：POC-01.1 的设计产出（**只写设计，不实现业务代码**）
 > 前置：POC-01 Org Store 已验证事件存储、幂等、版本、投影重建、完整性、备份恢复

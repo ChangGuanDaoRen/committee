@@ -2,7 +2,7 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**研究阶段已完成第一轮；POC-01 存储原型已完成并加固；POC-02 领域模型设计已交付，等待批准。** 尚未实现任何真实组织，也没有接入真实委员。
+当前状态：**研究阶段已完成第一轮；POC-01 存储原型已完成并加固；POC-02 组织领域内核已实现，等待验收。** 尚未实现任何真实组织，也没有接入真实委员。
 
 ---
 
@@ -57,8 +57,9 @@ POC-01（已完成初版）
   └─ Org Store：持久化、事件追加、版本控制、幂等、并发、投影重建、完整性、备份恢复
 POC-01.1（已完成，待审阅）
   └─ 存储契约加固：只追加保护、完整请求指纹、严格 JSON、单流契约、双版本、异步事务拒绝、真并发竞争
-POC-02（设计已交付，待批准）
+POC-02（已实现，待验收）
   └─ 最小组织实体：Principal / Committee / Membership / RoleDefinition / RoleAssignment
+     含级联撤销、原子批量事件、v3 迁移、历史事件兼容、五类投影重建
 POC-03 起（未开始）
   └─ 授权与 Tool Gateway、Runtime Adapter、会议与决议、界面与迁移
 ```
@@ -79,13 +80,18 @@ POC-03 起（未开始）
 | [`docs/research/20261221-committee-project-comparison-matrix.md`](docs/research/20261221-committee-project-comparison-matrix.md) | 能力矩阵、成熟度评分、复用边界 |
 | [`docs/research/20261221-committee-technical-decision-records.md`](docs/research/20261221-committee-technical-decision-records.md) | 20 条 TDR 草案（建议，待批准） |
 | [`docs/poc/poc-01-org-store.md`](docs/poc/poc-01-org-store.md) | POC-01 / POC-01.1 实施记录、测试结果、已知限制 |
-| [`docs/poc/poc-02-domain-model-design.md`](docs/poc/poc-02-domain-model-design.md) | POC-02 领域模型设计（只设计，未实现） |
+| [`docs/poc/poc-02-domain-model-design.md`](docs/poc/poc-02-domain-model-design.md) | POC-02 领域模型设计（设计原文，顶部附实施状态） |
+| [`docs/poc/poc-02-domain-core.md`](docs/poc/poc-02-domain-core.md) | POC-02 实施报告：领域模型、不变量、事件、迁移、测试矩阵、已知限制 |
 
 ## 六、当前正在做什么
 
-POC-01 已完成（含 POC-01.1 加固）。POC-02 的设计已交付，但**尚未开始实现**，因为有一个制度选择需要你先定：撤销成员资格时，其有效职务是级联撤销还是挂起。
+POC-01 与 POC-01.1 已完成。POC-02（Organization Domain Core）已实现，**等待你验收**。
 
-代码在 `src/persistence/`，测试在 `tests/persistence/`。
+已能做的事：注册主体、建立多级委员会（含环检测）、授予与撤销成员资格、定义与任命职务、级联撤销、查询组织树与成员列表、从事件重建投影、备份与恢复。
+
+还不能做的事：没有任何身份认证与授权（能调用 API 就能写）、没有会议、没有 Runtime、没有界面。
+
+代码在 `src/persistence/`（存储）与 `src/domain/`（领域），测试在 `tests/persistence/` 与 `tests/domain/`。
 
 ## 七、运行与测试
 
@@ -95,11 +101,17 @@ POC-01 已完成（含 POC-01.1 加固）。POC-02 的设计已交付，但**尚
 # 全部测试
 npm test
 
-# 只跑 POC-01 存储测试
+# 只跑存储测试（77 项）
 npm run test:persistence
 
-# 在临时目录跑一遍完整演示（写入→重建→备份→恢复），结束自动清理
+# 只跑领域测试（103 项）
+npm run test:domain
+
+# POC-01 演示：存储层写入→重建→备份→恢复
 npm run poc01
+
+# POC-02 演示：组织领域内核 21 步（含级联撤销、环拒绝、迁移兼容）
+npm run poc02
 ```
 
 测试全部使用系统临时目录，不读取、不写入任何真实项目数据。
@@ -110,8 +122,8 @@ npm run poc01
 |---|---|---|
 | 研究阶段 | 总体架构、组织模型、前人工作 | 已完成第一轮 |
 | POC-01 | Org Store、事务、事件、投影、恢复 | 已完成初版 |
-| POC-01.1 | 存储契约加固 | 已完成，待审阅 |
-| POC-02 | 最小组织实体（委员会、成员、职务） | 设计已交付，待批准 |
+| POC-01.1 | 存储契约加固 | 已完成 |
+| POC-02 | 最小组织实体（委员会、成员、职务） | 已实现，待验收 |
 | POC-03 | 授权与 Tool Gateway 双门禁 | 待批准 |
 | POC-04 | Runtime Adapter 与 my-agent 接入 | 待批准 |
 | POC-05 | Meeting / Proposal / Vote / Decision | 待批准 |
@@ -123,8 +135,9 @@ npm run poc01
 
 明确不做（本轮及近期）：
 
-- 不实现真实 Root 身份与根凭据。
+- 不实现真实 Root 身份与根凭据。`user-root` 目前只是领域类型与合成测试数据。
 - 不初始化真实中央委员会，不任命真实委员。
+- 不实现授权判定（Mandate / Tool Gateway）。**当前领域服务不做鉴权**：能调用 API 就能写。
 - 不实现完整会议与表决制度。
 - 不接模型、不接 MCP、不接 Agent Runtime。
 - 不做前端管理面板。

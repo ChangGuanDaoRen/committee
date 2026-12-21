@@ -94,7 +94,7 @@ test('L2：12 个 worker 抢同一版本，仍然只有一个成功', async (t) 
   setup.appendEvent({
     streamId: 'org',
     eventType: 'PrincipalRegistered',
-    payload: { principalId: 'p-base' },
+    payload: { principalId: 'p-base', displayName: '基线主体', kind: 'agent' },
     eventId: 'evt-base-2',
   });
   setup.close();
@@ -135,7 +135,7 @@ test('L4：竞争失败不留下任何副作用', async (t) => {
   const dir = makeTempDir('committee-l4-');
   const file = dbPath(dir);
   const setup = openOrgStore({ file });
-  setup.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-base' }, eventId: 'evt-b4' });
+  setup.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-base', displayName: '基线主体', kind: 'agent' }, eventId: 'evt-b4' });
   const beforeProjection = setup.readProjection();
   setup.close();
 

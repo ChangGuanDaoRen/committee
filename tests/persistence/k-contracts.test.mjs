@@ -6,7 +6,7 @@ import path from 'node:path';
 import { openOrgStore, inspectOrgStore } from '../../src/persistence/org-store.mjs';
 import { openDatabase } from '../../src/persistence/database-adapter.mjs';
 import { DB_SCHEMA_VERSION, EVENT_SCHEMA_VERSION, STREAM_ID } from '../../src/persistence/schema.mjs';
-import { makeTempDir, removeDir, dbPath, sampleEvents } from './helpers.mjs';
+import { makeTempDir, removeDir, dbPath, sampleEvents, makeTempDirFor } from './helpers.mjs';
 
 // ---------------------------------------------------------------------------
 // 3.4 单流契约
@@ -21,13 +21,13 @@ test('K1：只接受单一流 org，其它 streamId 被拒绝', (t) => {
   assert.equal(s.streamId, 'org');
 
   // undefined 表示「用默认流」，这是有意的便利行为，与读接口默认值一致
-  const withDefault = s.appendEvent({ streamId: undefined, eventType: 'PrincipalRegistered', payload: { principalId: 'p-default' } });
+  const withDefault = s.appendEvent({ streamId: undefined, eventType: 'PrincipalRegistered', payload: { principalId: 'p-default', displayName: '默认流主体', kind: 'agent' } });
   assert.equal(withDefault.event.streamId, 'org');
 
   // 其余值必须拒绝
   for (const bad of ['other', 'committee:c-1', 'ORG', '', null]) {
     assert.throws(
-      () => s.appendEvent({ streamId: bad, eventType: 'PrincipalRegistered', payload: { principalId: 'p' } }),
+      () => s.appendEvent({ streamId: bad, eventType: 'PrincipalRegistered', payload: { principalId: 'p', displayName: '主体', kind: 'agent' } }),
       (e) => e.code === 'ORG_UNKNOWN_STREAM' || e.code === 'ORG_INVALID_INPUT',
       `streamId=${String(bad)} 应被拒绝`,
     );
@@ -40,7 +40,7 @@ test('K2：读取接口同样受单流约束', (t) => {
   const s = openOrgStore({ file: dbPath(dir) });
   t.after(() => { s.close(); removeDir(dir); });
 
-  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1' } });
+  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1', displayName: '主体一', kind: 'agent' } });
   assert.equal(s.readEvents().length, 1, '默认参数即可读');
   assert.equal(s.readEvents('org').length, 1);
   assert.throws(() => s.readEvents('other'), (e) => e.code === 'ORG_UNKNOWN_STREAM');
@@ -62,10 +62,10 @@ test('K3：库里只有 org 一个流', (t) => {
 // ---------------------------------------------------------------------------
 
 test('K4：新库写入 DB_SCHEMA_VERSION，与事件版本独立', (t) => {
-  const dir = makeTempDir('committee-k4-');
+  const dir = makeTempDirFor(t, 'committee-k4-');
   const file = dbPath(dir);
   const s = openOrgStore({ file });
-  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1' } });
+  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1', displayName: '主体一', kind: 'agent' } });
   s.close();
 
   assert.notEqual(DB_SCHEMA_VERSION, undefined);
@@ -85,10 +85,10 @@ test('K4：新库写入 DB_SCHEMA_VERSION，与事件版本独立', (t) => {
 });
 
 test('K5：user_version 高于程序支持时拒绝打开', (t) => {
-  const dir = makeTempDir('committee-k5-');
+  const dir = makeTempDirFor(t, 'committee-k5-');
   const file = dbPath(dir);
   const s = openOrgStore({ file });
-  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1' } });
+  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1', displayName: '主体一', kind: 'agent' } });
   s.close();
 
   const raw = openDatabase(file);
@@ -102,7 +102,7 @@ test('K5：user_version 高于程序支持时拒绝打开', (t) => {
 });
 
 test('K6：POC-01 老库（user_version=0）能自动迁移到当前版本', (t) => {
-  const dir = makeTempDir('committee-k6-');
+  const dir = makeTempDirFor(t, 'committee-k6-');
   const file = dbPath(dir);
 
   // 手工造一个 POC-01 结构的库：有表、无 request_hash、user_version=0
@@ -150,7 +150,7 @@ test('K6：POC-01 老库（user_version=0）能自动迁移到当前版本', (t)
   assert.equal(s.readProjection().principals.length, 1);
 
   // 迁移后的库可继续写入
-  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-new' } });
+  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-new', displayName: '新主体', kind: 'agent' } });
   assert.equal(s.readEvents().length, 2);
   assert.equal(s.verifyProjectionConsistency().ok, true);
 
@@ -165,7 +165,7 @@ test('K7：迁移是幂等的，反复打开不重复执行', (t) => {
   const dir = makeTempDir('committee-k7-');
   const file = dbPath(dir);
   let s = openOrgStore({ file });
-  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1' } });
+  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1', displayName: '主体一', kind: 'agent' } });
   s.close();
 
   for (let i = 0; i < 3; i += 1) {
@@ -250,7 +250,7 @@ test('K12：Org Store 的写入路径不受异步事务影响（内部全同步�
   const result = s.appendEvent({
     streamId: 'org',
     eventType: 'PrincipalRegistered',
-    payload: { principalId: 'p-1' },
+    payload: { principalId: 'p-1', displayName: '主体一', kind: 'agent' },
   });
   assert.equal(result instanceof Promise, false, 'appendEvent 必须是同步返回');
   assert.equal(result.duplicate, false);
@@ -261,7 +261,7 @@ test('K13：备份文件也带正确版本标记', async (t) => {
   const dir = makeTempDir('committee-k13-');
   const s = openOrgStore({ file: dbPath(dir) });
   t.after(() => { s.close(); removeDir(dir); });
-  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1' } });
+  s.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1', displayName: '主体一', kind: 'agent' } });
 
   const target = path.join(dir, 'backup', 'b.db');
   await s.backupTo(target);

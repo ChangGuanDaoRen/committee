@@ -23,18 +23,22 @@ test('A：基本写入与投影更新', async (t) => {
     'PrincipalRegistered', 'CommitteeCreated', 'MembershipGranted',
   ]);
   assert.equal(stored[0].payload.principalId, 'p-1');
-  assert.equal(stored[0].schemaVersion, 1);
+  assert.equal(stored[0].schemaVersion, 2, 'POC-02 起新事件为 v2');
   assert.equal(store.currentRevision('org'), 3);
 
-  // 投影：三类实体各一条
+  // 投影：五类实体，本用例只产生前三条
   const projection = store.readProjection();
   assert.equal(projection.principals.length, 1);
   assert.equal(projection.committees.length, 1);
   assert.equal(projection.memberships.length, 1);
+  assert.equal(projection.roleDefinitions.length, 0);
+  assert.equal(projection.roleAssignments.length, 0);
   assert.equal(projection.principals[0].principal_id, 'p-1');
   assert.equal(projection.principals[0].display_name, '合成主体一');
   assert.equal(projection.committees[0].committee_id, 'c-1');
-  assert.equal(projection.memberships[0].role, 'member');
+  // POC-02 起 membership 不再承载 role，职务由 RoleAssignment 表达
+  assert.equal(Object.hasOwn(projection.memberships[0], 'role'), false);
+  assert.equal(projection.memberships[0].status, 'active');
 
   // 事件文件确实落盘
   assert.ok(path.basename(store.file) === 'org.db');
@@ -68,7 +72,7 @@ test('A3：payload 缺失必填字段时整笔回滚', async (t) => {
 
   assert.throws(
     () => store.appendEvent({ streamId: 'org', eventType: 'PrincipalRegistered', payload: {} }),
-    (error) => error.code === 'ORG_INVALID_PAYLOAD',
+    (error) => error.code === 'ORG_INVALID_INPUT',
   );
   // 事件与流版本都必须回滚
   assert.equal(store.readEvents('org').length, 0);

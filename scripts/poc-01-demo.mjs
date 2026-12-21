@@ -39,10 +39,12 @@ try {
   console.log(`临时目录：${dir}\n`);
   store = openOrgStore({ file });
 
+  // 注意：本演示走的是 POC-01 遗留格式（schemaVersion=1，MembershipGranted 带 role）。
+  // 目的是展示存储层与历史兼容路径；POC-02 起新事件不再带 role，见 npm run poc02。
   const events = [
-    { streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1', displayName: '合成主体一', kind: 'agent' }, idempotencyKey: 'demo-p1' },
-    { streamId: 'org', eventType: 'CommitteeCreated', payload: { committeeId: 'c-1', name: '合成中央委员会', parentId: null }, idempotencyKey: 'demo-c1' },
-    { streamId: 'org', eventType: 'MembershipGranted', payload: { membershipId: 'm-1', principalId: 'p-1', committeeId: 'c-1', role: 'member' }, idempotencyKey: 'demo-m1' },
+    { streamId: 'org', eventType: 'PrincipalRegistered', payload: { principalId: 'p-1', displayName: '合成主体一', kind: 'agent' }, idempotencyKey: 'demo-p1', schemaVersion: 1 },
+    { streamId: 'org', eventType: 'CommitteeCreated', payload: { committeeId: 'c-1', name: '合成中央委员会', parentCommitteeId: null }, idempotencyKey: 'demo-c1', schemaVersion: 1 },
+    { streamId: 'org', eventType: 'MembershipGranted', payload: { membershipId: 'm-1', principalId: 'p-1', committeeId: 'c-1', role: 'member' }, idempotencyKey: 'demo-m1', schemaVersion: 1 },
   ];
   for (const event of events) store.appendEvent(event);
 
@@ -66,6 +68,7 @@ try {
     payload: { principalId: 'p-fixed', displayName: '固定 id 主体', kind: 'agent' },
     eventId: fixedId,
     actorRef: 'actor:A',
+    schemaVersion: 1,
   });
   try {
     store.appendEvent({
@@ -84,8 +87,9 @@ try {
     store.appendEvent({
       streamId: 'org',
       eventType: 'PrincipalRegistered',
-      payload: { principalId: 'p-other' },
+      payload: { principalId: 'p-other', displayName: '另一个', kind: 'agent' },
       idempotencyKey: 'demo-p1',
+      schemaVersion: 1,
     });
   } catch (error) {
     line('同幂等键异语义被拒', error.code);
@@ -93,7 +97,7 @@ try {
 
   // 单流约束
   try {
-    store.appendEvent({ streamId: 'other', eventType: 'PrincipalRegistered', payload: { principalId: 'x' } });
+    store.appendEvent({ streamId: 'other', eventType: 'PrincipalRegistered', payload: { principalId: 'x', displayName: 'X', kind: 'agent' }, schemaVersion: 1 });
   } catch (error) {
     line('非 org 流被拒', error.code);
   }
@@ -124,6 +128,7 @@ try {
     eventType: 'PrincipalRegistered',
     payload: { principalId: 'p-2', displayName: '恢复后新增', kind: 'agent' },
     expectedRevision: restoredRevision,
+    schemaVersion: 1,
   });
   line('恢复库可继续写', appended.event.streamRevision);
   restored.close();

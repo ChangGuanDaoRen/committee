@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { openOrgStore, inspectOrgStore } from '../../src/persistence/org-store.mjs';
 import { openDatabase } from '../../src/persistence/database-adapter.mjs';
-import { makeTempDir, removeDir, dbPath, sampleEvents } from './helpers.mjs';
+import { makeTempDir, removeDir, dbPath, sampleEvents, makeTempDirFor } from './helpers.mjs';
 
 test('F1：健康库的 integrity_check 与 foreign_key_check 都通过', async (t) => {
   const dir = makeTempDir('committee-f1-');
@@ -124,7 +124,7 @@ test('F4：页级损坏（篡改数据页）被 integrity_check 发现', async (
 });
 
 test('F5：inspectOrgStore 只读检查不修改文件', async (t) => {
-  const dir = makeTempDir('committee-f5-');
+  const dir = makeTempDirFor(t, 'committee-f5-');
   const file = dbPath(dir);
   const store = openOrgStore({ file });
   for (const event of sampleEvents()) store.appendEvent(event);
