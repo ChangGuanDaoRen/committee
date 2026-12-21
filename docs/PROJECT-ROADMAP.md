@@ -22,8 +22,8 @@
 | POC-01.1 | 存储契约加固 | **已完成** |
 | POC-01.2 | 快照与 revision 一致性修复 | **已完成** |
 | POC-02 | 最小组织实体（Organization Domain Core） | **已完成** |
-| POC-03 | 授权与 Tool Gateway 双门禁 | **已实现，待验收** |
-| POC-04 | Runtime Adapter 和 my-agent 接入 | 待批准 |
+| POC-03 | 授权与 Tool Gateway 双门禁 | **已完成** |
+| POC-04 | Runtime Adapter 与 my-agent 受控接入 | **已实现，待验收** |
 | POC-05 | Meeting、Proposal、Vote、Decision | 待批准 |
 | POC-06 | 用户界面、知识档案和旧项目迁移 | 待批准 |
 
@@ -104,6 +104,49 @@ POC-03 前置修复：领域服务原先分两步读状态（readProjection 再 
 
 **本阶段不做**：Root 认证、真实组织、授权、会议、Runtime、界面、数据迁移。
 
+### POC-04 —— 已实现，待验收
+
+目标：验证「组织授权 → Runtime 门禁 → 受控执行 → 工具仍经 Gateway」这条完整链路，
+并证明执行引擎可替换。
+
+已实现（均有测试）：
+
+- **Runtime Action Catalog**：7 个 `runtime.*` 动作 + 5 个系统保护动作（Adapter 管理）。
+- **Runtime Adapter 合同**：11 个必需方法 + 可选 `resumeRun`；参数边界运行时检查。
+- **Capability Manifest**：12 个能力三态；`unknown ≠ true`；原生能力声明 true 直接拒绝；
+  `gatewayProxyOnly` 必须为 true。
+- **Adapter Registry**：ID 唯一、Manifest 严格校验、身份核验。
+- **Runtime Policy Gate**：与 Organization Gate 是 AND；异常不 fail-open。
+- **独立 Run 事实域**：`runtime.db`，16 类事件、连续 sequence、只追加触发器、
+  幂等、投影重建与一致性校验、Outbox、Artifact 元数据。
+- **Run 状态机**：13 状态；禁止 `requested→running`、`running→failed`、
+  `cancelling→cancelled`；`outcome_unknown` 是一等状态。
+- **Run Proof**：32 字节随机、Parent 只存 hash、`timingSafeEqual`、一次性。
+- **Artifact Store**：artifactId 白名单、路径越界检查、原子 rename、SHA-256 校验。
+- **Fake Adapter**：完整合同参考实现（含 Resume），故障注入。
+- **my-agent Adapter**：独立 Worker 进程直接调用 `runCoordinator`，
+  显式 `runtime={tools:[proxy]}` 与 `childRunManager:null`。
+- **Bridge Protocol**：16 种消息、1MB 上限、严格校验、分片解码。
+- **Gateway-only Tool Proxy**：Worker 工具请求 → Parent → Tool Gateway → 模拟工具。
+
+关键证明（真实跨进程测试）：
+
+```text
+模型可见工具数量 === 1
+模型可见工具名 === 'committee_tool_invoke'
+无 read/write/edit/glob/find/grep/process_run/child_run/mcp__* 泄漏
+工具调用确实经 Committee Tool Gateway 执行
+```
+
+测试：403 项全部通过（存储 77 + 领域 110 + 授权 90 + 网关 51 + Runtime 75）。
+
+**未验收原因**：需你审阅实施报告与信任边界说明。
+
+**本阶段不做**：真实 Root、真实模型、真实工具、OS 沙箱、会议、UI、旧项目迁移。
+
+**重要限制**：Worker 是独立进程但**无 OS 级沙箱**。接入真实文件/Shell/MCP/网络工具前
+必须先补隔离。
+
 ### POC-03 —— 已实现，待验收
 
 目标：验证双门禁——组织授权与技术执行权限必须同时通过。
@@ -129,22 +172,10 @@ POC-03 前置修复：领域服务原先分两步读状态（readProjection 再 
 
 **本阶段不做**：真实 Root、真实工具、真实文件/进程/网络、会议、Runtime、界面。
 
-### POC-04 —— 待批准
-
-目标：验证统一 Runtime Adapter 能接入真实执行引擎，同时不让 Runtime 获得组织权威。
-
-候选范围：
-
-- RuntimeAdapter 最小合同。
-- my-agent 作为第一个适配器（只读/受控范围）。
-- 假 Runtime 用于回归。
-- Run 事件与组织事件的关联。
-
-不做：模型编排策略、多 Runtime 并行调度。
-
 ### POC-05 —— 待批准
 
-目标：验证正式会议制度可以确定性地产生决议与授权。
+目标：验证正式会议制度可以确定性地产生决议与授权（POC-04 已把 Runtime 接入完成，
+因此本阶段可以专注治理制度本身）。
 
 候选范围：
 

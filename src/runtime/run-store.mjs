@@ -332,7 +332,7 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
   }
 
   async function backupTo(target) {
-    return db.backup(target);
+    return db.backupTo(target);
   }
 
   function close() { db.close(); }

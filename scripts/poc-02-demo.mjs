@@ -5,7 +5,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openCommittee } from '../src/index.mjs';
+import { openCommittee, MODES } from '../src/index.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'committee-poc02-demo-'));
 const file = path.join(dir, 'org.db');
@@ -27,7 +27,7 @@ let restored = null;
 
 try {
   console.log(`临时目录：${dir}`);
-  instance = openCommittee({ file });
+  instance = openCommittee({ file, mode: MODES.TEST_ONLY });
   // POC-03 起公开 API 收敛为 { commands, queries, gateway }；
   // 本演示展示的是 POC-02 的组织领域层，因此通过 __internal 取底层服务。
   const { org, store } = instance.__internal;
@@ -161,7 +161,7 @@ try {
   instance = null;
 
   step(21, '从备份恢复并核对');
-  restored = openCommittee({ file: backupFile });
+  restored = openCommittee({ file: backupFile, mode: MODES.TEST_ONLY });
   const restoredInternal = restored.__internal;
   kv('恢复库事件数', restoredInternal.store.readAllEvents().length);
   kv('恢复库委员会数', restoredInternal.org.listCommittees().length);

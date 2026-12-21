@@ -21,6 +21,8 @@
     "poc03": "node scripts/poc-03-demo.mjs",
     "test:runtime": "node --test tests/runtime/",
     "test:runtime-adapters": "node --test tests/runtime/contracts-and-policy.test.mjs tests/runtime/my-agent-worker.test.mjs",
-    "test:runtime-bridge": "node --test tests/runtime/my-agent-worker.test.mjs"
+    "test:runtime-bridge": "node --test tests/runtime/my-agent-worker.test.mjs",
+    "poc04": "node scripts/poc-04-demo.mjs",
+    "poc04:my-agent": "node scripts/poc-04-my-agent-demo.mjs"
   }
 }

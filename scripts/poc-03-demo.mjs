@@ -247,7 +247,7 @@ try {
 
   const orgTypes = new Set(c.__internal.store.readAllEvents().map((e) => e.eventType));
   kv('组织事件流含工具执行事件', ['ExecutionStarted', 'ExecutionSucceeded', 'InvocationReceived'].some((t) => orgTypes.has(t)));
-  kv('两个事实域是不同文件', c.journal.file !== c.__internal.store.file);
+  kv('两个事实域是不同文件', c.__internal.journal.file !== c.__internal.store.file);
 
   step(20, '备份两类事实域');
   const orgBackup = await c.__internal.backupOrg(path.join(dir, 'backup', 'org.db'));
