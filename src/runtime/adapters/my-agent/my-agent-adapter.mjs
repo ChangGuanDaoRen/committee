@@ -13,6 +13,7 @@
 // - 其余能力按实际实现声明。
 
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 import { RuntimeError, RUNTIME_ERROR } from '../../contracts.mjs';
@@ -103,6 +104,12 @@ export function createMyAgentRuntimeAdapter({
       return attestation;
     },
 
+    /** 同步版本：供 openCommittee 在构造期做 fail-closed 核验。 */
+    attestIdentitySync() {
+      attestation = attestMyAgent({ root: myAgentRoot });
+      return attestation;
+    },
+
     /** 只校验，不启动进程、不调模型。 */
     async prepare(invocationContext) {
       if (closed) {
@@ -131,8 +138,9 @@ export function createMyAgentRuntimeAdapter({
       const runDir = path.join(runRoot, runId);
       fs.mkdirSync(runDir, { recursive: true });
 
-      const workerPath = new URL('../bridge/worker.mjs', import.meta.url);
-      const workerFile = workerPath.pathname.replace(/^\//, '');
+      // Windows 上不能用 URL.pathname（会得到 /C:/... 带盘符前缀的形式），
+      // 必须用 fileURLToPath 才能得到真实路径。
+      const workerFile = fileURLToPath(new URL('../../bridge/worker.mjs', import.meta.url));
 
       const externalRunId = `myagent-run-${crypto.randomBytes(6).toString('hex')}`;
       const record = {

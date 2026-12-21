@@ -57,6 +57,9 @@ export function createRuntimeService({
   mode,
   now = () => Date.now(),
   artifactDir,
+  // Run 创建（RunRequested 落库）后立刻回调，供调用方绑定该 Run 的 ActorContext。
+  // 必须早于派发：Worker 可能在 startRun 返回前就发出工具请求。
+  onRunCreated = null,
 }) {
   const proofs = createRunProofStore({ now });
   const artifacts = openArtifactStore({ dir: artifactDir, runStore });
@@ -220,6 +223,10 @@ export function createRuntimeService({
     }
 
     requestIndex.set(runRequestId, runId);
+    // 关键：在派发之前绑定上下文，否则 Worker 的工具请求会因找不到上下文被拒
+    if (typeof onRunCreated === 'function') {
+      try { onRunCreated({ runId, actorContext: context }); } catch { /* 绑定失败不阻断启动 */ }
+    }
 
     // ---- 6) prepare ----
     const invocationContext = createInvocationContext({
@@ -596,7 +603,66 @@ export function createRuntimeService({
     return runStore.getRun(runId);
   }
 
+  /**
+   * 构造一个工具代理处理器，供 MyAgent Adapter 的 onToolRequest 使用。
+   *
+   * 关键：Worker 的请求只提供 toolId / args / resource，
+   * 身份与授权全部从 Parent 保存的 Run 上下文重建，绝不采纳 Worker 自报字段。
+   *
+   * @param {object} deps
+   * @param {object} deps.gateway Committee Tool Gateway
+   * @param {function} deps.actorContextOf (runId) => ActorContext
+   */
+  function createToolProxyHandler({ gateway, actorContextOf }) {
+    if (!gateway || typeof gateway.invoke !== 'function') {
+      throw new RuntimeError('工具代理需要 Tool Gateway', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
+    }
+    return async function handleToolRequest({ runId, toolId, args, resource }) {
+      const run = runStore.getRun(runId);
+      if (!run) {
+        return { ok: false, error: 'Run 不存在', reasonCodes: [RUNTIME_ERROR.RUN_NOT_FOUND] };
+      }
+      // Run 已终态或被取消：拒绝后续工具调用
+      if (isTerminal(run.status)) {
+        return { ok: false, error: `Run 已结束：${run.status}`, reasonCodes: ['RUN_TERMINAL'] };
+      }
+
+      // Parent 保存的 ActorContext —— 不接受 Worker 自报身份
+      const actorContext = actorContextOf(runId);
+      if (!actorContext) {
+        return { ok: false, error: 'Run 没有可用身份上下文', reasonCodes: ['RUN_CONTEXT_MISSING'] };
+      }
+
+      const invocationId = `inv-${runId}-${crypto.randomBytes(6).toString('hex')}`;
+      try {
+        const result = await gateway.invoke({
+          actorContext,
+          invocationId,
+          toolId,
+          args: args ?? {},
+          resource: resource ?? null,
+          // 关联字段只用于责任追踪，不作为授权依据
+          correlation: { runId, adapterId: run.adapterId, externalRunId: run.externalRunId },
+        });
+        return {
+          ok: result.outcome === 'succeeded',
+          result: result.result ?? null,
+          error: result.outcome === 'succeeded' ? null : `工具未执行：${result.outcome}`,
+          reasonCodes: result.reasonCodes ?? [],
+        };
+      } catch (error) {
+        // 门禁拒绝：不执行，结构化返回给模型
+        return {
+          ok: false,
+          error: String(error?.message ?? error).slice(0, 300),
+          reasonCodes: [error?.code ?? 'GATEWAY_REJECTED'],
+        };
+      }
+    };
+  }
+
   return Object.freeze({
+    createToolProxyHandler,
     startRun,
     cancelRun,
     resumeRun,

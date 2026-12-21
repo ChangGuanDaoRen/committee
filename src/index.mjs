@@ -34,6 +34,8 @@ import { openRunStore } from './runtime/run-store.mjs';
 import { createAdapterRegistry } from './runtime/adapter-registry.mjs';
 import { createRuntimeService } from './runtime/runtime-service.mjs';
 import { createFakeRuntimeAdapter } from './runtime/adapters/fake-runtime-adapter.mjs';
+import { createMyAgentRuntimeAdapter } from './runtime/adapters/my-agent/my-agent-adapter.mjs';
+import fs from 'node:fs';
 import { RUNTIME_POLICY_VERSION } from './runtime/runtime-policy-gate.mjs';
 import { RUN_DB_SCHEMA_VERSION, RUN_EVENT_SCHEMA_VERSION, RUN_EVENT_TYPES } from './runtime/run-store-schema.mjs';
 import { RuntimeError, RUNTIME_ERROR } from './runtime/contracts.mjs';
@@ -58,6 +60,7 @@ export function openCommittee({
   file, journalFile = null, mode = MODES.PRODUCTION_LOCKED,
   authenticator = null, approvalProvider = null, now = () => Date.now(), busyTimeoutMs = 5000,
   runtimeFile: runtimeFileOption = null, artifactDir: artifactDirOption = null,
+  myAgent: myAgentOption = null,
 } = {}) {
   if (typeof file !== 'string' || file === '') {
     throw new OrgDomainError(ORG_ERROR.INVALID_INPUT, 'file 必填');
@@ -147,6 +150,11 @@ export function openCommittee({
     });
   }
 
+  // Run 的身份上下文：Parent 保存，工具代理时使用。
+  // 必须在 runtime 构造之前声明，因为 onRunCreated 会在 Run 落库时立即写入。
+  // Worker 自报的 principalId 一律不采纳。
+  const runActorContexts = new Map();
+
   const runtime = createRuntimeService({
     runStore,
     registry: adapterRegistry,
@@ -155,7 +163,48 @@ export function openCommittee({
     mode,
     now,
     artifactDir,
+    // Run 一落库就绑定身份上下文：Worker 可能在 startRun 返回前就发工具请求
+    onRunCreated: ({ runId, actorContext }) => { runActorContexts.set(runId, actorContext); },
   });
+
+  // ---- my-agent Adapter（可选，需显式配置 myAgent 选项）----
+
+  if (myAgentOption && myAgentOption.root) {
+    const myAgentRunRoot = myAgentOption.runRoot
+      ?? path.join(path.dirname(file), 'my-agent-runs');
+    fs.mkdirSync(myAgentRunRoot, { recursive: true });
+
+    const proxyHandler = runtime.createToolProxyHandler({
+      gateway,
+      actorContextOf: (runId) => runActorContexts.get(runId) ?? null,
+    });
+
+    const myAgentAdapter = createMyAgentRuntimeAdapter({
+      myAgentRoot: myAgentOption.root,
+      runRoot: myAgentRunRoot,
+      modelConfig: myAgentOption.modelConfig,
+      onToolRequest: proxyHandler,
+    });
+
+    // 身份核验失败则不注册（fail-closed，不注册一个不可信的执行引擎）。
+    // attestMyAgent 是同步函数，因此这里不需要 async。
+    let myAgentAttested = null;
+    try {
+      myAgentAttested = myAgentAdapter.attestIdentitySync
+        ? myAgentAdapter.attestIdentitySync()
+        : null;
+    } catch { /* 保持未注册 */ }
+
+    if (myAgentAttested) {
+      adapterRegistry.register({
+        adapter: myAgentAdapter,
+        manifest: myAgentAdapter.describeCapabilities(),
+        enabled: true,
+        testOnly: myAgentOption.testOnly !== false,
+        identity: { adapterId: 'my-agent', identityKind: 'source-attested' },
+      });
+    }
+  }
 
   const effectiveApprovalProvider = approvalProvider
     ?? (mode === MODES.TEST_ONLY
@@ -229,7 +278,29 @@ export function openCommittee({
     commands,
     queries,
     gateway,
-    runtime,
+    runtime: Object.freeze({
+      ...runtime,
+      /**
+       * 包装 startRun：Run 的 ActorContext 必须在**派发之前**就可用，
+       * 因为 Worker 可能在 startRun 尚未返回时就已经发出工具请求。
+       * 因此在调用前先按 runRequestId 登记，Run 创建后再绑定 runId。
+       */
+      async startRun(params) {
+        const pendingKey = `req:${params?.runRequestId ?? ''}`;
+        if (params?.actorContext && pendingKey !== 'req:') {
+          runActorContexts.set(pendingKey, params.actorContext);
+        }
+        try {
+          const result = await runtime.startRun(params);
+          if (result?.runId && params?.actorContext) {
+            runActorContexts.set(result.runId, params.actorContext);
+          }
+          return result;
+        } finally {
+          if (pendingKey !== 'req:') runActorContexts.delete(pendingKey);
+        }
+      },
+    }),
     runtimeAdapters: Object.freeze({
       list: () => adapterRegistry.list().map((r) => ({
         adapterId: r.adapterId, adapterVersion: r.adapterVersion,
