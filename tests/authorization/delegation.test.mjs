@@ -33,7 +33,7 @@ function childInput(b, overrides = {}) {
       membershipId: b.membershipId,
       actions: ['tool.invoke.read'],
       toolIds: ['demo.read'],
-      resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: ['internal'] },
+      resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: [] },
       constraints: { maxRisk: 'low', maxInvocationMs: 10000, maxOutputBytes: 1048576, networkAllowed: false },
       validFrom: new Date(nowMs).toISOString(),
       expiresAt: new Date(nowMs + 1800000).toISOString(),
@@ -87,7 +87,7 @@ test('DG4：resourceScope 扩大被拒绝', async (t) => {
   assert.throws(() => env.committee.commands.createDelegation(a.ctx, {
     ...childInput(b, {
       sourceMandateId: parentMandateId, delegatorPrincipalId: a.principalId,
-      child: { resourceScope: { resourceTypes: ['demo', 'secret'], resourceIds: [], dataDomains: ['internal'] } },
+      child: { resourceScope: { resourceTypes: ['demo', 'secret'], resourceIds: [], dataDomains: [] } },
     }),
   }), (e) => e.code === 'AUTH_DELEGATION_SCOPE_EXPANDED');
 });
@@ -160,7 +160,7 @@ test('DG8b：绕过门禁直调领域层时，非 grantee 委派被领域规则�
     child: {
       membershipId: c.membershipId,
       actions: ['tool.invoke.read'], toolIds: ['demo.read'],
-      resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: ['internal'] },
+      resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: [] },
       constraints: { maxRisk: 'low', maxInvocationMs: 5000, maxOutputBytes: 1048576, networkAllowed: false },
       validFrom: new Date().toISOString(),
       expiresAt: new Date(Date.now() + 600000).toISOString(),
@@ -262,7 +262,7 @@ test('DG14：委派深度超限被拒绝', async (t) => {
     child: {
       membershipId: aMembership,
       actions: ['tool.invoke.read'], toolIds: ['demo.read'],
-      resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: ['internal'] },
+      resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: [] },
       constraints: { maxRisk: 'low', maxInvocationMs: 5000, maxOutputBytes: 1048576, networkAllowed: false },
       validFrom: new Date().toISOString(),
       expiresAt: new Date(Date.now() + 1000000).toISOString(),

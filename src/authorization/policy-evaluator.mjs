@@ -50,19 +50,34 @@ export function requestFingerprintOf({ principalId, membershipId, action, toolId
 }
 
 /** 资源范围匹配：三个维度都要满足；空数组视为「该维度不限制」。 */
+/**
+ * 判断请求资源是否落在授权的 resourceScope 内。
+ *
+ * 关键：fail-closed。授权声明了 resourceTypes / resourceIds / dataDomains 后，
+ * 请求方**必须**提供对应字段才能证明匹配。此前实现用 `resource.type !== undefined`
+ * 作为前置条件，导致传 `resource = null` 或 `{}` 时所有检查被跳过，
+ * 授权范围形同虚设（实测可绕过 resourceIds 白名单访问任意资源）。
+ */
 function resourceMatches(scope, resource) {
-  if (!resource) return true;
   const types = scope.resourceTypes ?? [];
   const ids = scope.resourceIds ?? [];
   const domains = scope.dataDomains ?? [];
 
-  if (types.length > 0 && resource.type !== undefined) {
-    if (!types.includes(resource.type)) return false;
+  // 授权没有声明任何资源范围 → 不施加额外约束
+  if (types.length === 0 && ids.length === 0 && domains.length === 0) return true;
+
+  // 声明了范围但请求没给资源 → 无法证明匹配 → 拒绝
+  if (!resource || typeof resource !== 'object') return false;
+
+  if (types.length > 0) {
+    if (typeof resource.type !== 'string' || !types.includes(resource.type)) return false;
   }
-  if (ids.length > 0 && resource.id !== undefined) {
-    if (!ids.includes(resource.id)) return false;
+  if (ids.length > 0) {
+    if (typeof resource.id !== 'string' || !ids.includes(resource.id)) return false;
   }
-  if (domains.length > 0 && Array.isArray(resource.dataDomains)) {
+  if (domains.length > 0) {
+    // 请求必须显式声明数据域，且每个域都在授权范围内
+    if (!Array.isArray(resource.dataDomains)) return false;
     if (!resource.dataDomains.every((d) => domains.includes(d))) return false;
   }
   return true;

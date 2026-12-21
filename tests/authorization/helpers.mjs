@@ -57,7 +57,10 @@ export function issueToolMandate(committee, { rootCtx, seed, granteePrincipalId,
     membershipId,
     actions,
     toolIds,
-    resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: ['internal'] },
+    // 默认不限制数据域：本 helper 用于验证动作/工具/资源 ID 边界，
+    // 数据域边界由专门的用例声明后再测。授权声明了 dataDomains 时，
+    // 请求必须显式带 dataDomains（fail-closed），所以默认留空。
+    resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: [] },
     constraints: constraints ?? {
       maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false,
     },
