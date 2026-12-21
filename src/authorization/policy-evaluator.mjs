@@ -100,11 +100,13 @@ export function evaluateOrganizationPolicy(snapshot, request, { now = Date.now()
   });
 
   try {
-    // 1) 未知 action：拒绝
-    if (!isKnownAction(action)) return deny([AUTH_ERROR.UNKNOWN_ACTION]);
-
-    // 2) 系统保护动作：本阶段一律拒绝（根保留事项不由工程实现者定义）
+    // 1) 系统保护动作优先判定：它们不在普通 action 目录里，
+    //    必须先于「未知 action」检查，否则会得到 UNKNOWN_ACTION 这种含糊理由。
+    //    本阶段一律拒绝（根保留事项不由工程实现者定义）。
     if (isSystemGuardedAction(action)) return deny([AUTH_ERROR.SYSTEM_GUARDED_ACTION]);
+
+    // 2) 未知 action：拒绝
+    if (!isKnownAction(action)) return deny([AUTH_ERROR.UNKNOWN_ACTION]);
 
     // 3) 上下文缺失/不可信由门禁负责，这里只做防御性检查
     if (!actorContext || typeof actorContext !== 'object' || typeof principalId !== 'string' || principalId === '') {
@@ -143,7 +145,10 @@ export function evaluateOrganizationPolicy(snapshot, request, { now = Date.now()
         }
       }
       // 5.3 资源覆盖
-      if (!resourceMatches(mandate.resourceScope, resource)) {
+      // 只有工具类动作受 resourceScope 约束：组织/授权类动作的资源是「哪个委员会/哪个
+      // Mandate」，它们的边界由 committeeId / 委派不扩权规则负责，不由工具资源范围表达。
+      // 若对组织动作也套 resourceScope，会导致「授权了工具资源就不能管理组织」的荒谬结果。
+      if (domain === 'tool' && !resourceMatches(mandate.resourceScope, resource)) {
         failures.push([mandate.mandateId, AUTH_ERROR.MANDATE_RESOURCE_NOT_COVERED]);
         continue;
       }

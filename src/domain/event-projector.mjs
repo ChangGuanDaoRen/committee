@@ -14,6 +14,7 @@
 
 import crypto from 'node:crypto';
 import { domainError, ORG_ERROR } from './errors.mjs';
+import { canonicalJson } from '../persistence/canonical-json.mjs';
 import { ROLE_SCOPES } from './events.mjs';
 
 /** 由字符串稳定派生 ID（不随机，保证重建一致）。 */
@@ -128,10 +129,10 @@ export function deriveProjectionRows(event) {
         committee_id: p.committeeId,
         membership_id: p.membershipId,
         basis_role_assignment_id: p.basisRoleAssignmentId ?? null,
-        actions_json: JSON.stringify(p.actions),
-        tool_ids_json: JSON.stringify(p.toolIds),
-        resource_scope_json: JSON.stringify(p.resourceScope),
-        constraints_json: JSON.stringify(p.constraints),
+        actions_json: canonicalJson(p.actions),
+        tool_ids_json: canonicalJson(p.toolIds),
+        resource_scope_json: canonicalJson(p.resourceScope),
+        constraints_json: canonicalJson(p.constraints),
         valid_from: p.validFrom,
         expires_at: p.expiresAt,
         delegable: p.delegable ? 1 : 0,

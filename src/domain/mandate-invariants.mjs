@@ -242,17 +242,17 @@ export function assertDelegationNarrowing(parent, child, { parentDepth }) {
     throw authError(AUTH_ERROR.DELEGATION_SCOPE_EXPANDED, '子授权 maxOutputBytes 放宽');
   }
   // 6. 有效期必须落在父授权内
-  if (Date.parse(child.validFrom) < Date.parse(parent.valid_from)) {
+  if (Date.parse(child.validFrom) < Date.parse(parent.validFrom)) {
     throw authError(AUTH_ERROR.DELEGATION_TIME_EXPANDED, '子授权开始时间早于父授权');
   }
-  if (Date.parse(child.expiresAt) > Date.parse(parent.expires_at)) {
+  if (Date.parse(child.expiresAt) > Date.parse(parent.expiresAt)) {
     throw authError(AUTH_ERROR.DELEGATION_TIME_EXPANDED, '子授权过期时间晚于父授权');
   }
   // 7. 委员会不得扩大
-  if (child.committeeId !== parent.committee_id) {
+  if (child.committeeId !== parent.committeeId) {
     throw authError(
       AUTH_ERROR.DELEGATION_COMMITTEE_MISMATCH,
-      `委派不得跨委员会：父 ${parent.committee_id}，子 ${child.committeeId}`,
+      `委派不得跨委员会：父 ${parent.committeeId}，子 ${child.committeeId}`,
     );
   }
   // 8. delegable 不得突破
@@ -263,20 +263,20 @@ export function assertDelegationNarrowing(parent, child, { parentDepth }) {
   if (!parent.delegable) {
     throw authError(AUTH_ERROR.DELEGATION_NOT_DELEGABLE, '父授权 delegable=false');
   }
-  if (parent.max_delegation_depth <= 0) {
+  if (parent.maxDelegationDepth <= 0) {
     throw authError(AUTH_ERROR.DELEGATION_DEPTH_EXCEEDED, '父授权剩余委派深度为 0');
   }
-  if (parentDepth + 1 > parent.max_delegation_depth) {
+  if (parentDepth + 1 > parent.maxDelegationDepth) {
     throw authError(
       AUTH_ERROR.DELEGATION_DEPTH_EXCEEDED,
-      `委派深度超限：父已用 ${parentDepth}，父上限 ${parent.max_delegation_depth}`,
-      { parentDepth, maxDepth: parent.max_delegation_depth },
+      `委派深度超限：父已用 ${parentDepth}，父上限 ${parent.maxDelegationDepth}`,
+      { parentDepth, maxDepth: parent.maxDelegationDepth },
     );
   }
-  if (child.maxDelegationDepth > parent.max_delegation_depth - 1) {
+  if (child.maxDelegationDepth > parent.maxDelegationDepth - 1) {
     throw authError(
       AUTH_ERROR.DELEGATION_DEPTH_EXCEEDED,
-      `子授权 maxDelegationDepth ${child.maxDelegationDepth} 超过父剩余额度 ${parent.max_delegation_depth - 1}`,
+      `子授权 maxDelegationDepth ${child.maxDelegationDepth} 超过父剩余额度 ${parent.maxDelegationDepth - 1}`,
     );
   }
 }

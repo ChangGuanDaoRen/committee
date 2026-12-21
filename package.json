@@ -1,6 +1,6 @@
 {
   "name": "committee",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Committee：以用户为最高治理主体、以中央委员会和多级委员会为组织结构的智能组织系统",
   "type": "module",
@@ -11,7 +11,10 @@
     "test": "node --test",
     "test:persistence": "node --test tests/persistence/",
     "test:domain": "node --test tests/domain/",
+    "test:authorization": "node --test tests/authorization/",
+    "test:gateway": "node --test tests/gateway/",
     "poc01": "node scripts/poc-01-demo.mjs",
-    "poc02": "node scripts/poc-02-demo.mjs"
+    "poc02": "node scripts/poc-02-demo.mjs",
+    "poc03": "node scripts/poc-03-demo.mjs"
   }
 }

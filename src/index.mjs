@@ -17,7 +17,7 @@ import { createAuthorizationService } from './domain/mandate-service.mjs';
 import { createAuthorizedOrganizationService } from './authorization/organization-policy-gate.mjs';
 import { createUnavailableAuthenticator, createTestAuthenticator } from './authorization/authenticator.mjs';
 import { createBootstrapChannel } from './authorization/bootstrap-channel.mjs';
-import { assertTrustedActorContext } from './authorization/actor-context.mjs';
+import { assertTrustedActorContext, isTrustedActorContext, actorRefOf, issueActorContext } from './authorization/actor-context.mjs';
 import { createApprovalService, createUnavailableApprovalProvider, createTestApprovalProvider } from './gateway/approval-service.mjs';
 import { createSimulatedToolRegistry } from './gateway/tool-registry.mjs';
 import { createToolGateway } from './gateway/tool-gateway.mjs';
@@ -205,6 +205,9 @@ export {
   createUnavailableAuthenticator,
   createTestAuthenticator,
   assertTrustedActorContext,
+  isTrustedActorContext,
+  actorRefOf,
+  issueActorContext,
   createApprovalService,
   createTestApprovalProvider,
   createUnavailableApprovalProvider,

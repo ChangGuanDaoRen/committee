@@ -42,6 +42,9 @@ export function createToolGateway({
   /** invocationId → { fingerprint, status, result } 用于幂等与重放判定 */
   const invocations = new Map();
 
+  /** 当前生效的 adapter（可被测试替换，用于统计真实调用）。 */
+  let activeAdapter = adapter;
+
   function journalEvent(invocationId, eventType, payload) {
     return journal.appendEvent({ invocationId, eventType, payload });
   }
@@ -84,7 +87,8 @@ export function createToolGateway({
     // 2) 幂等：同 invocationId
     const existing = invocations.get(invocationId) ?? journal.getInvocation(invocationId);
     if (existing) {
-      if (existing.requestFingerprint && existing.requestFingerprint !== fingerprint) {
+      const priorFingerprint = existing.requestFingerprint ?? existing.fingerprint ?? null;
+      if (priorFingerprint && priorFingerprint !== fingerprint) {
         // 不同指纹复用同一 ID：拒绝，不执行
         journalEvent(invocationId, 'InvocationDenied', {
           principalId, action, toolId, requestFingerprint: fingerprint,
@@ -98,7 +102,7 @@ export function createToolGateway({
         };
       }
       // 同指纹：返回既有结果，不重复执行
-      if (existing.status === 'succeeded') {
+      if (existing.status === 'succeeded' && priorFingerprint === fingerprint) {
         return {
           outcome: 'succeeded',
           invocationId,
@@ -117,13 +121,17 @@ export function createToolGateway({
         };
       }
       if (existing.status === 'approval_pending') {
-        return {
-          outcome: 'approval_pending',
-          invocationId,
-          executed: false,
-          replay: true,
-          approvalId: existing.approvalId,
-        };
+        // 若本次带了 approvalId，说明是「审批后重试」，必须继续走完整流程
+        // 而不是直接返回 pending —— 否则审批永远无法被消费。
+        if (!approvalId) {
+          return {
+            outcome: 'approval_pending',
+            invocationId,
+            executed: false,
+            replay: true,
+            approvalId: existing.approvalId,
+          };
+        }
       }
       if (existing.status === 'started') {
         // 已开始但结果未知：不重试（避免重复副作用）
@@ -147,6 +155,8 @@ export function createToolGateway({
       riskLevel: riskLevel ?? tool?.riskLevel ?? null,
       requestFingerprint: fingerprint,
       organizationRevision: snapshot0.revision,
+      // 此刻尚未评估授权，mandateIds 先留空；组织门禁通过后会补一条
+      mandateIds: [],
     });
 
     // 4) 组织门禁
@@ -167,6 +177,21 @@ export function createToolGateway({
         invocationId,
         executed: false,
       };
+    }
+
+    // 4.1) 组织授权已通过：把命中的 Mandate 记入日志，便于审计追溯
+    if (orgDecision.mandateIds && orgDecision.mandateIds.length > 0) {
+      journalEvent(invocationId, 'InvocationReceived', {
+        principalId,
+        action,
+        toolId,
+        toolVersion: toolVersion ?? tool?.version ?? null,
+        riskLevel: riskLevel ?? tool?.riskLevel ?? null,
+        requestFingerprint: fingerprint,
+        organizationRevision: snapshot0.revision,
+        mandateIds: [...orgDecision.mandateIds],
+        note: 'mandates-attached',
+      });
     }
 
     // 5) 技术门禁
@@ -291,7 +316,9 @@ export function createToolGateway({
 
     // 10) 执行
     try {
-      const handler = adapter ? adapter(toolId) : techDecision.tool && registry.get(toolId)?.handler;
+      const handler = activeAdapter
+        ? activeAdapter(toolId)
+        : (techDecision.tool && registry.get(toolId)?.handler);
       if (typeof handler !== 'function') {
         throw new Error('工具没有可执行实现');
       }
@@ -331,5 +358,7 @@ export function createToolGateway({
     invoke,
     markApprovalRejected,
     __invocationsForTests: () => new Map(invocations),
+    /** 测试用：替换 Adapter，统计真实调用次数。生产代码不要调用。 */
+    __setAdapterForTests(fn) { activeAdapter = fn; },
   });
 }

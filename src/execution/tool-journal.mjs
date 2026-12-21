@@ -220,7 +220,14 @@ function applyToProjection(db, event, at) {
 
   switch (event.eventType) {
     case 'InvocationReceived':
-      // 首次插入已处理；重复收到同 invocation 不改状态
+      // 首次插入已处理。
+      // 若带有 mandateIds（组织门禁通过后补记），更新授权链摘要供审计追溯。
+      if (Array.isArray(p.mandateIds) && p.mandateIds.length > 0) {
+        db.run(
+          'UPDATE tool_journal_invocation SET mandate_ids_json = ?, updated_at = ? WHERE invocation_id = ?',
+          JSON.stringify(p.mandateIds), at, event.invocationId,
+        );
+      }
       break;
     case 'InvocationDenied':
       db.run(
