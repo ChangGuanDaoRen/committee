@@ -142,7 +142,8 @@ export function openDatabase(file, options = {}) {
         //   RUN_*  —— Runtime Run 事实域
         //   JOURNAL_* —— 工具执行事实域
         if (typeof error?.code === 'string'
-          && (error.code.startsWith('ORG_') || error.code.startsWith('RUN_') || error.code.startsWith('JOURNAL_'))) {
+          && (error.code.startsWith('ORG_') || error.code.startsWith('RUN_')
+            || error.code.startsWith('JOURNAL_') || error.code.startsWith('KNOWLEDGE_'))) {
           throw error;
         }
         throw wrapSqliteError(error, '事务执行失败');

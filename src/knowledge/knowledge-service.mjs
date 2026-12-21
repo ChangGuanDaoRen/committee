@@ -207,7 +207,7 @@ export function createKnowledgeService({ store, contentStore, orgStore, now = ()
     const versionId = newId('kv');
     const revision = store.currentRevision();
 
-    const result = store.appendEvents([{
+    const events = [{
       eventType: 'KnowledgeItemCreated',
       actorRef: `principal:${principalId}`,
       expectedRevision: revision,
@@ -230,7 +230,28 @@ export function createKnowledgeService({ store, contentStore, orgStore, now = ()
         createdBy: `principal:${principalId}`,
         changeSummary,
       },
-    }], { expectedRevision: revision });
+    }];
+
+    // 引用类：创建时即写入一条官方/追踪引用（与 Item 同批原子提交）
+    if (REFERENCE_KINDS.includes(kind)) {
+      events.push({
+        eventType: kind === 'official_archive'
+          ? 'KnowledgeOfficialReferenceLinked' : 'KnowledgeReferenceAdded',
+        actorRef: `principal:${principalId}`,
+        idempotencyKey: `knowledge-ref:${itemId}:${sourceRef.split(':').slice(0, 2).join(':')}:${sourceRef.split(':').slice(2).join(':')}`,
+        payload: {
+          referenceId: newId('kref'),
+          itemId,
+          sourceType: sourceRef.split(':').slice(0, 2).join(':'),
+          sourceId: sourceRef.split(':').slice(2).join(':'),
+          sourceHash,
+          committeeId,
+          createdBy: `principal:${principalId}`,
+        },
+      });
+    }
+
+    const result = store.appendEvents(events, { expectedRevision: revision });
 
     return { itemId, versionId, version: 1, contentHash: hash, contentSize: size, event: result.applied[0] };
   }
