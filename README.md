@@ -2,7 +2,7 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**研究阶段已完成第一轮；POC-01/01.1/01.2 存储与一致性已完成；POC-02 组织领域内核已实现；POC-03 授权与 Tool Gateway 双门禁已实现；POC-04 Runtime Adapter 与 my-agent 受控接入已实现，等待验收。** 尚未实现任何真实组织，也没有接入真实委员、真实模型或真实工具。
+当前状态：**研究阶段已完成第一轮；POC-01/01.1/01.2 存储与一致性已完成；POC-02 组织领域内核已实现；POC-03 授权与 Tool Gateway 双门禁已实现；POC-04 Runtime Adapter 与 my-agent 受控接入已实现；POC-05 治理内核（会议/提案/表决/决议/纪要/Decision→Mandate）已实现，等待验收。** 尚未实现任何真实组织，也没有接入真实委员、真实模型或真实工具；候选治理规则未激活为正式制度。
 
 ---
 
@@ -19,6 +19,7 @@ Committee 不是又一个 Agent 框架，也不是聊天面板。
 | **组织治理内核** | 根治理、委员会、成员、职务、授权、会议、决议、责任链、组织事件与档案 | Committee 自己（不可外包） |
 | **授权与执行门禁** | Mandate、Delegation、默认拒绝策略、Tool Gateway、审批、执行审计 | Committee 自己 |
 | **Runtime 接入** | Runtime Adapter 合同、Capability Manifest、Run 事实域、Gateway-only Proxy | Committee 自己（引擎可替换） |
+| **治理内核** | 会议、出席、提案、表决、确定性计票、决议、纪要、决议溯源 | Committee 自己（不可外包） |
 | **Agent Runtime** | 真正跑模型、调工具、维持会话、中断恢复 | 可替换的执行引擎，通过统一 Adapter 接入 |
 | **工具执行** | 每一次真实动作的技术门禁、参数校验、审批、证据留存 | Committee 的 Tool Gateway |
 | **知识档案** | 个人知识、职务记忆、委员会公共知识、正式档案、运行日志分域存放 | Committee，分域授权 |
@@ -65,12 +66,16 @@ POC-02（已实现）
 POC-03（已实现）
   └─ Mandate / Delegation、可信 ActorContext、默认拒绝组织策略、
      独立技术门禁、Tool Gateway 双门禁、精确指纹审批、独立执行日志
-POC-04（已实现，待验收）
+POC-04（已实现）
   └─ Runtime Adapter 合同与 Registry、Runtime Policy Gate、独立 Run 事实域
      （事件/投影/Outbox/Artifact）、Run Proof、Fake Adapter、
      my-agent 独立 Worker + Bridge + Gateway-only Tool Proxy
-POC-05 起（未开始）
-  └─ Meeting / Proposal / Vote / Decision、UI、知识档案、旧项目迁移
+POC-05（已实现，待验收）
+  └─ Meeting / Attendance / Proposal / Vote / Decision / Minutes、
+     确定性计票、候选规则版本体系、Governance Policy Gate、
+     Decision → Mandate 依据溯源
+POC-06 起（未开始）
+  └─ UI、知识档案、旧项目迁移
 ```
 
 完整路线见 [`docs/PROJECT-ROADMAP.md`](docs/PROJECT-ROADMAP.md)。
@@ -96,15 +101,18 @@ POC-05 起（未开始）
 | [`docs/poc/poc-04-runtime-adapter-and-my-agent.md`](docs/poc/poc-04-runtime-adapter-and-my-agent.md) | POC-04 实施报告：Runtime Adapter、Run 事实域、my-agent 受控接入 |
 | [`docs/architecture/runtime-adapter-contract.md`](docs/architecture/runtime-adapter-contract.md) | Runtime Adapter 合同规范 |
 | [`docs/security/poc-04-runtime-trust-boundary.md`](docs/security/poc-04-runtime-trust-boundary.md) | POC-04 信任边界（含 Worker 无 OS 沙箱的明确说明） |
-| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-009） |
+| [`docs/poc/poc-05-governance-meetings-and-decisions.md`](docs/poc/poc-05-governance-meetings-and-decisions.md) | POC-05 实施报告：会议、提案、表决、决议、纪要、Decision→Mandate |
+| [`docs/architecture/governance-domain.md`](docs/architecture/governance-domain.md) | Governance 领域架构（状态机、事件映射、不变量、原子性） |
+| [`docs/security/poc-05-governance-trust-boundary.md`](docs/security/poc-05-governance-trust-boundary.md) | POC-05 信任边界（含计票依赖规则注册表未篡改的限制） |
+| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-013） |
 
 ## 六、当前正在做什么
 
-POC-01 ~ POC-03 已完成。POC-04（Runtime Adapter 与 my-agent 受控接入）已实现，**等待你验收**。
+POC-01 ~ POC-04 已完成。POC-05（治理内核）已实现，**等待你验收**。
 
-已能做的事：注册主体、建立多级委员会（含环检测）、授予与撤销成员资格、定义与任命职务、级联撤销、签发与撤销 Mandate、建立受限委派、通过双门禁执行模拟工具、精确指纹审批、执行审计与重建、**启动受控 Run、运行真实 my-agent Worker（模型只看到 1 个 Gateway 代理工具）**。
+已能做的事：注册主体、建立多级委员会（含环检测）、授予与撤销成员资格、定义与任命职务、级联撤销、签发与撤销 Mandate、建立受限委派、通过双门禁执行模拟工具、精确指纹审批、执行审计与重建、启动受控 Run、运行真实 my-agent Worker（模型只看到 1 个 Gateway 代理工具）、**召开会议、登记出席、提交与修订提案、开启表决、确定性计票、生成决议、起草与批准纪要、从决议签发带溯源的授权**。
 
-还不能做的事：没有真实 Root 身份与凭据、没有真实模型调用、没有真实工具（全部是模拟工具）、**Worker 没有 OS 级沙箱**、没有会议、没有界面。
+还不能做的事：没有真实 Root 身份与凭据、没有真实模型调用、没有真实工具（全部是模拟工具）、**Worker 没有 OS 级沙箱**、**正式治理制度未激活（候选规则仅供 test_only）**、没有界面。
 
 **重要边界**：
 - `production_locked` 是默认模式，没有真实认证提供方时**所有写命令、工具调用与 Run 启动都会被拒绝**，且不注册任何 Runtime Adapter。
@@ -147,6 +155,9 @@ npm run test:runtime
 npm run test:runtime-adapters
 npm run test:runtime-bridge
 
+# 只跑治理测试（73 项）
+npm run test:governance
+
 # POC-01 演示：存储层写入→重建→备份→恢复
 npm run poc01
 
@@ -161,6 +172,9 @@ npm run poc04
 
 # POC-04 演示：真实 my-agent Worker + loopback 假模型（跨进程，不联网）
 npm run poc04:my-agent
+
+# POC-05 演示：治理内核 14 组 36 步（候选规则，非正式制度）
+npm run poc05
 ```
 
 测试全部使用系统临时目录，不读取、不写入任何真实项目数据。
@@ -174,10 +188,9 @@ npm run poc04:my-agent
 | POC-01.1 | 存储契约加固 | 已完成 |
 | POC-02 | 最小组织实体（委员会、成员、职务） | 已实现 |
 | POC-03 | 授权与 Tool Gateway 双门禁 | 已实现 |
-| POC-04 | Runtime Adapter 与 my-agent 受控接入 | 已实现，待验收 |
-| POC-05 | Meeting / Proposal / Vote / Decision | 待批准 |
-| POC-04 | Runtime Adapter 与 my-agent 接入 | 待批准 |
-| POC-05 | Meeting / Proposal / Vote / Decision | 待批准 |
+| POC-04 | Runtime Adapter 与 my-agent 受控接入 | 已实现 |
+| POC-05 | Meeting / Proposal / Vote / Decision / Minutes | 已实现，待验收 |
+| POC-06 | 用户界面、知识档案和旧项目迁移 | 待批准 |
 | POC-06 | 界面、知识档案、旧项目迁移 | 待批准 |
 
 每一阶段开始前都需要你确认，不自动推进。
@@ -189,7 +202,7 @@ npm run poc04:my-agent
 - 不实现真实 Root 身份与根凭据。`user-root` 目前只是领域类型与合成测试数据。
 - 不初始化真实中央委员会，不任命真实委员。
 - 不接真实工具：`demo.read` / `demo.write` / `demo.process` 全部是模拟实现，不碰文件、进程、网络。
-- 不实现完整会议与表决制度。
+- 不激活正式会议与表决制度：候选规则仅供 `test_only`，正式法定人数/通过门槛需用户批准。
 - 不接模型、不接 MCP、不接 Agent Runtime。
 - 不做前端管理面板。
 - 不迁移 `C:\central` 与 `C:\tools\my-agent` 的任何真实数据。

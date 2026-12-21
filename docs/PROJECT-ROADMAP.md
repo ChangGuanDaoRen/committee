@@ -23,8 +23,8 @@
 | POC-01.2 | 快照与 revision 一致性修复 | **已完成** |
 | POC-02 | 最小组织实体（Organization Domain Core） | **已完成** |
 | POC-03 | 授权与 Tool Gateway 双门禁 | **已完成** |
-| POC-04 | Runtime Adapter 与 my-agent 受控接入 | **已实现，待验收** |
-| POC-05 | Meeting、Proposal、Vote、Decision | 待批准 |
+| POC-04 | Runtime Adapter 与 my-agent 受控接入 | **已完成** |
+| POC-05 | 治理内核：Meeting / Proposal / Vote / Decision / Minutes | **已实现，待验收** |
 | POC-06 | 用户界面、知识档案和旧项目迁移 | 待批准 |
 
 ## 三、逐阶段说明
@@ -104,7 +104,7 @@ POC-03 前置修复：领域服务原先分两步读状态（readProjection 再 
 
 **本阶段不做**：Root 认证、真实组织、授权、会议、Runtime、界面、数据迁移。
 
-### POC-04 —— 已实现，待验收
+### POC-04 —— 已完成
 
 目标：验证「组织授权 → Runtime 门禁 → 受控执行 → 工具仍经 Gateway」这条完整链路，
 并证明执行引擎可替换。
@@ -172,19 +172,52 @@ POC-03 前置修复：领域服务原先分两步读状态（readProjection 再 
 
 **本阶段不做**：真实 Root、真实工具、真实文件/进程/网络、会议、Runtime、界面。
 
-### POC-05 —— 待批准
+### POC-05 —— 已实现，待验收
 
-目标：验证正式会议制度可以确定性地产生决议与授权（POC-04 已把 Runtime 接入完成，
-因此本阶段可以专注治理制度本身）。
+目标：验证会议制度能确定性地产生决议与授权（POC-04 已把 Runtime 接入完成，
+因此本阶段专注治理制度本身）。
 
-候选范围：
+已实现（均有测试）：
 
-- Meeting 生命周期与阶段。
-- Proposal / Vote / Decision / Minutes。
-- 法定人数与确定性计票。
-- Decision → Mandate 的责任链。
+- **Meeting**：scheduled/open/closed/cancelled 状态机；开启时冻结选举人
+  （Membership ID）并记 SHA-256 Hash。
+- **Attendance**：独立事实；必须 open、同委员会、在冻结名单内、
+  身份与 Membership 一致（不允许代签到）、不可重复。
+- **Proposal**：submit/amend/withdraw/defer；revision 严格递增保留历史；
+  表决开启后禁改禁撤；延期不等于否决；撤回不产生决议。
+- **Vote**：open 冻结 eligible + attending；cast 校验出席与资格；
+  **close 用纯函数从 VoteCast 事件重算票数**，不接受调用方传入 tally。
+- **Decision**：由表决结果确定性生成；`VoteClosed` + `DecisionRecorded`
+  同批原子提交；一提案一决议。
+- **Minutes**：关会后起草、版本化、SHA-256 内容校验、批准后不可改、
+  更正走新版本 + supersedes。
+- **候选规则体系**：版本化、指纹化、只读注册表；`active` 一律拒绝注册。
+- **Governance Policy Gate**：身份 + 组织授权 + Committee Scope 精确匹配。
+- **Decision → Mandate 溯源**：13 项逐字段比对；`basisDecisionId` 写入
+  Mandate 事件与投影；一决议一 Mandate（部分唯一索引）。
 
-注意：会议规则（如 2/3 法定人数）只能先以 `candidate/test_only` 存在，未经你批准不得成为正式制度。
+关键证明：
+
+```text
+候选规则状态 = candidate（不是 active）
+平票不通过；弃权计入出席但不进赞成/反对分母
+伪造 forCount=999 时结果仍由选票决定
+rejected 决议不能签发 Mandate
+篡改 actions 被拒
+有「会议主席」职务但无 Mandate → 治理操作被拒
+生产模式不装任何候选规则
+```
+
+测试：476 项全部通过（存储 77 + 领域 110 + 授权 90 + 网关 51 +
+Runtime 75 + 治理 73）。
+
+**未验收原因**：需你审阅实施报告与信任边界说明。
+
+**候选规则未激活**：正式法定人数、通过门槛、弃权处理、平票规则、
+秘密投票、代理投票等全部仍需你批准。当前规则只能以 `test_only` 使用。
+
+**本阶段不做**：真实 Root、正式制度激活、秘密/代理投票、决议撤销制度、
+会议 UI、真实模型与真实工具。
 
 ### POC-06 —— 待批准
 
