@@ -6,7 +6,7 @@ import path from 'node:path';
 import {
   makeOrg, reg, mkCommittee, join, defineRole, assign, makeTempDir, makeTempDirFor, removeDir,
 } from './helpers.mjs';
-import { openCommittee } from '../../src/index.mjs';
+import { openCommittee, MODES } from '../../src/index.mjs';
 
 /** 造一个覆盖五类实体的组织。 */
 function buildFullOrg(org) {
@@ -179,14 +179,14 @@ test('PR9：备份恢复后五类实体一致', async (t) => {
   const dir = makeTempDirFor(t, 'committee-pr9-');
   const file = path.join(dir, 'org.db');
 
-  const instance = openCommittee({ file });
+  const instance = openCommittee({  file , mode: MODES.TEST_ONLY });
   buildFullOrg(instance.__internal.org);
   const before = instance.__internal.store.readProjection();
   const backupFile = path.join(dir, 'backup', 'b.db');
   await instance.__internal.store.backupTo(backupFile);
   instance.close();
 
-  const restored = openCommittee({ file: backupFile });
+  const restored = openCommittee({  file: backupFile , mode: MODES.TEST_ONLY });
   t.after(() => restored.close());
 
   assert.deepEqual(restored.__internal.store.readProjection(), before);

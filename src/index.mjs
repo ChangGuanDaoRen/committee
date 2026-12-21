@@ -15,9 +15,10 @@ import { openOrgStore, inspectOrgStore } from './persistence/org-store.mjs';
 import { createOrganizationService } from './domain/organization-service.mjs';
 import { createAuthorizationService } from './domain/mandate-service.mjs';
 import { createAuthorizedOrganizationService } from './authorization/organization-policy-gate.mjs';
-import { createUnavailableAuthenticator, createTestAuthenticator } from './authorization/authenticator.mjs';
+import { createUnavailableAuthenticator, createTestAuthenticator, isSystemAuthenticator } from './authorization/authenticator.mjs';
 import { createBootstrapChannel } from './authorization/bootstrap-channel.mjs';
-import { assertTrustedActorContext, isTrustedActorContext, actorRefOf, issueActorContext } from './authorization/actor-context.mjs';
+// 注意：这些内部签发/校验函数只在本模块内部使用，不再对外导出。
+import { assertTrustedActorContext } from './authorization/actor-context.mjs';
 import { createApprovalService, createUnavailableApprovalProvider, createTestApprovalProvider } from './gateway/approval-service.mjs';
 import { createSimulatedToolRegistry } from './gateway/tool-registry.mjs';
 import { createToolGateway } from './gateway/tool-gateway.mjs';
@@ -62,14 +63,21 @@ export function openCommittee({
   if (mode === MODES.TEST_ONLY) {
     if (!effectiveAuthenticator) {
       effectiveAuthenticator = createTestAuthenticator({ now });
-    } else if (effectiveAuthenticator.testOnly !== true) {
+    } else if (!isSystemAuthenticator(effectiveAuthenticator) || effectiveAuthenticator.testOnly !== true) {
       throw new AuthError(
         AUTH_ERROR.AUTHENTICATOR_PRODUCTION_LOCKED,
-        'test_only 模式必须使用标注 testOnly 的认证器',
+        'test_only 模式必须使用系统创建的测试认证器实例，不接受外部伪造的同形对象',
       );
     }
   } else if (!effectiveAuthenticator) {
     effectiveAuthenticator = createUnavailableAuthenticator();
+  } else if (!isSystemAuthenticator(effectiveAuthenticator)) {
+    // 不能因为外部对象声明 testOnly=false 就当作生产认证器。
+    // 真实认证提供方必须走显式的可信 Provider 注册机制（本阶段未实现）。
+    throw new AuthError(
+      AUTH_ERROR.AUTHENTICATOR_PRODUCTION_LOCKED,
+      '生产模式不接受外部注入的认证器实例；当前无真实认证提供方，只能使用系统锁定实现',
+    );
   } else if (effectiveAuthenticator.testOnly === true) {
     throw new AuthError(
       AUTH_ERROR.AUTHENTICATOR_PRODUCTION_LOCKED,
@@ -84,13 +92,22 @@ export function openCommittee({
   const org = createOrganizationService(store);
   const auth = createAuthorizationService(store, { now });
 
-  // 上下文验证统一走注入的 assertContext（默认全局验证）
+  // 上下文验证必须绑定「本实例的认证器」。
+  // 全局 assertTrustedActorContext 只能证明「某个 Authenticator 签发过」，
+  // 不能证明是**当前实例**签发的；不绑定就会出现 A 实例身份操作 B 实例。
+  const boundAssertContext = (ctx, opts = {}) => {
+    if (typeof effectiveAuthenticator?.assertContext !== 'function') {
+      throw authError(
+        AUTH_ERROR.AUTHENTICATOR_UNAVAILABLE,
+        '本实例的认证器不支持同步上下文校验（assertContext）',
+      );
+    }
+    return effectiveAuthenticator.assertContext(ctx, opts);
+  };
+
   const commands = createAuthorizedOrganizationService({
     store, org, auth, now,
-    assertContext: (ctx, opts) => {
-      const verified = assertTrustedActorContext(ctx, opts);
-      return verified;
-    },
+    assertContext: boundAssertContext,
   });
 
   const bootstrap = createBootstrapChannel({ store, org, auth, mode });
@@ -101,7 +118,7 @@ export function openCommittee({
 
   const gateway = createToolGateway({
     store, registry, approvals, journal, now,
-    assertContext: (ctx, opts) => assertTrustedActorContext(ctx, opts),
+    assertContext: boundAssertContext,
   });
 
   const effectiveApprovalProvider = approvalProvider
@@ -174,10 +191,17 @@ export function openCommittee({
     queries,
     gateway,
     bootstrap,
-    journal,
-    approvals,
-    /** 测试/内部使用：暴露底层用于迁移、重建、备份 */
-    __internal: Object.freeze({
+    // journal / approvals 是运行期基础设施，只读能力通过 queries 暴露；
+    // 不把可写对象直接交给调用方。
+    close() {
+      try { journal.close(); } catch { /* 已关闭 */ }
+      try { store.close(); } catch { /* 已关闭 */ }
+    },
+    // 测试/内部能力**只在显式 test_only 模式存在**。
+    // 生产模式该属性不存在（不是返回 undefined 的可用对象）。
+    ...(mode === MODES.TEST_ONLY
+      ? {
+        __internal: Object.freeze({
       store,
       org,
       auth,
@@ -187,37 +211,38 @@ export function openCommittee({
       backupOrg: (target) => store.backupTo(target),
       backupJournal: (target) => journal.backupTo(target),
       inspectOrg: (f) => inspectOrgStore(f),
+      journal,
+      approvals,
       // ---- 测试专用钩子（生产代码不要调用）----
       expireApprovalForTests: (id) => approvals.__expireForTests(id),
       setPermitTtlForTests: (ms) => gateway.__setPermitTtlForTests(ms),
       breakJournalForTests: () => journal.__failNextAppendForTests(),
-    }),
-    close() {
-      try { journal.close(); } catch { /* 已关闭 */ }
-      try { store.close(); } catch { /* 已关闭 */ }
-    },
+        }),
+      }
+      : {}),
   };
 }
 
+// ---------------------------------------------------------------------------
+// 正式公开导出（包 API）
+//
+// 只导出「不会直接暴露底层写权限」的东西：
+//   - openCommittee：受控入口
+//   - MODES：模式常量
+//   - 错误类型与稳定错误码：调用方需要区分失败原因
+//   - 只读常量：schema/action/policy 版本、事件类型、principal 类型、role scope
+//
+// **不导出**（这些能绕过门禁或自签身份）：
+//   issueActorContext          —— 能自签任意身份
+//   assertTrustedActorContext  —— 全局校验，不含实例绑定
+//   createOrganizationService  —— 未授权的底层写服务
+//   createAuthorizationService —— 未授权的底层授权写服务
+//   openOrgStore / openToolJournal —— 原始数据库对象
+//   createAuthorizedOrganizationService —— 内部装配细节
+//
+// 仓库内部测试仍可直接从 src/ 下的具体模块相对导入，那不属于包 API。
+// ---------------------------------------------------------------------------
 export {
-  openOrgStore,
-  inspectOrgStore,
-  createOrganizationService,
-  createAuthorizationService,
-  createAuthorizedOrganizationService,
-  createBootstrapChannel,
-  createUnavailableAuthenticator,
-  createTestAuthenticator,
-  assertTrustedActorContext,
-  isTrustedActorContext,
-  actorRefOf,
-  issueActorContext,
-  createApprovalService,
-  createTestApprovalProvider,
-  createUnavailableApprovalProvider,
-  createSimulatedToolRegistry,
-  createToolGateway,
-  openToolJournal,
   OrgDomainError,
   ORG_ERROR,
   AuthError,

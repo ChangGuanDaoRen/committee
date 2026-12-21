@@ -2,12 +2,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+// 公开包 API 只导出 openCommittee / MODES / 错误类型与常量。
+// 内部签发与校验函数从具体模块相对导入（仓库内部测试允许）。
+import { openCommittee, MODES } from '../../src/index.mjs';
+import { createTestAuthenticator, createUnavailableAuthenticator } from '../../src/authorization/authenticator.mjs';
 import {
-  openCommittee, MODES,
-  createTestAuthenticator, createUnavailableAuthenticator,
-  assertTrustedActorContext, isTrustedActorContext,
-} from '../../src/index.mjs';
-import { revokeActorSession } from '../../src/authorization/actor-context.mjs';
+  assertTrustedActorContext, isTrustedActorContext, revokeActorSession,
+} from '../../src/authorization/actor-context.mjs';
 import { makeTempDirFor, makeSeeded } from './helpers.mjs';
 
 test('AC1：TestAuthenticator 签发的上下文可信', async (t) => {

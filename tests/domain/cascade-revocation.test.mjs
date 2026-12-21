@@ -200,8 +200,8 @@ test('X10：并发撤销同一成员，只有一个成功', async (t) => {
   assign(org, m, r);
 
   // 用两条独立连接模拟并发
-  const { openCommittee } = await import('../../src/index.mjs');
-  const second = openCommittee({ file: store.file, busyTimeoutMs: 3000 });
+  const { openCommittee, MODES } = await import('../../src/index.mjs');
+  const second = openCommittee({  file: store.file, busyTimeoutMs: 3000 , mode: MODES.TEST_ONLY });
   t.after(() => second.close());
 
   let ok = 0;

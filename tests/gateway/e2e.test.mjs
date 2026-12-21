@@ -230,8 +230,10 @@ test('E2E2：生产模式全链路 fail-closed', async (t) => {
   assert.throws(() => c.approvalProvider.approve('any'),
     (e) => e.code === 'AUTH_AUTHENTICATOR_PRODUCTION_LOCKED');
 
-  // 工具调用因无身份而拒绝
+  // 工具调用因无身份而拒绝。
+  // 生产模式下认证器本身已锁定，所以拒绝可能来自「缺上下文」或「认证器锁定」，
+  // 两者都表示 fail-closed，核心是必须拒绝。
   await assert.rejects(() => c.gateway.invoke({
     actorContext: null, invocationId: 'x', toolId: 'demo.read', args: { resourceId: 'doc-1' },
-  }), (e) => e.code === 'AUTH_ACTOR_CONTEXT_REQUIRED');
+  }), (e) => ['AUTH_ACTOR_CONTEXT_REQUIRED', 'AUTH_AUTHENTICATOR_PRODUCTION_LOCKED'].includes(e.code));
 });

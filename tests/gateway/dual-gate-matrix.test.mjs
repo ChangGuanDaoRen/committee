@@ -204,7 +204,7 @@ test('CB12：技术门禁拒绝时 Journal 也必须留下拒绝记录', async (
     actorContext: e.m.ctx, invocationId: 'cb12', toolId: 'demo.read',
     args: { resourceId: '../x' }, resource: { type: 'demo', id: '../x' },
   });
-  const events = e.committee.journal.readAllEvents()
+  const events = e.committee.__internal.journal.readAllEvents()
     .filter((ev) => ev.invocationId === 'cb12')
     .map((ev) => ev.eventType);
   assert.ok(events.includes('InvocationDenied'), `应留下拒绝记录，实际 ${JSON.stringify(events)}`);
@@ -218,7 +218,7 @@ test('CB13：组织门禁拒绝时 Journal 也必须留下拒绝记录', async (
     actorContext: m.ctx, invocationId: 'cb13', toolId: 'demo.read',
     args: { resourceId: 'doc-1' }, resource: RES,
   });
-  const events = e.committee.journal.readAllEvents()
+  const events = e.committee.__internal.journal.readAllEvents()
     .filter((ev) => ev.invocationId === 'cb13')
     .map((ev) => ev.eventType);
   assert.ok(events.includes('InvocationDenied'));

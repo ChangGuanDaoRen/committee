@@ -299,10 +299,10 @@ test('GW16：Journal 与 Org Event Store 完全分离', async (t) => {
   const orgEventsAfter = env.committee.__internal.store.readAllEvents().length;
   assert.equal(orgEventsAfter, orgEventsBefore, '工具执行不得写入组织事件流');
 
-  const journalEvents = env.committee.journal.readAllEvents();
+  const journalEvents = env.committee.__internal.journal.readAllEvents();
   assert.ok(journalEvents.length > 0, '执行必须记入独立 Journal');
   // 两个数据库文件不同
-  assert.notEqual(env.committee.journal.file, env.committee.__internal.store.file);
+  assert.notEqual(env.committee.__internal.journal.file, env.committee.__internal.store.file);
 });
 
 test('GW17：审批被拒后不执行', async (t) => {

@@ -9,7 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openOrgStore } from '../../src/persistence/org-store.mjs';
 import { createOrganizationService } from '../../src/domain/organization-service.mjs';
-import { openCommittee } from '../../src/index.mjs';
+import { openCommittee, MODES } from '../../src/index.mjs';
 import { makeTempDirFor } from '../domain/helpers.mjs';
 import path from 'node:path';
 
@@ -172,12 +172,12 @@ test('SC6：级联撤销也使用同一快照 revision', (t) => {
 test('SC7：快照一致性与并发冲突下不变量保持', async (t) => {
   const dir = makeTempDirFor(t, 'committee-sc7-');
   const file = path.join(dir, 'org.db');
-  const base = openCommittee({ file });
+  const base = openCommittee({  file , mode: MODES.TEST_ONLY });
   t.after(() => base.close());
   base.__internal.org.registerPrincipal({ principalId: 'p-1', kind: 'agent', displayName: '主体一', actorRef: 't' });
   const c = base.__internal.org.createCommittee({ name: '委员会', actorRef: 't' }).payload.committeeId;
 
-  const peers = Array.from({ length: 4 }, () => openCommittee({ file, busyTimeoutMs: 8000 }));
+  const peers = Array.from({ length: 4 }, () => openCommittee({  file, busyTimeoutMs: 8000 , mode: MODES.TEST_ONLY }));
   t.after(() => peers.forEach((p) => p.close()));
 
   // 所有连接都先读同一快照，再一起尝试授予成员

@@ -21,6 +21,20 @@ import { authError, AUTH_ERROR } from './errors.mjs';
 /** 只有本模块能往里加。 */
 const TRUSTED_CONTEXTS = new WeakSet();
 
+/**
+ * 上下文 → 签发它的认证器实例品牌（模块私有 WeakMap）。
+ *
+ * 为什么需要它：仅凭 TRUSTED_CONTEXTS 只能证明「某个 Authenticator 签发过」，
+ * 不能证明「是**当前实例**的认证器签发的」。没有这一层，A 实例签发的测试身份
+ * 就能拿去操作 B 实例，实例隔离形同虚设。
+ *
+ * 品牌对象只在本模块闭包内产生，外部无法伪造。
+ */
+const CONTEXT_ISSUER = new WeakMap();
+
+/** 认证器实例品牌：只有 registerAuthenticatorBrand 能产生，WeakSet 保证不可伪造。 */
+const AUTHENTICATOR_BRANDS = new WeakSet();
+
 /** 已撤销的会话（按 sessionId 记录，便于撤销后即使对象还在也失效）。 */
 const REVOKED_SESSIONS = new Set();
 
@@ -39,6 +53,7 @@ export function issueActorContext({
   proofId = null,
   ttlMs = 5 * 60 * 1000,
   now = Date.now(),
+  issuerBrand = null,
 } = {}) {
   if (typeof principalId !== 'string' || principalId.trim() === '') {
     throw authError(AUTH_ERROR.AUTHENTICATION_FAILED, 'principalId 必须是非空字符串');
@@ -65,7 +80,30 @@ export function issueActorContext({
     authMethod,
   });
   TRUSTED_CONTEXTS.add(context);
+  if (issuerBrand !== null) {
+    if (!AUTHENTICATOR_BRANDS.has(issuerBrand)) {
+      throw authError(AUTH_ERROR.AUTHENTICATION_FAILED, 'issuerBrand 不是本模块签发的认证器品牌');
+    }
+    CONTEXT_ISSUER.set(context, issuerBrand);
+  }
   return context;
+}
+
+/**
+ * 创建一个认证器品牌对象。只能由 authenticator.mjs 在构造认证器时调用一次。
+ * 外部无法把它塞进 AUTHENTICATOR_BRANDS。
+ */
+export function createAuthenticatorBrand() {
+  const brand = Object.freeze({ __authenticatorBrand: true });
+  AUTHENTICATOR_BRANDS.add(brand);
+  return brand;
+}
+
+/** 该上下文是否由指定品牌签发。 */
+export function isContextIssuedBy(context, brand) {
+  if (brand === null || brand === undefined) return false;
+  if (!AUTHENTICATOR_BRANDS.has(brand)) return false;
+  return CONTEXT_ISSUER.get(context) === brand;
 }
 
 /**

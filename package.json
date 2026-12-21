@@ -8,8 +8,7 @@
     "node": ">=26.0.0"
   },
   "exports": {
-    ".": "./src/index.mjs",
-    "./internal/*": "./src/*"
+    ".": "./src/index.mjs"
   },
   "scripts": {
     "test": "node --test",

@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { openCommittee } from '../../src/index.mjs';
+import { openCommittee, MODES } from '../../src/index.mjs';
 import { openOrgStore } from '../../src/persistence/org-store.mjs';
 import { createOrganizationService } from '../../src/domain/organization-service.mjs';
 
@@ -44,8 +44,8 @@ export function makeOrg(t, prefix = 'committee-dom-', options = {}) {
       return { store, org: createOrganizationService(store), close: () => store.close() };
     })()
     : (() => {
-      const c = openCommittee({ file, ...rest });
-      // POC-03 起公开 API 不直接暴露 store；测试通过 __internal 访问
+      // POC-04 起 __internal 只在显式 test_only 模式存在；测试必须显式声明。
+      const c = openCommittee({ file, ...rest, mode: MODES.TEST_ONLY });
       return { store: c.__internal.store, org: c.__internal.org, committee: c, close: () => c.close() };
     })();
   const close = () => {

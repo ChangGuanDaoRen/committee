@@ -122,8 +122,8 @@ test('B9：appendEvent 与 appendEvents 语义一致', (t) => {
 test('B10：并发批量写入不破坏版本顺序', async (t) => {
   const { store } = makeOrg(t, 'committee-b10-');
   const file = store.file;
-  const { openCommittee } = await import('../../src/index.mjs');
-  const others = Array.from({ length: 3 }, () => openCommittee({ file, busyTimeoutMs: 8000 }));
+  const { openCommittee, MODES } = await import('../../src/index.mjs');
+  const others = Array.from({ length: 3 }, () => openCommittee({  file, busyTimeoutMs: 8000 , mode: MODES.TEST_ONLY }));
   t.after(() => others.forEach((o) => o.close()));
 
   const services = [store, ...others.map((o) => o.__internal.store)];
