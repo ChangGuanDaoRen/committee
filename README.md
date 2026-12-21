@@ -122,10 +122,10 @@ npm run test:persistence
 # 只跑领域测试（110 项）
 npm run test:domain
 
-# 只跑授权测试（64 项）
+# 只跑授权测试（74 项）
 npm run test:authorization
 
-# 只跑网关测试（34 项）
+# 只跑网关测试（51 项）
 npm run test:gateway
 
 # POC-01 演示：存储层写入→重建→备份→恢复

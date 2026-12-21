@@ -136,16 +136,25 @@ try {
   step(9, '双门禁：allow + allow + 无需审批 → 执行');
   const read = await c.gateway.invoke({
     actorContext: agentCtx, invocationId: 'demo-read-1', toolId: 'demo.read',
-    args: { resourceId: 'doc-1' }, resource: { type: 'demo', id: 'doc-1' },
+    args: { resourceId: 'doc-1' }, resource: { type: 'demo', id: 'doc-1', dataDomains: ['internal'] },
   });
   kv('结果', read.outcome);
   kv('是否真实调用 Adapter', read.executed);
   kv('模拟返回值', JSON.stringify(read.result));
 
+  step(9.5, 'fail-closed：授权声明了数据域，请求不带数据域必须拒绝');
+  const noDomain = await c.gateway.invoke({
+    actorContext: agentCtx, invocationId: 'demo-nodomain-1', toolId: 'demo.read',
+    args: { resourceId: 'doc-1' }, resource: { type: 'demo', id: 'doc-1' },
+  });
+  kv('结果', noDomain.outcome);
+  kv('拒绝理由', noDomain.reasonCodes.join(', '));
+  kv('是否执行', noDomain.executed);
+
   step(10, '组织门禁拒绝：请求未授权的工具');
   const denied = await c.gateway.invoke({
     actorContext: agentCtx, invocationId: 'demo-denied-1', toolId: 'demo.process',
-    args: { command: 'rm -rf /' }, resource: { type: 'demo', id: 'doc-1' },
+    args: { command: 'rm -rf /' }, resource: { type: 'demo', id: 'doc-1', dataDomains: ['internal'] },
   });
   kv('结果', denied.outcome);
   kv('拒绝阶段', denied.stage);
@@ -155,7 +164,7 @@ try {
   step(11, '技术门禁拒绝：路径穿越');
   const traversal = await c.gateway.invoke({
     actorContext: agentCtx, invocationId: 'demo-denied-2', toolId: 'demo.read',
-    args: { resourceId: '../../etc/passwd' }, resource: { type: 'demo', id: '../../etc/passwd' },
+    args: { resourceId: '../../etc/passwd' }, resource: { type: 'demo', id: '../../etc/passwd', dataDomains: ['internal'] },
   });
   kv('结果', traversal.outcome);
   kv('拒绝阶段', traversal.stage);
@@ -164,7 +173,7 @@ try {
   step(12, '需要审批：medium 风险工具进入 approval_pending');
   const pending = await c.gateway.invoke({
     actorContext: agentCtx, invocationId: 'demo-write-1', toolId: 'demo.write',
-    args: { resourceId: 'doc-1', payload: 'hello' }, resource: { type: 'demo', id: 'doc-1' },
+    args: { resourceId: 'doc-1', payload: 'hello' }, resource: { type: 'demo', id: 'doc-1', dataDomains: ['internal'] },
   });
   kv('结果', pending.outcome);
   kv('审批票据', pending.approvalId);
@@ -174,7 +183,7 @@ try {
   c.approvalProvider.approve(pending.approvalId);
   const written = await c.gateway.invoke({
     actorContext: agentCtx, invocationId: 'demo-write-1', toolId: 'demo.write',
-    args: { resourceId: 'doc-1', payload: 'hello' }, resource: { type: 'demo', id: 'doc-1' },
+    args: { resourceId: 'doc-1', payload: 'hello' }, resource: { type: 'demo', id: 'doc-1', dataDomains: ['internal'] },
     approvalId: pending.approvalId,
   });
   kv('结果', written.outcome);
@@ -184,7 +193,7 @@ try {
   step(14, '同 invocationId 重放：返回既有结果，不重复执行');
   const replay = await c.gateway.invoke({
     actorContext: agentCtx, invocationId: 'demo-write-1', toolId: 'demo.write',
-    args: { resourceId: 'doc-1', payload: 'hello' }, resource: { type: 'demo', id: 'doc-1' },
+    args: { resourceId: 'doc-1', payload: 'hello' }, resource: { type: 'demo', id: 'doc-1', dataDomains: ['internal'] },
   });
   kv('结果', replay.outcome);
   kv('是否为重放', replay.replay === true);
@@ -193,7 +202,7 @@ try {
   step(15, '参数变化后重用旧审批：拒绝');
   const tampered = await c.gateway.invoke({
     actorContext: agentCtx, invocationId: 'demo-write-2', toolId: 'demo.write',
-    args: { resourceId: 'doc-1', payload: 'CHANGED' }, resource: { type: 'demo', id: 'doc-1' },
+    args: { resourceId: 'doc-1', payload: 'CHANGED' }, resource: { type: 'demo', id: 'doc-1', dataDomains: ['internal'] },
     approvalId: pending.approvalId,
   });
   kv('结果', tampered.outcome);
@@ -207,7 +216,7 @@ try {
   step(17, '撤销后再调用：必须拒绝且不执行');
   const afterRevoke = await c.gateway.invoke({
     actorContext: agentCtx, invocationId: 'demo-read-2', toolId: 'demo.read',
-    args: { resourceId: 'doc-1' }, resource: { type: 'demo', id: 'doc-1' },
+    args: { resourceId: 'doc-1' }, resource: { type: 'demo', id: 'doc-1', dataDomains: ['internal'] },
   });
   kv('结果', afterRevoke.outcome);
   kv('拒绝阶段', afterRevoke.stage);

@@ -3,7 +3,7 @@
 > 日期：2026-12-21
 > 阶段：POC-03（Authority & Secure Execution）
 > 基线：`667342a3350f936aa0bf5ddc38040a3ca5478fc5`（POC-02）
-> 结论：**Mandate、Delegation、可信身份上下文、默认拒绝的组织策略、独立技术门禁、统一 Tool Gateway、精确指纹审批、独立执行日志均已实现并通过测试。总测试 285 项全部通过。**
+> 结论：**Mandate、Delegation、可信身份上下文、默认拒绝的组织策略、独立技术门禁、统一 Tool Gateway、精确指纹审批、独立执行日志均已实现并通过测试。总测试 312 项全部通过。**
 > 边界：这是安全边界的本地原型。**没有任何真实 Root 身份、真实凭据、真实工具、真实文件/进程/网络操作。**
 
 ---
@@ -273,9 +273,9 @@ principalId, membershipId, action, toolId, toolVersion, args, resource, riskLeve
 |---|---:|
 | `tests/persistence/` | 77 |
 | `tests/domain/` | 110 |
-| `tests/authorization/` | 64 |
-| `tests/gateway/` | 34 |
-| **合计** | **285** |
+| `tests/authorization/` | 74 |
+| `tests/gateway/` | 51 |
+| **合计** | **312** |
 
 ---
 
@@ -300,6 +300,50 @@ principalId, membershipId, action, toolId, toolVersion, args, resource, riskLeve
 4. 事件 schema 无通用 upcast 机制（v1/v2/v3 靠分支判断）。
 5. 授权链深度遍历未设硬上限（有环检测，但超深链性能未测）。
 6. Journal 的 `InvocationReceived` 会被写入两次（一次空 mandateIds，一次补记），这是为可审计性做的取舍，代价是事件数略多。
+
+### 10.2.1 验收阶段追加修复的两个 fail-open（权限绕过）
+
+补齐任务书测试矩阵时，又发现两个真实的 fail-open。二者都不是理论问题，
+都可用几行代码复现为「越权成功」。
+
+**（1）`resourceScope` 匹配被 `resource` 缺失绕过（严重）**
+
+`resourceMatches` 把 `resource.type !== undefined` 当作检查的前置条件：
+
+```js
+if (types.length > 0 && resource.type !== undefined) { ... }
+if (ids.length > 0 && resource.id !== undefined) { ... }
+```
+
+于是请求方传 `resource = null` 或 `resource = {}` 时，两项检查被整体跳过。
+实测一条 `resourceIds: ['doc-1']` 的授权可以访问任意资源：
+
+| 请求 resource | 修复前 | 修复后 |
+|---|---|---|
+| `null` | succeeded | denied |
+| `{}` | succeeded | denied |
+| `{type:'demo'}` | succeeded（未校验 id） | denied |
+| `{id:'doc-1'}` | succeeded（未校验 type） | denied |
+| `{type:'demo', id:'doc-1'}` | succeeded | succeeded |
+| `{type:'other', id:'doc-9'}` | denied | denied |
+
+修复：授权声明了任一维度后，请求必须显式提供对应字段才能证明匹配；
+缺字段即视为无法证明，拒绝。`UNKNOWN_RESOURCE` 错误码此前定义了但从未使用，
+现在由技术门禁使用。
+
+**（2）技术门禁不校验资源类型**
+
+工具只声明 `argsSchema`，没有声明允许的 `resourceTypes`，因此
+`resource={type:'unknown-type'}` 或 `resource=null` 都能通过技术门禁。
+
+修复：工具注册表增加 `resourceTypes` 声明（默认 `['demo']`，本阶段唯一合成资源域）；
+`validateInvocation` 在声明后要求请求显式提供匹配类型，缺 resource 或缺 type
+一律返回 `AUTH_UNKNOWN_RESOURCE`。
+
+这两个修复同时暴露了旧测试的问题：`issueToolMandate` 默认声明
+`dataDomains: ['internal']`，而测试请求从不携带 `dataDomains` —— 它们此前
+正是靠 fail-open 才通过。修正为默认不限制数据域，数据域边界改由
+`SG8` 显式声明后测试（缺字段拒绝 / 范围内允许 / 范围外拒绝）。
 
 ### 10.3 测试驱动发现并修复的 7 个真实缺陷
 
@@ -340,8 +384,8 @@ principalId, membershipId, action, toolId, toolVersion, args, resource, riskLeve
 ```bash
 cd C:\committee
 node --version              # 期望 v26.x
-npm test                    # 285 项
-npm run test:authorization  # 64 项
-npm run test:gateway        # 34 项
-npm run poc03               # 20 步演示，自动清理
+npm test                    # 312 项
+npm run test:authorization  # 74 项
+npm run test:gateway        # 51 项
+npm run poc03               # 21 步演示，自动清理
 ```

@@ -121,9 +121,9 @@ POC-03 前置修复：领域服务原先分两步读状态（readProjection 再 
 - **执行日志**：独立 SQLite 事实域，10 类事件，可重建，与 org_event 完全分离。
 - **Bootstrap**：仅 test_only、仅空组织、动作集合固定、全程可审计。
 
-测试：285 项全部通过（存储 77 + 领域 110 + 授权 64 + 网关 34）。
+测试：312 项全部通过（存储 77 + 领域 110 + 授权 74 + 网关 51）。
 
-测试驱动发现并修复 7 个真实缺陷，详见 `docs/poc/poc-03-authority-and-tool-gateway.md` 第 10.3 节。
+测试驱动发现并修复 9 个真实缺陷（含 2 个权限绕过 fail-open），详见 `docs/poc/poc-03-authority-and-tool-gateway.md` 第 10.3 节。
 
 **未验收原因**：需你审阅实施报告与威胁模型。
 
