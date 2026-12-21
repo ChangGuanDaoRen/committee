@@ -1,0 +1,28 @@
+/* 设计令牌（POC-06）。无第三方字体，只用系统字体栈。 */
+:root {
+  --bg: #0f1115;
+  --bg-elev: #171a21;
+  --bg-elev-2: #1e222b;
+  --border: #2a2f3a;
+  --text: #e6e9ef;
+  --text-dim: #9aa3b2;
+  --text-faint: #6b7383;
+  --accent: #4f8cff;
+  --accent-dim: #2b5bb8;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --danger: #f85149;
+  --test-only: #b08800;
+  --locked: #6e40c9;
+  --radius: 8px;
+  --radius-sm: 5px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+  --shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+}

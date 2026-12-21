@@ -1,0 +1,36 @@
+/* 布局：左侧导航 + 顶部栏 + 中央工作区。 */
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; height: 100%; }
+body {
+  background: var(--bg); color: var(--text);
+  font-family: var(--font); font-size: 14px; line-height: 1.55;
+  display: grid; grid-template-columns: 220px 1fr; grid-template-rows: 52px 1fr;
+  grid-template-areas: "sidebar topbar" "sidebar main";
+}
+.sidebar {
+  grid-area: sidebar; background: var(--bg-elev);
+  border-right: 1px solid var(--border); padding: var(--space-4) 0;
+  overflow-y: auto;
+}
+.sidebar h1 { font-size: 15px; margin: 0 var(--space-4) var(--space-4); letter-spacing: 0.5px; }
+.sidebar nav { display: flex; flex-direction: column; gap: 2px; }
+.sidebar nav a {
+  color: var(--text-dim); text-decoration: none; padding: var(--space-2) var(--space-4);
+  font-size: 13px; border-left: 2px solid transparent;
+}
+.sidebar nav a:hover { background: var(--bg-elev-2); color: var(--text); }
+.sidebar nav a[aria-current="page"] {
+  color: var(--text); border-left-color: var(--accent); background: var(--bg-elev-2);
+}
+.topbar {
+  grid-area: topbar; background: var(--bg-elev); border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: var(--space-3);
+  padding: 0 var(--space-4); font-size: 13px;
+}
+.topbar .spacer { flex: 1; }
+.main { grid-area: main; overflow-y: auto; padding: var(--space-5); }
+.main > h2 { margin-top: 0; font-size: 18px; }
+@media (max-width: 720px) {
+  body { grid-template-columns: 1fr; grid-template-areas: "topbar" "main"; }
+  .sidebar { display: none; }
+}

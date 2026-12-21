@@ -1,0 +1,25 @@
+/* 视图专用样式。 */
+.kv-list { display: grid; grid-template-columns: 180px 1fr; gap: var(--space-2) var(--space-4); font-size: 13px; }
+.kv-list dt { color: var(--text-faint); }
+.kv-list dd { margin: 0; color: var(--text); word-break: break-all; }
+
+.tree { font-size: 13px; }
+.tree ul { list-style: none; padding-left: var(--space-4); margin: var(--space-1) 0; border-left: 1px solid var(--border); }
+.tree li { padding: 2px 0; color: var(--text-dim); }
+
+.timeline { font-size: 13px; }
+.timeline-item { padding: var(--space-2) 0 var(--space-2) var(--space-4); border-left: 2px solid var(--border); position: relative; }
+.timeline-item::before {
+  content: ''; position: absolute; left: -5px; top: 12px;
+  width: 8px; height: 8px; border-radius: 50%; background: var(--accent-dim);
+}
+
+.form-row { margin-bottom: var(--space-3); }
+.form-row label { display: block; font-size: 12px; color: var(--text-faint); margin-bottom: var(--space-1); }
+.form-actions { display: flex; gap: var(--space-2); margin-top: var(--space-3); }
+
+.detail-panel {
+  background: var(--bg-elev-2); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: var(--space-4); margin-top: var(--space-3);
+}
+.section-note { font-size: 12px; color: var(--text-faint); margin: var(--space-2) 0; }
