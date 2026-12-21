@@ -39,6 +39,7 @@ import { openKnowledgeStore } from './knowledge/knowledge-store.mjs';
 import { openContentStore } from './knowledge/content-store.mjs';
 import { createKnowledgeService } from './knowledge/knowledge-service.mjs';
 import { createKnowledgePolicyGate } from './authorization/knowledge-policy-gate.mjs';
+import { createQueryFacade } from './queries/index.mjs';
 import { searchKnowledge } from './knowledge/knowledge-search.mjs';
 import { checkScopeAccess } from './knowledge/knowledge-access-policy.mjs';
 import {
@@ -538,6 +539,12 @@ export function openCommittee({
     orgStore: store, assertContext: boundAssertContext, now,
   });
 
+  // ---- Query Facade（POC-07）----
+  // Server 与外部消费者只能通过这里读数据；不暴露 store / runStore / journal。
+  const queryFacade = createQueryFacade({
+    store, runStore, journal, assertContext: boundAssertContext, now,
+  });
+
   /**
    * 知识公开 API。
    *
@@ -550,7 +557,9 @@ export function openCommittee({
         action: 'knowledge.item.create',
         committeeId: input.committeeId ?? (input.kind && ['personal_private', 'member_memory'].includes(input.kind)
           ? seedCommitteeIdFallback(actorContext, input) : input.committeeId),
-        classification: input.classification ?? null,
+        // 默认 confidential（与 knowledge-schema 的 DEFAULT_CLASSIFICATION 一致），
+        // 这样 dataDomains 检查有明确值可匹配。
+        classification: input.classification ?? 'confidential',
       });
       return knowledgeService.createItem({ actorContext, ...input });
     },
@@ -560,7 +569,7 @@ export function openCommittee({
       knowledgeGate.authorize({
         actorContext, action: 'knowledge.item.version.add',
         committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
-        item, classification: null,
+        item, classification: item.classification ?? null,
       });
       return knowledgeService.addVersion({ actorContext, ...input });
     },
@@ -570,7 +579,7 @@ export function openCommittee({
       knowledgeGate.authorize({
         actorContext, action: 'knowledge.item.archive',
         committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
-        item,
+        item, classification: item.classification ?? null,
       });
       return knowledgeService.archiveItem({ actorContext, itemId: input.itemId });
     },
@@ -582,7 +591,7 @@ export function openCommittee({
       knowledgeGate.authorize({
         actorContext, action,
         committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
-        item,
+        item, classification: item.classification ?? null,
       });
       return knowledgeService.addReference({ actorContext, ...input });
     },
@@ -592,7 +601,7 @@ export function openCommittee({
       knowledgeGate.authorize({
         actorContext, action: 'knowledge.item.read',
         committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
-        item,
+        item, classification: item.classification ?? null,
       });
       return deepFreeze({ ...item });
     },
@@ -601,6 +610,7 @@ export function openCommittee({
       const committeeId = filter.committeeId ?? fallbackCommitteeOf(actorContext);
       knowledgeGate.authorize({
         actorContext, action: 'knowledge.item.read', committeeId,
+        classification: filter.classification ?? 'confidential',
       });
       const org = store.readSnapshot();
       // 逐项过滤：无权项不出现
@@ -628,7 +638,7 @@ export function openCommittee({
       knowledgeGate.authorize({
         actorContext, action: 'knowledge.item.read',
         committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
-        item,
+        item, classification: item.classification ?? null,
       });
       return knowledgeService.readContent({ itemId, version });
     },
@@ -638,7 +648,7 @@ export function openCommittee({
       knowledgeGate.authorize({
         actorContext, action: 'knowledge.item.read',
         committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
-        item,
+        item, classification: item.classification ?? null,
       });
       return knowledgeStore.listVersions(itemId).map((v) => deepFreeze({ ...v }));
     },
@@ -648,7 +658,7 @@ export function openCommittee({
       knowledgeGate.authorize({
         actorContext, action: 'knowledge.item.read',
         committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
-        item,
+        item, classification: item.classification ?? null,
       });
       return knowledgeStore.listReferences(itemId).map((r) => deepFreeze({ ...r }));
     },
@@ -657,6 +667,8 @@ export function openCommittee({
       const committeeId = input.committeeId ?? fallbackCommitteeOf(actorContext);
       knowledgeGate.authorize({
         actorContext, action: 'knowledge.item.search', committeeId,
+        // 搜索跨分类，用调用方指定或默认 confidential 做 dataDomains 匹配基准
+        classification: input.classification ?? 'confidential',
       });
       return searchKnowledge({
         store: knowledgeStore,
@@ -806,6 +818,18 @@ export function openCommittee({
     }),
     governance,
     knowledge,
+    // POC-07：受控只读查询（每个查询都过 Policy Gate）
+    queries: Object.freeze({
+      ...queries,
+      // 覆盖：旧的无限权 list* 保留给内部测试，正式读取请用下面这组
+      organization: queryFacade.organization,
+      authorization: queryFacade.authorization,
+      governance: queryFacade.governance,
+      runtime: queryFacade.runtime,
+      execution: queryFacade.execution,
+      dashboard: queryFacade.dashboard,
+      readableCommittees: queryFacade.readableCommittees,
+    }),
     bootstrap,
     // journal / approvals 是运行期基础设施，只读能力通过 queries 暴露；
     // 不把可写对象直接交给调用方。
@@ -840,6 +864,7 @@ export function openCommittee({
       governanceGate,
       ruleRegistry,
       knowledge,
+      queryFacade,
       knowledgeStore,
       knowledgeService,
       knowledgeGate,

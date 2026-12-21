@@ -60,11 +60,14 @@ export function createKnowledgePolicyGate({ orgStore, assertContext, now = () =>
     }
 
     // 组织授权评估
+    // 注意：classification 为 null 时**不传 dataDomains 字段**（而不是传空数组）。
+    // 空数组会被 fail-closed 判为「无法证明匹配」，导致只要授权声明了
+    // dataDomains 就一律拒绝——那会让正常读取全部失效。
     const resource = domain === 'knowledge'
       ? {
         type: 'committee',
         id: committeeId,
-        dataDomains: classification ? [classification] : [],
+        ...(classification ? { dataDomains: [classification] } : {}),
       }
       : { type: 'audit', id: committeeId ?? null };
 

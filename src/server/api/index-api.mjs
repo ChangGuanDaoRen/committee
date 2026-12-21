@@ -1,9 +1,15 @@
-// API 实现（POC-06）。
+// API 实现（POC-07）。
+//
+// POC-06 的真实问题：本文件直接访问 `committee.__internal.store` /
+// `runStore` / `journal`，并用「是委员会成员」代替完整读取授权。
+//
+// POC-07 修复：**只通过 committee.queries 的受控 Query Facade 读数据**，
+// 每个查询都经过 Policy Gate 与逐项归属过滤。
 //
 // 原则：
 // 1. 身份只来自服务端 Session 的 ActorContext。
 // 2. 不接受 body / query 里的 principalId / actorRef / mandateIds 作为身份。
-// 3. 所有数据来自 Committee 公开 API（committee.queries / governance / knowledge 等）。
+// 3. 不访问 __internal，不访问底层 Store / Journal / RunStore。
 // 4. 不返回整个数据库投影。
 // 5. 逐项做权限过滤。
 
@@ -22,7 +28,7 @@ import { buildNotScannedReport } from '../../migration/migration-report.mjs';
  * @param {string} deps.mode
  * @param {string} [deps.version]
  */
-export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }) {
+export function createApi({ committee, sessions, csrf, mode, version = '0.7.0' }) {
   /** 从请求上下文取已认证 Session。 */
   function requireSession(ctx) {
     if (!ctx.session) {
@@ -37,29 +43,13 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }
     return s.actorContext;
   }
 
-  /**
-   * 判断某主体能否读取某个委员会的数据。
-   *
-   * 用现有组织快照做「是否为该委员会有效成员」的最小检查，
-   * 更细的授权仍由各领域 API 自己执行。
-   */
-  function isMemberOf(principalId, committeeId) {
-    const snap = committee.__internal?.store?.readSnapshot();
-    if (!snap) return false;
-    return snap.memberships.some(
-      (m) => m.principal_id === principalId && m.committee_id === committeeId && m.status === 'active',
-    );
-  }
-
-  function visibleCommittees(principalId) {
-    const snap = committee.__internal?.store?.readSnapshot();
-    if (!snap) return [];
-    const ids = new Set(
-      snap.memberships
-        .filter((m) => m.principal_id === principalId && m.status === 'active')
-        .map((m) => m.committee_id),
-    );
-    return snap.committees.filter((c) => ids.has(c.committee_id));
+  /** 取必填的 committeeId 查询参数。 */
+  function requireCommitteeId(ctx) {
+    const cid = ctx.url?.searchParams?.get('committeeId');
+    if (!cid) {
+      throw new HttpError(400, HTTP_ERROR.BAD_REQUEST, '必须提供 committeeId');
+    }
+    return cid;
   }
 
   // ---- 系统 ----
@@ -71,51 +61,24 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }
       node: process.version,
       productionLocked: mode === 'production_locked',
       testOnly: mode === 'test_only',
-      // 生产模式不暴露任何组织数据
       authenticated: Boolean(ctx.session),
       personas: sessions.listPersonas(),
       meta: committee.meta,
     };
   }
 
-  // ---- Dashboard ----
+  // ---- Dashboard（每个计数走对应查询授权）----
 
   function dashboard(ctx) {
     const actor = actorOf(ctx);
-    const snap = committee.__internal.store.readSnapshot();
-    const committees = visibleCommittees(actor.principalId);
-    const visibleIds = new Set(committees.map((c) => c.committee_id));
-
-    // 所有计数都限制在可见委员会内，避免通过数量泄漏隐藏数据
-    const memberships = snap.memberships.filter(
-      (m) => m.status === 'active' && visibleIds.has(m.committee_id),
-    );
-    const mandates = snap.mandates.filter(
-      (m) => m.status === 'active' && visibleIds.has(m.committee_id),
-    );
-    const meetings = snap.meetings.filter((m) => visibleIds.has(m.committee_id));
-    const proposals = snap.proposals.filter((p) => visibleIds.has(p.committee_id));
-    const decisions = snap.decisions.filter((d) => visibleIds.has(d.committee_id));
-    const knowledgeItems = committee.knowledge
-      ? safeKnowledgeCount(actor)
-      : 0;
-
+    const data = committee.queries.dashboard(actor);
     const integrity = committee.queries.checkOrganizationIntegrity();
-
     return {
       mode,
       counts: {
-        committees: committees.length,
-        principals: new Set(memberships.map((m) => m.principal_id)).size,
-        activeMemberships: memberships.length,
-        activeMandates: mandates.length,
-        meetings: meetings.length,
-        openMeetings: meetings.filter((m) => m.status === 'open').length,
-        proposals: proposals.length,
-        pendingProposals: proposals.filter((p) => ['submitted', 'voting'].includes(p.status)).length,
-        decisions: decisions.length,
-        adoptedDecisions: decisions.filter((d) => d.outcome === 'adopted').length,
-        knowledgeItems,
+        ...data.counts,
+        // 知识计数同样受限
+        knowledgeItems: safeKnowledgeCount(actor),
       },
       integrity: {
         ok: integrity.integrity.ok,
@@ -133,8 +96,7 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }
 
   function safeKnowledgeCount(actor) {
     try {
-      const r = committee.knowledge.search(actor, { query: '' });
-      return r.returned;
+      return committee.knowledge.search(actor, { query: '' }).returned;
     } catch {
       return 0;
     }
@@ -143,143 +105,46 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }
   // ---- Organization ----
 
   function committees(ctx) {
-    const actor = actorOf(ctx);
-    const snap = committee.__internal.store.readSnapshot();
-    const visible = visibleCommittees(actor.principalId);
-    const visibleIds = new Set(visible.map((c) => c.committee_id));
-    return {
-      committees: snap.committees
-        .filter((c) => visibleIds.has(c.committee_id))
-        .map((c) => ({
-          committeeId: c.committee_id,
-          name: c.name,
-          parentId: c.parent_id,
-          status: c.status,
-          createdAt: c.created_at,
-        })),
-    };
+    return { committees: committee.queries.organization.listCommittees(actorOf(ctx)) };
   }
 
   function principals(ctx) {
-    const actor = actorOf(ctx);
-    const snap = committee.__internal.store.readSnapshot();
-    const visibleIds = new Set(visibleCommittees(actor.principalId).map((c) => c.committee_id));
-    const principalIds = new Set(
-      snap.memberships
-        .filter((m) => visibleIds.has(m.committee_id))
-        .map((m) => m.principal_id),
-    );
     return {
-      principals: snap.principals
-        .filter((p) => principalIds.has(p.principal_id))
-        .map((p) => ({
-          principalId: p.principal_id,
-          kind: p.kind,
-          displayName: p.display_name,
-          createdAt: p.created_at,
-        })),
+      principals: committee.queries.organization.listPrincipals(actorOf(ctx), {
+        committeeId: requireCommitteeId(ctx),
+      }),
     };
   }
 
   function memberships(ctx) {
-    const actor = actorOf(ctx);
-    const snap = committee.__internal.store.readSnapshot();
-    const visibleIds = new Set(visibleCommittees(actor.principalId).map((c) => c.committee_id));
     return {
-      memberships: snap.memberships
-        .filter((m) => visibleIds.has(m.committee_id))
-        .map((m) => ({
-          membershipId: m.membership_id,
-          principalId: m.principal_id,
-          committeeId: m.committee_id,
-          status: m.status,
-          grantedAt: m.granted_at,
-          revokedAt: m.revoked_at,
-        })),
+      memberships: committee.queries.organization.listMemberships(actorOf(ctx), {
+        committeeId: requireCommitteeId(ctx),
+      }),
     };
   }
 
   function roles(ctx) {
-    const actor = actorOf(ctx);
-    const snap = committee.__internal.store.readSnapshot();
-    const visibleIds = new Set(visibleCommittees(actor.principalId).map((c) => c.committee_id));
-    return {
-      roleDefinitions: snap.roleDefinitions
-        .filter((r) => visibleIds.has(r.committee_id))
-        .map((r) => ({
-          roleDefinitionId: r.role_definition_id,
-          committeeId: r.committee_id,
-          name: r.name,
-          scope: r.scope,
-          // 明确说明：Role 是任命事实，不是权限来源
-          note: 'Role = 任命事实；Mandate = 权限来源',
-        })),
-      roleAssignments: snap.roleAssignments
-        .filter((a) => {
-          const membership = snap.memberships.find((m) => m.membership_id === a.membership_id);
-          return membership && visibleIds.has(membership.committee_id);
-        })
-        .map((a) => ({
-          roleAssignmentId: a.role_assignment_id,
-          membershipId: a.membership_id,
-          roleDefinitionId: a.role_definition_id,
-          status: a.status,
-          assignedAt: a.assigned_at,
-        })),
-    };
+    return committee.queries.organization.listRoles(actorOf(ctx), {
+      committeeId: requireCommitteeId(ctx),
+    });
   }
 
   // ---- Authorization ----
 
   function mandates(ctx) {
-    const actor = actorOf(ctx);
-    const snap = committee.__internal.store.readSnapshot();
-    const visibleIds = new Set(visibleCommittees(actor.principalId).map((c) => c.committee_id));
     return {
-      mandates: snap.mandates
-        .filter((m) => visibleIds.has(m.committee_id))
-        .map((m) => ({
-          mandateId: m.mandate_id,
-          issuerPrincipalId: m.issuer_principal_id,
-          granteePrincipalId: m.grantee_principal_id,
-          committeeId: m.committee_id,
-          membershipId: m.membership_id,
-          actions: JSON.parse(m.actions_json),
-          toolIds: JSON.parse(m.tool_ids_json),
-          resourceScope: JSON.parse(m.resource_scope_json),
-          constraints: JSON.parse(m.constraints_json),
-          validFrom: m.valid_from,
-          expiresAt: m.expires_at,
-          status: m.status,
-          basisDecisionId: m.basis_decision_id ?? null,
-          parentMandateId: m.parent_mandate_id,
-          issuedAt: m.issued_at,
-          revokedAt: m.revoked_at,
-        })),
+      mandates: committee.queries.authorization.listMandates(actorOf(ctx), {
+        committeeId: requireCommitteeId(ctx),
+      }),
     };
   }
 
   function delegations(ctx) {
-    const actor = actorOf(ctx);
-    const snap = committee.__internal.store.readSnapshot();
-    const visibleIds = new Set(visibleCommittees(actor.principalId).map((c) => c.committee_id));
-    // 委派通过 source mandate 的委员会判断可见性
-    const visibleMandates = new Set(
-      snap.mandates.filter((m) => visibleIds.has(m.committee_id)).map((m) => m.mandate_id),
-    );
     return {
-      delegations: snap.delegations
-        .filter((d) => visibleMandates.has(d.source_mandate_id))
-        .map((d) => ({
-          delegationId: d.delegation_id,
-          sourceMandateId: d.source_mandate_id,
-          childMandateId: d.child_mandate_id,
-          delegatorPrincipalId: d.delegator_principal_id,
-          delegateePrincipalId: d.delegatee_principal_id,
-          depth: d.depth,
-          status: d.status,
-          createdAt: d.created_at,
-        })),
+      delegations: committee.queries.authorization.listDelegations(actorOf(ctx), {
+        committeeId: requireCommitteeId(ctx),
+      }),
     };
   }
 
@@ -287,81 +152,34 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }
 
   function governanceList(ctx, kind) {
     const actor = actorOf(ctx);
-    const snap = committee.__internal.store.readSnapshot();
-    const visibleIds = new Set(visibleCommittees(actor.principalId).map((c) => c.committee_id));
-    const table = {
-      meetings: [snap.meetings, (r) => ({
-        meetingId: r.meeting_id, committeeId: r.committee_id, title: r.title,
-        status: r.status, ruleSetId: r.rule_set_id, ruleSetVersion: r.rule_set_version,
-        openedAt: r.opened_at, closedAt: r.closed_at,
-        ruleStatus: 'CANDIDATE · TEST ONLY',
-      })],
-      proposals: [snap.proposals, (r) => ({
-        proposalId: r.proposal_id, meetingId: r.meeting_id, committeeId: r.committee_id,
-        title: r.title, revision: r.revision, status: r.status,
-      })],
-      votes: [snap.votes, (r) => ({
-        voteId: r.vote_id, proposalId: r.proposal_id, committeeId: r.committee_id,
-        status: r.status, outcome: r.outcome,
-        quorumRequired: r.quorum_required, forCount: r.for_count,
-        againstCount: r.against_count, abstainCount: r.abstain_count,
-      })],
-      decisions: [snap.decisions, (r) => ({
-        decisionId: r.decision_id, proposalId: r.proposal_id, committeeId: r.committee_id,
-        outcome: r.outcome, recordedAt: r.recorded_at,
-      })],
-      minutes: [snap.minutes, (r) => ({
-        minutesId: r.minutes_id, meetingId: r.meeting_id, version: r.version,
-        status: r.status, contentHash: r.content_hash,
-      })],
-    }[kind];
-    if (!table) throw new HttpError(404, HTTP_ERROR.NOT_FOUND, `未知治理资源：${kind}`);
-    const [rows, map] = table;
-    return { [kind]: rows.filter((r) => visibleIds.has(r.committee_id)).map(map) };
+    const committeeId = requireCommitteeId(ctx);
+    const map = {
+      meetings: () => ({ meetings: committee.queries.governance.listMeetings(actor, { committeeId }) }),
+      proposals: () => ({ proposals: committee.queries.governance.listProposals(actor, { committeeId }) }),
+      votes: () => ({ votes: committee.queries.governance.listVotes(actor, { committeeId }) }),
+      decisions: () => ({ decisions: committee.queries.governance.listDecisions(actor, { committeeId }) }),
+      minutes: () => ({ minutes: committee.queries.governance.listMinutes(actor, { committeeId }) }),
+    };
+    const fn = map[kind];
+    if (!fn) throw new HttpError(404, HTTP_ERROR.NOT_FOUND, `未知治理资源：${kind}`);
+    return fn();
   }
 
   // ---- Runtime & Audit ----
 
   function runs(ctx) {
-    const actor = actorOf(ctx);
-    const runStore = committee.__internal.runStore;
-    // 只返回该主体自己的 Run（Run 归属判断）
-    const list = runStore.listRuns({ principalId: actor.principalId });
     return {
-      runs: list.map((r) => ({
-        runId: r.runId,
-        adapterId: r.adapterId,
-        status: r.status,
-        createdAt: r.createdAt,
-        startedAt: r.startedAt,
-        completedAt: r.completedAt,
-        externalRunId: r.externalRunId,
-        errorCode: r.errorCode,
-        resultArtifactId: r.resultArtifactId,
-      })),
+      runs: committee.queries.runtime.listRuns(actorOf(ctx), {
+        committeeId: requireCommitteeId(ctx),
+      }),
     };
   }
 
   function toolInvocations(ctx) {
-    const actor = actorOf(ctx);
-    const journal = committee.__internal.journal;
-    const events = journal.readAllEvents();
-    // 只返回该主体自己的 invocation
-    const mine = new Set(
-      events
-        .filter((e) => e.payload?.principalId === actor.principalId && e.eventType === 'InvocationReceived')
-        .map((e) => e.invocationId),
-    );
     return {
-      invocations: journal.listInvocations()
-        .filter((inv) => mine.has(inv.invocationId))
-        .map((inv) => ({
-          invocationId: inv.invocationId,
-          toolId: inv.toolId,
-          status: inv.status,
-          createdAt: inv.createdAt,
-          // 不返回完整参数与结果（避免泄漏敏感内容）
-        })),
+      invocations: committee.queries.execution.listToolInvocations(actorOf(ctx), {
+        committeeId: requireCommitteeId(ctx),
+      }),
     };
   }
 
@@ -373,7 +191,7 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }
 
   function knowledgeItems(ctx, query) {
     const actor = actorOf(ctx);
-    const result = committee.knowledge.search(actor, {
+    return committee.knowledge.search(actor, {
       query: query.get('q') ?? '',
       filter: {
         kind: query.get('kind') ?? undefined,
@@ -381,20 +199,19 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }
         committeeId: query.get('committeeId') ?? undefined,
       },
     });
-    return result;
   }
 
   function knowledgeItem(ctx, itemId) {
     const actor = actorOf(ctx);
-    const item = committee.knowledge.getItem(actor, itemId);
-    const versions = committee.knowledge.listVersions(actor, itemId);
-    const references = committee.knowledge.listReferences(actor, itemId);
-    return { item, versions, references };
+    return {
+      item: committee.knowledge.getItem(actor, itemId),
+      versions: committee.knowledge.listVersions(actor, itemId),
+      references: committee.knowledge.listReferences(actor, itemId),
+    };
   }
 
   async function createKnowledgeItem(ctx, body) {
-    const actor = actorOf(ctx);
-    return committee.knowledge.createItem(actor, {
+    return committee.knowledge.createItem(actorOf(ctx), {
       kind: body.kind,
       title: body.title,
       summary: body.summary ?? '',
@@ -409,8 +226,7 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }
   }
 
   async function addKnowledgeVersion(ctx, itemId, body) {
-    const actor = actorOf(ctx);
-    return committee.knowledge.addVersion(actor, {
+    return committee.knowledge.addVersion(actorOf(ctx), {
       itemId,
       content: body.content ?? '',
       contentType: body.contentType ?? null,
@@ -419,8 +235,7 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }
   }
 
   async function archiveKnowledgeItem(ctx, itemId) {
-    const actor = actorOf(ctx);
-    return committee.knowledge.archiveItem(actor, { itemId });
+    return committee.knowledge.archiveItem(actorOf(ctx), { itemId });
   }
 
   // ---- Migration ----
@@ -428,7 +243,6 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }
   function migrationSources() {
     return {
       sources: listSources(),
-      // 本阶段不扫描真实路径
       scanned: false,
       status: 'NOT SCANNED',
       importExecutorAvailable: false,
@@ -455,7 +269,6 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.6.0' }
     knowledgeSpaces, knowledgeItems, knowledgeItem,
     createKnowledgeItem, addKnowledgeVersion, archiveKnowledgeItem,
     migrationSources, migrationStatus,
-    // 供路由使用的元信息
-    requireSession, actorOf, isMemberOf,
+    requireSession, actorOf, requireCommitteeId,
   });
 }

@@ -58,6 +58,24 @@ export function requestFingerprintOf({ principalId, membershipId, action, toolId
  * 作为前置条件，导致传 `resource = null` 或 `{}` 时所有检查被跳过，
  * 授权范围形同虚设（实测可绕过 resourceIds 白名单访问任意资源）。
  */
+/**
+ * 数据域匹配（所有 action 域都适用）。
+ *
+ * 规则：
+ * - 授权未声明 dataDomains → 不施加约束
+ * - 授权声明了 dataDomains → 请求必须显式提供 dataDomains 且是子集
+ *
+ * 与 resourceMatches 一样是 fail-closed：缺字段视为无法证明，拒绝。
+ */
+function dataDomainsMatch(scope, resource) {
+  const allowed = scope.dataDomains ?? [];
+  if (allowed.length === 0) return true;
+  if (!resource || typeof resource !== 'object') return false;
+  const requested = resource.dataDomains;
+  if (!Array.isArray(requested) || requested.length === 0) return false;
+  return requested.every((d) => allowed.includes(d));
+}
+
 function resourceMatches(scope, resource) {
   const types = scope.resourceTypes ?? [];
   const ids = scope.resourceIds ?? [];
@@ -160,14 +178,18 @@ export function evaluateOrganizationPolicy(snapshot, request, { now = Date.now()
         }
       }
       // 5.3 资源覆盖
-      // 工具与 Runtime 动作都受 resourceScope 约束：
-      //   - 工具动作的资源是「哪个业务资源」
-      //   - Runtime 动作的资源是「哪个 adapter / 哪个 run」
-      // 组织/授权类动作不受约束：它们的资源是「哪个委员会/哪个 Mandate」，
-      // 边界由 committeeId 与委派不扩权规则负责。若对组织动作也套 resourceScope，
-      // 会导致「授权了工具资源就不能管理组织」的荒谬结果。
+      //
+      // 分两个维度，避免 POC-03 那个「授权了工具资源就不能管理组织」的荒谬结果：
+      //   - resourceTypes / resourceIds：只约束 tool 与 runtime 动作
+      //     （它们的资源是「哪个业务资源 / 哪个 adapter」）
+      //   - dataDomains：**所有域都约束**（POC-07 补强）
+      //     数据域是敏感度维度，组织/治理/知识读取同样要按数据域匹配。
       const scopeBound = domain === 'tool' || domain === 'runtime';
       if (scopeBound && !resourceMatches(mandate.resourceScope, resource)) {
+        failures.push([mandate.mandateId, AUTH_ERROR.MANDATE_RESOURCE_NOT_COVERED]);
+        continue;
+      }
+      if (!dataDomainsMatch(mandate.resourceScope, resource)) {
         failures.push([mandate.mandateId, AUTH_ERROR.MANDATE_RESOURCE_NOT_COVERED]);
         continue;
       }

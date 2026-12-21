@@ -148,7 +148,7 @@ test('UI11：所有静态资源可加载', async (t) => {
 });
 
 test('UI12：Demo 登录后可访问所有 API', async (t) => {
-  const { base } = await startDemo(t);
+  const { base, seed } = await startDemo(t);
   const loginRes = await fetch(`${base}/api/v1/session`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: base },
@@ -157,14 +157,22 @@ test('UI12：Demo 登录后可访问所有 API', async (t) => {
   const login = await loginRes.json();
   const sid = loginRes.headers.get('set-cookie').split(';')[0];
 
+  // POC-07：需要 committeeId 的端点必须显式带上（不再允许「是成员即可读全部」）
+  const cid = encodeURIComponent(seed.committeeId);
   const endpoints = [
     '/api/v1/dashboard', '/api/v1/organization/committees',
-    '/api/v1/organization/principals', '/api/v1/organization/memberships',
-    '/api/v1/organization/roles', '/api/v1/authorization/mandates',
-    '/api/v1/authorization/delegations', '/api/v1/governance/meetings',
-    '/api/v1/governance/proposals', '/api/v1/governance/votes',
-    '/api/v1/governance/decisions', '/api/v1/governance/minutes',
-    '/api/v1/runtime/runs', '/api/v1/audit/tool-invocations',
+    `/api/v1/organization/principals?committeeId=${cid}`,
+    `/api/v1/organization/memberships?committeeId=${cid}`,
+    `/api/v1/organization/roles?committeeId=${cid}`,
+    `/api/v1/authorization/mandates?committeeId=${cid}`,
+    `/api/v1/authorization/delegations?committeeId=${cid}`,
+    `/api/v1/governance/meetings?committeeId=${cid}`,
+    `/api/v1/governance/proposals?committeeId=${cid}`,
+    `/api/v1/governance/votes?committeeId=${cid}`,
+    `/api/v1/governance/decisions?committeeId=${cid}`,
+    `/api/v1/governance/minutes?committeeId=${cid}`,
+    `/api/v1/runtime/runs?committeeId=${cid}`,
+    `/api/v1/audit/tool-invocations?committeeId=${cid}`,
     '/api/v1/knowledge/spaces', '/api/v1/knowledge/items',
     '/api/v1/migration/sources', '/api/v1/migration/status?source=central',
   ];

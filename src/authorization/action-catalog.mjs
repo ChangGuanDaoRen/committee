@@ -10,7 +10,7 @@
 
 import { authError, AUTH_ERROR } from './errors.mjs';
 
-export const ACTION_CATALOG_VERSION = 'poc-06-action-catalog-v1';
+export const ACTION_CATALOG_VERSION = 'poc-07-action-catalog-v1';
 
 /** 组织管理动作。 */
 const ORGANIZATION_ACTIONS = Object.freeze([
@@ -23,6 +23,11 @@ const ORGANIZATION_ACTIONS = Object.freeze([
   'organization.role.define',
   'organization.role.assign',
   'organization.role.revoke',
+  // POC-07：组织读取动作（读取不是天然安全的）
+  'organization.committee.read',
+  'organization.principal.read',
+  'organization.membership.read',
+  'organization.role.read',
 ]);
 
 /** 授权管理动作。 */
@@ -31,6 +36,9 @@ const AUTHORIZATION_ACTIONS = Object.freeze([
   'authorization.mandate.revoke',
   'authorization.delegation.create',
   'authorization.delegation.revoke',
+  // POC-07：授权读取动作
+  'authorization.mandate.read',
+  'authorization.delegation.read',
 ]);
 
 /**
@@ -99,6 +107,7 @@ const AUDIT_ACTIONS = Object.freeze([
  */
 const RUNTIME_ACTIONS = Object.freeze([
   'runtime.run.start',
+  'runtime.run.read',
   'runtime.run.cancel',
   'runtime.run.resume',
   'runtime.run.inspect',

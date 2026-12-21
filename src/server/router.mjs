@@ -114,7 +114,7 @@ export function createRouter({
 
     try {
       const { session, sessionId } = await prepare(req, res, { isWrite, path, method });
-      const ctx = { session, sessionId, req, res };
+      const ctx = { session, sessionId, req, res, url };
 
       // ---- 认证相关（唯一允许无 Session 的写接口）----
 

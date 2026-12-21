@@ -43,9 +43,10 @@ async function setup(t, prefix, { memberCount = 2, actions = KNOWLEDGE_ACTIONS }
       membershipId,
       actions,
       toolIds: [],
+      // 不声明 dataDomains：本组测试聚焦知识归属与版本语义，
+      // dataDomains 语义由 security/api-boundary 的 AB11 单独验证。
       resourceScope: {
-        resourceTypes: ['committee'], resourceIds: [],
-        dataDomains: ['public', 'internal', 'confidential'],
+        resourceTypes: ['committee'], resourceIds: [], dataDomains: [],
       },
       constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
       validFrom: new Date(now).toISOString(),

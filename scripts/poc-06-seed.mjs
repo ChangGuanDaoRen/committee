@@ -18,6 +18,12 @@ export const DEMO_PERSONAS = Object.freeze({
 });
 
 const ORGANIZER_ACTIONS = [
+  // POC-07：读取也需要显式授权
+  'organization.committee.read', 'organization.principal.read',
+  'organization.membership.read', 'organization.role.read',
+  'authorization.mandate.read', 'authorization.delegation.read',
+  'runtime.run.read', 'runtime.run.result.read', 'runtime.run.artifact.read',
+  'audit.tool-invocation.read',
   'organization.principal.register', 'organization.committee.create',
   'organization.membership.grant', 'organization.membership.revoke',
   'organization.role.define', 'organization.role.assign',
@@ -36,6 +42,9 @@ const ORGANIZER_ACTIONS = [
 ];
 
 const MEMBER_ACTIONS = [
+  'organization.committee.read', 'organization.principal.read',
+  'organization.membership.read', 'organization.role.read',
+  'authorization.mandate.read',
   'governance.meeting.read', 'governance.meeting.attendance.record',
   'governance.proposal.submit', 'governance.proposal.read',
   'governance.vote.cast', 'governance.vote.read', 'governance.decision.read',

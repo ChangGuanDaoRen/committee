@@ -83,7 +83,9 @@ export function createGovernancePolicyGate({ store, assertContext, now = () => D
       resource: {
         type: 'committee',
         id: committeeId,
-        dataDomains: resource?.dataDomains ?? [],
+        // 只在调用方显式提供 dataDomains 时才传（空数组会被 fail-closed 判为不匹配）
+        ...(resource?.dataDomains && resource.dataDomains.length > 0
+          ? { dataDomains: resource.dataDomains } : {}),
         ...(resource ?? {}),
       },
     }, { now: now() });
