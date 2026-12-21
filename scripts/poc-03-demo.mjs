@@ -76,13 +76,15 @@ try {
 
   step(6, '签发有限 Mandate（只允许 read/write 两个工具，可委派 1 层）');
   const nowMs = Date.now();
-  const mandateId = c.commands.issueMandate(rootCtx, {
+  let mandateId = c.commands.issueMandate(rootCtx, {
     granteePrincipalId: 'demo-agent',
     committeeId: sub,
     membershipId: agentMembership,
     actions: ['tool.invoke.read', 'tool.invoke.write', 'authorization.delegation.create'],
     toolIds: ['demo.read', 'demo.write'],
-    resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: ['internal'] },
+    // 不声明 dataDomains：委派动作也受 dataDomains 约束（POC-07），
+    // 这里聚焦委派不扩权语义，dataDomains 由 AB11 专测
+    resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: [] },
     constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(nowMs).toISOString(),
     expiresAt: new Date(nowMs + 2 * 3600 * 1000).toISOString(),
@@ -103,7 +105,9 @@ try {
       membershipId: peerMembership,
       actions: ['tool.invoke.read'],
       toolIds: ['demo.read'],
-      resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: ['internal'] },
+      // 不声明 dataDomains：委派动作也受 dataDomains 约束（POC-07），
+    // 这里聚焦委派不扩权语义，dataDomains 由 AB11 专测
+    resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: [] },
       constraints: { maxRisk: 'low', maxInvocationMs: 10000, maxOutputBytes: 1048576, networkAllowed: false },
       validFrom: new Date(nowMs).toISOString(),
       expiresAt: new Date(nowMs + 3600 * 1000).toISOString(),
@@ -124,7 +128,9 @@ try {
         membershipId: peerMembership,
         actions: ['tool.invoke.read', 'tool.invoke.process'],
         toolIds: ['demo.read'],
-        resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: ['internal'] },
+        // 不声明 dataDomains：委派动作也受 dataDomains 约束（POC-07），
+    // 这里聚焦委派不扩权语义，dataDomains 由 AB11 专测
+    resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: [] },
         constraints: { maxRisk: 'low', maxInvocationMs: 10000, maxOutputBytes: 1048576, networkAllowed: false },
         validFrom: new Date(nowMs).toISOString(),
         expiresAt: new Date(nowMs + 3600 * 1000).toISOString(),
@@ -143,13 +149,51 @@ try {
   kv('模拟返回值', JSON.stringify(read.result));
 
   step(9.5, 'fail-closed：授权声明了数据域，请求不带数据域必须拒绝');
+  // 先撤销主 Mandate，只留一条声明 dataDomains 的 Mandate，
+  // 否则主 Mandate（未声明 dataDomains）会先匹配通过。
+  const savedMandateId = mandateId;
+  c.commands.revokeMandate(rootCtx, { mandateId: savedMandateId });
+  const domainMandate = c.commands.issueMandate(rootCtx, {
+    granteePrincipalId: 'demo-agent',
+    // agentMembership 属于子委员会 sub，不是 seed.committeeId
+    committeeId: sub,
+    membershipId: agentMembership,
+    actions: ['tool.invoke.read'],
+    toolIds: ['demo.read'],
+    resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: ['internal'] },
+    constraints: { maxRisk: 'low', maxInvocationMs: 5000, maxOutputBytes: 1024, networkAllowed: false },
+    validFrom: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + 600000).toISOString(),
+  });
   const noDomain = await c.gateway.invoke({
     actorContext: agentCtx, invocationId: 'demo-nodomain-1', toolId: 'demo.read',
     args: { resourceId: 'doc-1' }, resource: { type: 'demo', id: 'doc-1' },
   });
-  kv('结果', noDomain.outcome);
-  kv('拒绝理由', noDomain.reasonCodes.join(', '));
+  kv('结果（不带 dataDomains）', noDomain.outcome);
+  kv('拒绝理由', (noDomain.reasonCodes ?? []).join(', ') || '—');
   kv('是否执行', noDomain.executed);
+  // 带 dataDomains 的请求应当通过
+  const withDomain = await c.gateway.invoke({
+    actorContext: agentCtx, invocationId: 'demo-withdomain-1', toolId: 'demo.read',
+    args: { resourceId: 'doc-1' },
+    resource: { type: 'demo', id: 'doc-1', dataDomains: ['internal'] },
+  });
+  kv('结果（带 dataDomains）', withDomain.outcome);
+  c.commands.revokeMandate(rootCtx, { mandateId: domainMandate.payload.mandateId });
+  // 恢复主 Mandate 供后续步骤使用
+  const restored = c.commands.issueMandate(rootCtx, {
+    granteePrincipalId: 'demo-agent',
+    committeeId: sub,
+    membershipId: agentMembership,
+    actions: ['tool.invoke.read', 'tool.invoke.write', 'authorization.delegation.create', 'authorization.delegation.revoke'],
+    toolIds: ['demo.read', 'demo.write'],
+    resourceScope: { resourceTypes: ['demo'], resourceIds: [], dataDomains: [] },
+    constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
+    validFrom: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + 600000).toISOString(),
+  });
+  // 后续步骤（10~17）使用新签发的 Mandate
+  mandateId = restored.payload.mandateId;
 
   step(10, '组织门禁拒绝：请求未授权的工具');
   const denied = await c.gateway.invoke({

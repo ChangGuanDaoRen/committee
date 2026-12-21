@@ -37,6 +37,9 @@
     "test:ui": "node --test tests/ui/",
     "test:security": "node --test tests/security/",
     "test:sandbox": "node --test tests/sandbox/",
-    "test:crypto": "node --test tests/crypto/"
+    "test:crypto": "node --test tests/crypto/",
+    "security:status": "node scripts/security-status.mjs",
+    "root:status": "node scripts/root-status.mjs",
+    "poc07": "node scripts/poc-07-demo.mjs"
   }
 }

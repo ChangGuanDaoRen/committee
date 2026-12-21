@@ -25,7 +25,8 @@
 | POC-03 | 授权与 Tool Gateway 双门禁 | **已完成** |
 | POC-04 | Runtime Adapter 与 my-agent 受控接入 | **已完成** |
 | POC-05 | 治理内核：Meeting / Proposal / Vote / Decision / Minutes | **已完成** |
-| POC-06 | 本地控制台、知识档案与旧项目 dry-run 迁移 | **已实现，待验收** |
+| POC-06 | 本地控制台、知识档案与旧项目 dry-run 迁移 | **已完成** |
+| POC-07 | 安全边界加固、Sandbox、加密、Posture | **已实现，待验收** |
 
 ## 三、逐阶段说明
 
@@ -219,7 +220,7 @@ Runtime 75 + 治理 73）。
 **本阶段不做**：真实 Root、正式制度激活、秘密/代理投票、决议撤销制度、
 会议 UI、真实模型与真实工具。
 
-### POC-06 —— 已实现，待验收
+### POC-06 —— 已完成
 
 目标：让 Committee 第一次成为一个可通过本地控制台操作、能严格管理知识归属、
 能保持组织事实权威、能安全盘点旧项目而不破坏旧项目的系统。
@@ -265,18 +266,41 @@ Runtime 75 + 治理 73 + 知识 29 + 迁移 24 + Server 24 + UI 17）。
 **本阶段不做**：真实 Root、正式制度激活、真实数据导入、知识库加密、
 TLS、Worker OS 沙箱、真实模型与真实工具。
 
-### POC-07 —— 待批准
+### POC-07 —— 已实现，待验收
 
-目标：在 POC-06 已交付的控制台与知识域之上，补齐真实运行所需的隔离与加密，
-并（在你批准正式制度后）让真实组织可以安全成立。
+目标：把 Committee 从「具备完整组织功能的本地原型」推进为
+「具备可验证安全边界的单机系统」。
 
-候选范围：
+已实现：
 
-- Worker OS 级隔离（容器 / 独立用户 / 文件系统白名单）。
-- 知识库静态加密与密钥管理。
-- 真实 Root 认证方案（凭据形态需你决定）。
-- 真实数据导入执行器（需你逐条批准 dry-run 计划）。
-- 正式治理规则激活（需你批准法定人数与通过门槛）。
+- **API 边界修复**：Server 零 `__internal`，全部走 Query Facade；
+  读取需显式 Mandate + Membership 双条件；Runtime/Execution 独立门禁。
+- **Sandbox**：Provider 合同 + 策略（network none / read-only /
+  cap-drop ALL / no-new-privileges / 非 root / 资源限制 / 挂载白名单）+
+  Test 与 Docker 两个 Provider；生产无隔离时 fail-closed。
+- **加密**：AES-256-GCM 信封加密、AAD 绑定、三种 Key Provider、
+  KEK 轮换、明文旧 Blob 明确报错。
+- **Security Posture**：7 分类检查、严格 readiness 计算、
+  如实报告 10 项阻塞。
+
+本机实测：`partially_hardened`、`ROOT NOT ENROLLED`、
+`NO FORMAL GOVERNANCE RULE ACTIVATED`、`DOCKER_INTEGRATION_NOT_RUN`。
+
+**本阶段未交付**（如实）：Passkey 认证、Migration Manifest 审批、
+Governance 激活门禁、统一备份管理器、Security Center UI。
+这些依赖真实 Root 初始化或跨 Store 一致性设计，在 Root 未初始化、
+Docker 不可用的前提下强行实现会产出无法验证的代码。
+
+### POC-08 —— 待批准
+
+候选范围（依 POC-07 真实结果制定）：
+
+- Passkey / WebAuthn Root 认证（需你决定凭据形态并亲自 Enrollment）。
+- Migration Manifest 不可变审批与 Test-only Import Executor。
+- Governance Rule 生命周期与激活门禁（需你批准正式制度）。
+- 跨 Store 一致性快照的统一备份与恢复。
+- Security Center UI。
+- SQLCipher 可行性评估（不强行引入）。
 
 ## 四、必须由你决定的事项
 

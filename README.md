@@ -2,7 +2,7 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**POC-01 ~ POC-05 已实现；POC-06 本地控制台、知识档案与旧项目 dry-run 迁移规划已实现，等待验收。** 尚未实现任何真实组织，也没有接入真实委员、真实模型或真实工具；候选治理规则未激活为正式制度；未执行任何真实数据导入。
+当前状态：**POC-01 ~ POC-06 已实现；POC-07 安全边界加固（API Query Facade、Sandbox 合同、信封加密、Security Posture）已实现，等待验收。** Root 未初始化；正式治理规则未激活；未执行任何真实数据导入；本机无 Docker，生产 Runtime fail-closed。
 
 ---
 
@@ -76,9 +76,13 @@ POC-05（已实现）
   └─ Meeting / Attendance / Proposal / Vote / Decision / Minutes、
      确定性计票、候选规则版本体系、Governance Policy Gate、
      Decision → Mandate 依据溯源
-POC-06（已实现，待验收）
+POC-06（已实现）
   └─ 本地 Web 控制台（8 视图 / 22 API）、六类知识域（独立 knowledge.db +
      内容寻址 Blob）、旧项目只读盘点与 dry-run 迁移规划
+POC-07（已实现，待验收）
+  └─ Query Facade（Server 零 __internal、Membership 不等于读取授权）、
+     Sandbox 合同与双 Provider（Test/Docker）、信封加密与 Key Provider、
+     Security Posture 自检
 ```
 
 完整路线见 [`docs/PROJECT-ROADMAP.md`](docs/PROJECT-ROADMAP.md)。
@@ -113,11 +117,12 @@ POC-06（已实现，待验收）
 | [`docs/architecture/legacy-migration.md`](docs/architecture/legacy-migration.md) | 旧项目迁移规划架构 |
 | [`docs/security/poc-06-local-server-security.md`](docs/security/poc-06-local-server-security.md) | 本地 Server 安全边界 |
 | [`docs/security/poc-06-knowledge-access-control.md`](docs/security/poc-06-knowledge-access-control.md) | 知识访问控制 |
-| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-018） |
+| [`docs/poc/poc-07-security-hardening-and-production-foundation.md`](docs/poc/poc-07-security-hardening-and-production-foundation.md) | POC-07 实施报告 |
+| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-025） |
 
 ## 六、当前正在做什么
 
-POC-01 ~ POC-05 已完成。POC-06（本地控制台 + 知识档案 + 迁移规划）已实现，**等待你验收**。
+POC-01 ~ POC-06 已完成。POC-07（安全边界加固）已实现，**等待你验收**。
 
 已能做的事：注册主体、建立多级委员会（含环检测）、授予与撤销成员资格、定义与任命职务、级联撤销、签发与撤销 Mandate、建立受限委派、通过双门禁执行模拟工具、精确指纹审批、执行审计与重建、启动受控 Run、运行真实 my-agent Worker、召开会议、登记出席、提交与修订提案、开启表决、确定性计票、生成决议、起草与批准纪要、从决议签发带溯源的授权、**通过浏览器操作本地控制台（8 视图）、管理六类知识空间（含版本与内容寻址 Blob）、对旧项目做只读 dry-run 盘点**。
 
@@ -179,6 +184,15 @@ npm run test:server
 # 只跑 UI 测试（17 项）
 npm run test:ui
 
+# 只跑安全边界测试（40 项）
+npm run test:security
+
+# 只跑 Sandbox 测试（25 项）
+npm run test:sandbox
+
+# 只跑加密测试（22 项）
+npm run test:crypto
+
 # POC-01 演示：存储层写入→重建→备份→恢复
 npm run poc01
 
@@ -205,6 +219,15 @@ npm run ui:demo
 
 # 启动 Locked Shell（生产锁定，无 Demo 身份）
 npm run ui:locked
+
+# POC-07 演示：安全加固 8 组
+npm run poc07
+
+# 安全状态检查（如实报告阻塞项）
+npm run security:status
+
+# Root 状态（NOT ENROLLED）
+npm run root:status
 ```
 
 测试全部使用系统临时目录，不读取、不写入任何真实项目数据。
@@ -220,7 +243,8 @@ npm run ui:locked
 | POC-03 | 授权与 Tool Gateway 双门禁 | 已实现 |
 | POC-04 | Runtime Adapter 与 my-agent 受控接入 | 已实现 |
 | POC-05 | Meeting / Proposal / Vote / Decision / Minutes | 已实现 |
-| POC-06 | 本地控制台、知识档案、旧项目 dry-run 迁移 | 已实现，待验收 |
+| POC-06 | 本地控制台、知识档案、旧项目 dry-run 迁移 | 已实现 |
+| POC-07 | 安全边界加固、Sandbox、加密、Posture | 已实现，待验收 |
 
 每一阶段开始前都需要你确认，不自动推进。
 
@@ -233,7 +257,10 @@ npm run ui:locked
 - 不接真实工具：`demo.read` / `demo.write` / `demo.process` 全部是模拟实现，不碰文件、进程、网络。
 - 不激活正式会议与表决制度：候选规则仅供 `test_only`，正式法定人数/通过门槛需用户批准。
 - 不执行真实数据导入：旧项目只做 metadata-only 只读盘点与 dry-run 计划。
-- 不提供知识库静态加密：`knowledge.db` 与 Blob 均为明文，不能当密码仓库。
+- 不提供 SQLite 全库加密：Blob 已加密，但数据库本身与元数据仍是明文，不能当密码仓库。
+- 不初始化真实 Root：`ROOT NOT ENROLLED`，需你亲自执行。
+- 不激活正式治理规则：`NO FORMAL GOVERNANCE RULE ACTIVATED`。
+- 生产 Runtime 在无 OS 级隔离时 fail-closed（本机无 Docker）。
 - 不接模型、不接 MCP、不接 Agent Runtime。
 - 不做前端管理面板。
 - 不迁移 `C:\central` 与 `C:\tools\my-agent` 的任何真实数据。
