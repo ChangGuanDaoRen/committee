@@ -43,7 +43,11 @@ export function makeOrg(t, prefix = 'committee-dom-', options = {}) {
       const store = openOrgStore({ file, ...rest, allowUnsafeRawAccess: true });
       return { store, org: createOrganizationService(store), close: () => store.close() };
     })()
-    : openCommittee({ file, ...rest });
+    : (() => {
+      const c = openCommittee({ file, ...rest });
+      // POC-03 起公开 API 不直接暴露 store；测试通过 __internal 访问
+      return { store: c.__internal.store, org: c.__internal.org, committee: c, close: () => c.close() };
+    })();
   const close = () => {
     try { instance.close(); } catch { /* 已关闭 */ }
   };

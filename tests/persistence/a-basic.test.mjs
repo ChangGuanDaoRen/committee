@@ -23,7 +23,7 @@ test('A：基本写入与投影更新', async (t) => {
     'PrincipalRegistered', 'CommitteeCreated', 'MembershipGranted',
   ]);
   assert.equal(stored[0].payload.principalId, 'p-1');
-  assert.equal(stored[0].schemaVersion, 2, 'POC-02 起新事件为 v2');
+  assert.equal(stored[0].schemaVersion, 3, 'POC-03 起新事件为 v3');
   assert.equal(store.currentRevision('org'), 3);
 
   // 投影：五类实体，本用例只产生前三条

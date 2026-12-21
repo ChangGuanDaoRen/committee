@@ -206,7 +206,7 @@ test('X10：并发撤销同一成员，只有一个成功', async (t) => {
 
   let ok = 0;
   const codes = [];
-  for (const svc of [org, second.org]) {
+  for (const svc of [org, second.__internal.org]) {
     try {
       svc.revokeMembership({ membershipId: m, actorRef: 'test' });
       ok += 1;

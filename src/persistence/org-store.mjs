@@ -133,6 +133,8 @@ export function openOrgStore({
           memberships: p.memberships,
           roleDefinitions: p.roleDefinitions,
           roleAssignments: p.roleAssignments,
+          mandates: p.mandates,
+          delegations: p.delegations,
         };
       }, { immediate: false });
     },
@@ -150,6 +152,8 @@ export function openOrgStore({
         memberships: p.memberships,
         roleDefinitions: p.roleDefinitions,
         roleAssignments: p.roleAssignments,
+        mandates: p.mandates,
+        delegations: p.delegations,
       };
     },
   };
@@ -180,6 +184,10 @@ export function inspectOrgStore(file) {
         ? db.get('SELECT count(*) AS c FROM org_projection_role_definition').c : 0,
       roleAssignmentCount: tableExists(db, 'org_projection_role_assignment')
         ? db.get('SELECT count(*) AS c FROM org_projection_role_assignment').c : 0,
+      mandateCount: tableExists(db, 'org_projection_mandate')
+        ? db.get('SELECT count(*) AS c FROM org_projection_mandate').c : 0,
+      delegationCount: tableExists(db, 'org_projection_delegation')
+        ? db.get('SELECT count(*) AS c FROM org_projection_delegation').c : 0,
     };
   } finally {
     db.close();
@@ -242,6 +250,8 @@ function initializeSchema(db) {
 /** 内部重建（不依赖 store 对象，供初始化与公开 API 共用）。 */
 function rebuildProjectionInternal(db) {
   return db.transaction(() => {
+    db.exec('DELETE FROM org_projection_delegation');
+    db.exec('DELETE FROM org_projection_mandate');
     db.exec('DELETE FROM org_projection_role_assignment');
     db.exec('DELETE FROM org_projection_role_definition');
     db.exec('DELETE FROM org_projection_membership');
@@ -501,6 +511,8 @@ function readProjection(db) {
     memberships: db.all('SELECT * FROM org_projection_membership ORDER BY membership_id ASC'),
     roleDefinitions: db.all('SELECT * FROM org_projection_role_definition ORDER BY role_definition_id ASC'),
     roleAssignments: db.all('SELECT * FROM org_projection_role_assignment ORDER BY role_assignment_id ASC'),
+    mandates: db.all('SELECT * FROM org_projection_mandate ORDER BY mandate_id ASC'),
+    delegations: db.all('SELECT * FROM org_projection_delegation ORDER BY delegation_id ASC'),
   };
 }
 

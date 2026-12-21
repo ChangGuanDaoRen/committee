@@ -180,18 +180,18 @@ test('PR9：备份恢复后五类实体一致', async (t) => {
   const file = path.join(dir, 'org.db');
 
   const instance = openCommittee({ file });
-  buildFullOrg(instance.org);
-  const before = instance.store.readProjection();
+  buildFullOrg(instance.__internal.org);
+  const before = instance.__internal.store.readProjection();
   const backupFile = path.join(dir, 'backup', 'b.db');
-  await instance.store.backupTo(backupFile);
+  await instance.__internal.store.backupTo(backupFile);
   instance.close();
 
   const restored = openCommittee({ file: backupFile });
   t.after(() => restored.close());
 
-  assert.deepEqual(restored.store.readProjection(), before);
-  assert.equal(restored.store.verifyProjectionConsistency().ok, true);
-  assert.equal(restored.org.checkInvariants().ok, true);
+  assert.deepEqual(restored.__internal.store.readProjection(), before);
+  assert.equal(restored.__internal.store.verifyProjectionConsistency().ok, true);
+  assert.equal(restored.__internal.org.checkInvariants().ok, true);
 });
 
 test('PR10：重建时执行防御性不变量检查', (t) => {
@@ -224,6 +224,7 @@ test('PR11：空库重建不报错', (t) => {
   assert.equal(result.applied, 0);
   assert.deepEqual(store.readProjection(), {
     principals: [], committees: [], memberships: [], roleDefinitions: [], roleAssignments: [],
+    mandates: [], delegations: [],
   });
 });
 

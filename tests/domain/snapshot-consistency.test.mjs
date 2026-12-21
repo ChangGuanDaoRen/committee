@@ -174,17 +174,17 @@ test('SC7：快照一致性与并发冲突下不变量保持', async (t) => {
   const file = path.join(dir, 'org.db');
   const base = openCommittee({ file });
   t.after(() => base.close());
-  base.org.registerPrincipal({ principalId: 'p-1', kind: 'agent', displayName: '主体一', actorRef: 't' });
-  const c = base.org.createCommittee({ name: '委员会', actorRef: 't' }).payload.committeeId;
+  base.__internal.org.registerPrincipal({ principalId: 'p-1', kind: 'agent', displayName: '主体一', actorRef: 't' });
+  const c = base.__internal.org.createCommittee({ name: '委员会', actorRef: 't' }).payload.committeeId;
 
   const peers = Array.from({ length: 4 }, () => openCommittee({ file, busyTimeoutMs: 8000 }));
   t.after(() => peers.forEach((p) => p.close()));
 
   // 所有连接都先读同一快照，再一起尝试授予成员
-  const snaps = peers.map((p) => p.store.readSnapshot());
+  const snaps = peers.map((p) => p.__internal.store.readSnapshot());
   const results = peers.map((p, i) => {
     try {
-      p.org.grantMembership({ principalId: 'p-1', committeeId: c, actorRef: `t${i}` });
+      p.__internal.org.grantMembership({ principalId: 'p-1', committeeId: c, actorRef: `t${i}` });
       return { ok: true };
     } catch (e) { return { ok: false, code: e.code }; }
   });
@@ -197,8 +197,8 @@ test('SC7：快照一致性与并发冲突下不变量保持', async (t) => {
     `失败码应可解释，实际：${JSON.stringify(failures)}`,
   );
 
-  const active = base.store.readProjection().memberships.filter((m) => m.status === 'active');
+  const active = base.__internal.store.readProjection().memberships.filter((m) => m.status === 'active');
   assert.equal(active.length, 1);
-  assert.equal(base.org.checkInvariants().ok, true);
-  assert.equal(base.store.verifyProjectionConsistency().ok, true);
+  assert.equal(base.__internal.org.checkInvariants().ok, true);
+  assert.equal(base.__internal.store.verifyProjectionConsistency().ok, true);
 });

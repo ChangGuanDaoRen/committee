@@ -1,0 +1,210 @@
+// Organization Policy Evaluator（POC-03）。
+//
+// 硬约束：
+// - 默认拒绝：任何一步无法确认就拒绝，不 fail-open。
+// - 纯函数：只读快照，不写库、不调用工具、不读系统时间以外的东西。
+// - 确定性：相同快照 + 相同 now + 相同请求 → 相同决策。
+// - 不按角色名/scope 标签放行：只认 Mandate 事实。
+//
+// 本文件不做身份认证（那是 Authenticator 的事），也不做技术门禁（那是 Technical Gate 的事）。
+
+import crypto from 'node:crypto';
+import { authError, AUTH_ERROR } from './errors.mjs';
+import { ACTION_CATALOG_VERSION, isKnownAction, isSystemGuardedAction, actionDomain } from './action-catalog.mjs';
+import { parseMandate, assertMandateChainValid, riskRank } from '../domain/mandate-invariants.mjs';
+
+export const POLICY_VERSION = `poc-03-org-policy-v1@${ACTION_CATALOG_VERSION}`;
+
+/** 决策结果构造。 */
+function decision({ outcome, reasonCodes, subjectPrincipalId, action, resource, revision, mandateIds, now, fingerprint, details }) {
+  return Object.freeze({
+    decisionId: `dec-${crypto.randomBytes(8).toString('hex')}`,
+    outcome,
+    reasonCodes: Object.freeze([...reasonCodes]),
+    subjectPrincipalId,
+    action,
+    resource,
+    organizationRevision: revision,
+    policyVersion: POLICY_VERSION,
+    mandateIds: Object.freeze([...mandateIds]),
+    evaluatedAt: new Date(now).toISOString(),
+    requestFingerprint: fingerprint,
+    details: details ?? null,
+  });
+}
+
+/** 请求指纹：决定「这两次请求是不是同一件事」。 */
+export function requestFingerprintOf({ principalId, membershipId, action, toolId, toolVersion, args, resource, riskLevel, dataDomains }) {
+  const canonical = JSON.stringify({
+    principalId: principalId ?? null,
+    membershipId: membershipId ?? null,
+    action: action ?? null,
+    toolId: toolId ?? null,
+    toolVersion: toolVersion ?? null,
+    args: args ?? null,
+    resource: resource ?? null,
+    riskLevel: riskLevel ?? null,
+    dataDomains: [...(dataDomains ?? [])].sort(),
+  });
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+/** 资源范围匹配：三个维度都要满足；空数组视为「该维度不限制」。 */
+function resourceMatches(scope, resource) {
+  if (!resource) return true;
+  const types = scope.resourceTypes ?? [];
+  const ids = scope.resourceIds ?? [];
+  const domains = scope.dataDomains ?? [];
+
+  if (types.length > 0 && resource.type !== undefined) {
+    if (!types.includes(resource.type)) return false;
+  }
+  if (ids.length > 0 && resource.id !== undefined) {
+    if (!ids.includes(resource.id)) return false;
+  }
+  if (domains.length > 0 && Array.isArray(resource.dataDomains)) {
+    if (!resource.dataDomains.every((d) => domains.includes(d))) return false;
+  }
+  return true;
+}
+
+/**
+ * 评估组织授权。
+ *
+ * @param {object} snapshot store.readSnapshot() 的结果
+ * @param {object} request { actorContext, principalId, action, resource, toolId, riskLevel, membershipId }
+ * @param {object} options { now }
+ * @returns 决策对象（不抛异常；内部错误也转成 deny）
+ */
+export function evaluateOrganizationPolicy(snapshot, request, { now = Date.now() } = {}) {
+  const {
+    actorContext, action, resource = null, toolId = null, riskLevel = null, membershipId = null,
+  } = request ?? {};
+  const principalId = actorContext?.principalId ?? null;
+  const fingerprint = requestFingerprintOf({
+    principalId, membershipId, action, toolId, toolVersion: null, args: null, resource, riskLevel,
+    dataDomains: resource?.dataDomains,
+  });
+
+  const deny = (codes, details) => decision({
+    outcome: 'deny',
+    reasonCodes: codes,
+    subjectPrincipalId: principalId,
+    action,
+    resource,
+    revision: snapshot?.revision ?? null,
+    mandateIds: [],
+    now,
+    fingerprint,
+    details,
+  });
+
+  try {
+    // 1) 未知 action：拒绝
+    if (!isKnownAction(action)) return deny([AUTH_ERROR.UNKNOWN_ACTION]);
+
+    // 2) 系统保护动作：本阶段一律拒绝（根保留事项不由工程实现者定义）
+    if (isSystemGuardedAction(action)) return deny([AUTH_ERROR.SYSTEM_GUARDED_ACTION]);
+
+    // 3) 上下文缺失/不可信由门禁负责，这里只做防御性检查
+    if (!actorContext || typeof actorContext !== 'object' || typeof principalId !== 'string' || principalId === '') {
+      return deny([AUTH_ERROR.ACTOR_CONTEXT_REQUIRED]);
+    }
+
+    const principals = new Map(snapshot.principals.map((p) => [p.principal_id, p]));
+    const committees = new Map(snapshot.committees.map((c) => [c.committee_id, c]));
+    const memberships = new Map(snapshot.memberships.map((m) => [m.membership_id, m]));
+    const assignments = new Map(snapshot.roleAssignments.map((a) => [a.role_assignment_id, a]));
+
+    // 4) Principal 必须存在
+    if (!principals.has(principalId)) return deny([AUTH_ERROR.PRINCIPAL_MISSING]);
+
+    // 5) 找出该 Principal 的有效 Mandate
+    const mandates = snapshot.mandates.map(parseMandate);
+    const candidateIds = [];
+    const failures = [];
+
+    for (const mandate of mandates) {
+      if (mandate.granteePrincipalId !== principalId) continue;
+      if (mandate.status !== 'active') continue;
+      candidateIds.push(mandate.mandateId);
+
+      // 5.1 action 覆盖
+      if (!mandate.actions.includes(action)) {
+        failures.push([mandate.mandateId, AUTH_ERROR.MANDATE_ACTION_NOT_COVERED]);
+        continue;
+      }
+      // 5.2 工具覆盖（工具动作必须显式列出 toolId）
+      const domain = actionDomain(action);
+      if (domain === 'tool') {
+        if (!toolId || !mandate.toolIds.includes(toolId)) {
+          failures.push([mandate.mandateId, AUTH_ERROR.MANDATE_TOOL_NOT_COVERED]);
+          continue;
+        }
+      }
+      // 5.3 资源覆盖
+      if (!resourceMatches(mandate.resourceScope, resource)) {
+        failures.push([mandate.mandateId, AUTH_ERROR.MANDATE_RESOURCE_NOT_COVERED]);
+        continue;
+      }
+      // 5.4 风险上限
+      if (riskLevel !== null && riskRank(riskLevel) > riskRank(mandate.constraints.maxRisk)) {
+        failures.push([mandate.mandateId, AUTH_ERROR.POLICY_CONSTRAINT_UNKNOWN]);
+        continue;
+      }
+      // 5.5 成员关系仍有效
+      const membership = memberships.get(mandate.membershipId);
+      if (!membership || membership.status !== 'active') {
+        failures.push([mandate.mandateId, AUTH_ERROR.MEMBERSHIP_INACTIVE]);
+        continue;
+      }
+      // 5.6 委员会 active
+      const committee = committees.get(mandate.committeeId);
+      if (!committee || committee.status !== 'active') {
+        failures.push([mandate.mandateId, AUTH_ERROR.COMMITTEE_INACTIVE]);
+        continue;
+      }
+      // 5.7 依据的职务仍有效
+      if (mandate.basisRoleAssignmentId) {
+        const ra = assignments.get(mandate.basisRoleAssignmentId);
+        if (!ra || ra.status !== 'active') {
+          failures.push([mandate.mandateId, AUTH_ERROR.ROLE_ASSIGNMENT_INACTIVE]);
+          continue;
+        }
+      }
+      // 5.8 整条链有效（含过期、父链撤销）
+      const row = snapshot.mandates.find((m) => m.mandate_id === mandate.mandateId);
+      try {
+        assertMandateChainValid(snapshot, row, { now });
+      } catch (error) {
+        failures.push([mandate.mandateId, error.code ?? AUTH_ERROR.MANDATE_CHAIN_INVALID]);
+        continue;
+      }
+
+      // 全部通过
+      return decision({
+        outcome: 'allow',
+        reasonCodes: ['ALLOW_MANDATE_MATCH'],
+        subjectPrincipalId: principalId,
+        action,
+        resource,
+        revision: snapshot.revision,
+        mandateIds: [mandate.mandateId],
+        now,
+        fingerprint,
+      });
+    }
+
+    if (candidateIds.length === 0) {
+      return deny([AUTH_ERROR.MANDATE_NOT_FOUND], { note: '该主体没有任何 active Mandate' });
+    }
+    // 有候选但全部不满足：返回最后一个失败原因（稳定可测）
+    const lastCode = failures.length > 0 ? failures[failures.length - 1][1] : AUTH_ERROR.POLICY_DENIED;
+    return deny([lastCode], { candidateMandates: candidateIds });
+  } catch (error) {
+    // 评估异常绝不 fail-open
+    return deny([AUTH_ERROR.POLICY_EVALUATION_FAILED], { message: String(error?.message ?? error) });
+  }
+}
+
+export { resourceMatches };

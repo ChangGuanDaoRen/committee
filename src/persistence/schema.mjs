@@ -10,11 +10,11 @@
 // - 复杂组织规则（环检测、级联撤销、Root 唯一性语义）由领域服务负责。
 //   不把业务规则全塞进 SQL，否则错误定位与测试都变难。
 
-/** 数据库结构版本。v1 = POC-01；v2 = POC-01.1；v3 = POC-02。 */
-export const DB_SCHEMA_VERSION = 3;
+/** 数据库结构版本。v1=POC-01；v2=POC-01.1；v3=POC-02；v4=POC-03。 */
+export const DB_SCHEMA_VERSION = 4;
 
 /** 当前写入事件的 payload 版本。 */
-export const EVENT_SCHEMA_VERSION = 2;
+export const EVENT_SCHEMA_VERSION = 3;
 
 /** POC-01 / POC-02 只使用一个全局事件流。 */
 export const STREAM_ID = 'org';
@@ -29,6 +29,10 @@ export const EVENT_TYPES = Object.freeze([
   'RoleDefined',
   'RoleAssigned',
   'RoleAssignmentRevoked',
+  'MandateIssued',
+  'MandateRevoked',
+  'DelegationCreated',
+  'DelegationRevoked',
 ]);
 
 /** 事件表结构（v1 起未变，v2 加 request_hash）。 */
@@ -150,6 +154,57 @@ CREATE TABLE IF NOT EXISTS org_projection_state (
 );
 `;
 
+/** v4 授权投影（POC-03）。 */
+export const AUTHORIZATION_PROJECTION_SQL = `
+-- Mandate
+CREATE TABLE IF NOT EXISTS org_projection_mandate (
+  mandate_id             TEXT NOT NULL PRIMARY KEY,
+  issuer_principal_id    TEXT NOT NULL,
+  grantee_principal_id   TEXT NOT NULL,
+  committee_id           TEXT NOT NULL REFERENCES org_projection_committee(committee_id),
+  membership_id          TEXT NOT NULL REFERENCES org_projection_membership(membership_id),
+  basis_role_assignment_id TEXT,
+  actions_json           TEXT NOT NULL,
+  tool_ids_json          TEXT NOT NULL,
+  resource_scope_json    TEXT NOT NULL,
+  constraints_json       TEXT NOT NULL,
+  valid_from             TEXT NOT NULL,
+  expires_at             TEXT NOT NULL,
+  delegable              INTEGER NOT NULL CHECK (delegable IN (0, 1)),
+  max_delegation_depth   INTEGER NOT NULL CHECK (max_delegation_depth >= 0),
+  parent_mandate_id      TEXT,
+  delegation_id          TEXT,
+  policy_version         TEXT NOT NULL,
+  status                 TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+  issued_at              TEXT NOT NULL,
+  revoked_at             TEXT,
+  request_fingerprint    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_mandate_grantee ON org_projection_mandate (grantee_principal_id);
+CREATE INDEX IF NOT EXISTS idx_org_mandate_membership ON org_projection_mandate (membership_id);
+CREATE INDEX IF NOT EXISTS idx_org_mandate_committee ON org_projection_mandate (committee_id);
+CREATE INDEX IF NOT EXISTS idx_org_mandate_parent ON org_projection_mandate (parent_mandate_id);
+CREATE INDEX IF NOT EXISTS idx_org_mandate_delegation ON org_projection_mandate (delegation_id);
+
+-- Delegation
+CREATE TABLE IF NOT EXISTS org_projection_delegation (
+  delegation_id           TEXT NOT NULL PRIMARY KEY,
+  source_mandate_id       TEXT NOT NULL,
+  child_mandate_id        TEXT NOT NULL,
+  delegator_principal_id  TEXT NOT NULL,
+  delegatee_principal_id  TEXT NOT NULL,
+  depth                   INTEGER NOT NULL CHECK (depth >= 0),
+  status                  TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+  created_at              TEXT NOT NULL,
+  revoked_at              TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_delegation_source ON org_projection_delegation (source_mandate_id);
+CREATE INDEX IF NOT EXISTS idx_org_delegation_child ON org_projection_delegation (child_mandate_id);
+CREATE INDEX IF NOT EXISTS idx_org_delegation_delegatee ON org_projection_delegation (delegatee_principal_id);
+`;
+
 /** 只追加保护（数据库层）。 */
 export const TRIGGERS_SQL = `
 CREATE TRIGGER IF NOT EXISTS trg_org_event_no_update
@@ -166,4 +221,4 @@ END;
 `;
 
 /** 全新数据库初始化用的完整结构。 */
-export const CORE_SCHEMA_SQL = `${EVENT_TABLE_SQL}\n${PROJECTION_SQL}`;
+export const CORE_SCHEMA_SQL = `${EVENT_TABLE_SQL}\n${PROJECTION_SQL}\n${AUTHORIZATION_PROJECTION_SQL}`;

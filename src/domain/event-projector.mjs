@@ -32,6 +32,7 @@ export function deriveProjectionRows(event) {
   const at = event.recordedAt;
   const out = {
     principals: [], committees: [], memberships: [], roleDefinitions: [], roleAssignments: [],
+    mandates: [], delegations: [],
   };
 
   switch (event.eventType) {
@@ -114,6 +115,62 @@ export function deriveProjectionRows(event) {
     case 'RoleAssignmentRevoked':
       out.roleAssignments.push({
         role_assignment_id: p.roleAssignmentId,
+        status: 'revoked',
+        revoked_at: at,
+      });
+      return out;
+
+    case 'MandateIssued':
+      out.mandates.push({
+        mandate_id: p.mandateId,
+        issuer_principal_id: p.issuerPrincipalId,
+        grantee_principal_id: p.granteePrincipalId,
+        committee_id: p.committeeId,
+        membership_id: p.membershipId,
+        basis_role_assignment_id: p.basisRoleAssignmentId ?? null,
+        actions_json: JSON.stringify(p.actions),
+        tool_ids_json: JSON.stringify(p.toolIds),
+        resource_scope_json: JSON.stringify(p.resourceScope),
+        constraints_json: JSON.stringify(p.constraints),
+        valid_from: p.validFrom,
+        expires_at: p.expiresAt,
+        delegable: p.delegable ? 1 : 0,
+        max_delegation_depth: p.maxDelegationDepth,
+        parent_mandate_id: p.parentMandateId ?? null,
+        delegation_id: p.delegationId ?? null,
+        policy_version: p.policyVersion,
+        status: 'active',
+        issued_at: at,
+        revoked_at: null,
+        request_fingerprint: event.requestHash ?? '',
+      });
+      return out;
+
+    case 'MandateRevoked':
+      out.mandates.push({
+        mandate_id: p.mandateId,
+        status: 'revoked',
+        revoked_at: at,
+      });
+      return out;
+
+    case 'DelegationCreated':
+      out.delegations.push({
+        delegation_id: p.delegationId,
+        source_mandate_id: p.sourceMandateId,
+        child_mandate_id: p.childMandateId,
+        delegator_principal_id: p.delegatorPrincipalId,
+        delegatee_principal_id: p.delegateePrincipalId,
+        depth: p.depth,
+        status: 'active',
+        created_at: at,
+        revoked_at: null,
+      });
+      return out;
+
+    case 'DelegationRevoked':
+      out.delegations.push({
+        delegation_id: p.delegationId,
         status: 'revoked',
         revoked_at: at,
       });
@@ -244,6 +301,52 @@ export function applyEventToDb(db, event) {
     );
   }
 
+  for (const r of rows.mandates) {
+    const existing = db.get('SELECT * FROM org_projection_mandate WHERE mandate_id = ?', r.mandate_id);
+    if (existing) {
+      db.run(
+        'UPDATE org_projection_mandate SET status = ?, revoked_at = ? WHERE mandate_id = ?',
+        r.status ?? existing.status,
+        r.revoked_at !== undefined ? r.revoked_at : existing.revoked_at,
+        r.mandate_id,
+      );
+    } else {
+      db.run(
+        `INSERT INTO org_projection_mandate
+           (mandate_id, issuer_principal_id, grantee_principal_id, committee_id, membership_id,
+            basis_role_assignment_id, actions_json, tool_ids_json, resource_scope_json, constraints_json,
+            valid_from, expires_at, delegable, max_delegation_depth, parent_mandate_id, delegation_id,
+            policy_version, status, issued_at, revoked_at, request_fingerprint)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        r.mandate_id, r.issuer_principal_id, r.grantee_principal_id, r.committee_id, r.membership_id,
+        r.basis_role_assignment_id, r.actions_json, r.tool_ids_json, r.resource_scope_json, r.constraints_json,
+        r.valid_from, r.expires_at, r.delegable, r.max_delegation_depth, r.parent_mandate_id, r.delegation_id,
+        r.policy_version, r.status, r.issued_at, r.revoked_at, r.request_fingerprint,
+      );
+    }
+  }
+
+  for (const r of rows.delegations) {
+    const existing = db.get('SELECT * FROM org_projection_delegation WHERE delegation_id = ?', r.delegation_id);
+    if (existing) {
+      db.run(
+        'UPDATE org_projection_delegation SET status = ?, revoked_at = ? WHERE delegation_id = ?',
+        r.status ?? existing.status,
+        r.revoked_at !== undefined ? r.revoked_at : existing.revoked_at,
+        r.delegation_id,
+      );
+    } else {
+      db.run(
+        `INSERT INTO org_projection_delegation
+           (delegation_id, source_mandate_id, child_mandate_id, delegator_principal_id,
+            delegatee_principal_id, depth, status, created_at, revoked_at)
+         VALUES (?,?,?,?,?,?,?,?,?)`,
+        r.delegation_id, r.source_mandate_id, r.child_mandate_id, r.delegator_principal_id,
+        r.delegatee_principal_id, r.depth, r.status, r.created_at, r.revoked_at,
+      );
+    }
+  }
+
   for (const r of rows.roleAssignments) {
     const existing = db.get(
       'SELECT * FROM org_projection_role_assignment WHERE role_assignment_id = ?', r.role_assignment_id,
@@ -278,6 +381,8 @@ export function createMemoryProjection() {
     memberships: new Map(),
     roleDefinitions: new Map(),
     roleAssignments: new Map(),
+    mandates: new Map(),
+    delegations: new Map(),
   };
 }
 
@@ -332,6 +437,31 @@ export function applyEventToMemory(state, event) {
       state.roleDefinitions.set(r.role_definition_id, { ...r });
     }
   }
+  for (const r of rows.mandates) {
+    const existing = state.mandates.get(r.mandate_id);
+    if (existing) {
+      state.mandates.set(r.mandate_id, {
+        ...existing,
+        status: r.status ?? existing.status,
+        revoked_at: r.revoked_at !== undefined ? r.revoked_at : existing.revoked_at,
+      });
+    } else {
+      state.mandates.set(r.mandate_id, { ...r });
+    }
+  }
+  for (const r of rows.delegations) {
+    const existing = state.delegations.get(r.delegation_id);
+    if (existing) {
+      state.delegations.set(r.delegation_id, {
+        ...existing,
+        status: r.status ?? existing.status,
+        revoked_at: r.revoked_at !== undefined ? r.revoked_at : existing.revoked_at,
+      });
+    } else {
+      state.delegations.set(r.delegation_id, { ...r });
+    }
+  }
+
   for (const r of rows.roleAssignments) {
     const existing = state.roleAssignments.get(r.role_assignment_id);
     if (existing) {
@@ -363,5 +493,7 @@ export function memoryProjectionToRows(state) {
     memberships: [...state.memberships.values()].sort(byKey('membership_id')),
     roleDefinitions: [...state.roleDefinitions.values()].sort(byKey('role_definition_id')),
     roleAssignments: [...state.roleAssignments.values()].sort(byKey('role_assignment_id')),
+    mandates: [...state.mandates.values()].sort(byKey('mandate_id')),
+    delegations: [...state.delegations.values()].sort(byKey('delegation_id')),
   };
 }

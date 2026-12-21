@@ -85,6 +85,18 @@ export const MIGRATIONS = Object.freeze([
       'ALTER TABLE org_projection_committee_v3 RENAME TO org_projection_committee',
     ],
   },
+  {
+    from: 3,
+    to: 4,
+    description: 'POC-02 → POC-03：新增 Mandate / Delegation 授权投影',
+    statements: [
+      // 授权投影是纯新增：旧数据无需改写。
+      // 表结构由 CORE_SCHEMA_SQL 补齐（初始化流程在迁移后会执行它），
+      // 这里只做与 v3 数据相关的准备：无。
+      // 保留一个显式语句以便未来需要时插入数据迁移。
+      'SELECT 1',
+    ],
+  },
 ]);
 
 /**

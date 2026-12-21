@@ -126,7 +126,7 @@ test('B10：并发批量写入不破坏版本顺序', async (t) => {
   const others = Array.from({ length: 3 }, () => openCommittee({ file, busyTimeoutMs: 8000 }));
   t.after(() => others.forEach((o) => o.close()));
 
-  const services = [store, ...others.map((o) => o.store)];
+  const services = [store, ...others.map((o) => o.__internal.store)];
   // 每个连接写一批 2 条，共 4 批 8 条
   let ok = 0;
   const errors = [];

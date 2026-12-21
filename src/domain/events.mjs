@@ -6,8 +6,8 @@
 
 import { domainError, ORG_ERROR } from './errors.mjs';
 
-/** 事件结构版本。POC-02 新增事件为 v2；POC-01 旧事件保持 v1。 */
-export const EVENT_SCHEMA_VERSION = 2;
+/** 事件结构版本。POC-03 新增授权事件为 v3；POC-01/POC-02 旧事件保持 v1/v2。 */
+export const EVENT_SCHEMA_VERSION = 3;
 export const LEGACY_EVENT_SCHEMA_VERSION = 1;
 
 export const PRINCIPAL_KINDS = Object.freeze(['user-root', 'agent', 'service']);
@@ -15,6 +15,12 @@ export const COMMITTEE_STATUSES = Object.freeze(['active', 'archived']);
 export const ROLE_SCOPES = Object.freeze(['member', 'leadership']);
 export const MEMBERSHIP_STATUSES = Object.freeze(['active', 'revoked']);
 export const ASSIGNMENT_STATUSES = Object.freeze(['active', 'revoked']);
+export const MANDATE_STATUSES = Object.freeze(['active', 'revoked']);
+export const DELEGATION_STATUSES = Object.freeze(['active', 'revoked']);
+export const RISK_LEVELS = Object.freeze(['low', 'medium', 'high']);
+export const DATA_DOMAINS = Object.freeze(['public', 'internal', 'confidential']);
+/** 普通 Mandate 的最长有效期（30 天）。 */
+export const MAX_MANDATE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const EVENT_TYPES = Object.freeze([
   'PrincipalRegistered',
@@ -26,6 +32,10 @@ export const EVENT_TYPES = Object.freeze([
   'RoleDefined',
   'RoleAssigned',
   'RoleAssignmentRevoked',
+  'MandateIssued',
+  'MandateRevoked',
+  'DelegationCreated',
+  'DelegationRevoked',
 ]);
 
 function requireNonEmptyString(value, field) {
@@ -41,6 +51,144 @@ function requireNullableString(value, field) {
     throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 必须是字符串或 null`, { field });
   }
   return value;
+}
+
+
+function requireBoolean(value, field) {
+  if (typeof value !== 'boolean') {
+    throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 必须是布尔值`, { field });
+  }
+  return value;
+}
+
+function requireNonNegativeInt(value, field) {
+  if (!Number.isInteger(value) || value < 0) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 必须是非负整数`, { field, value });
+  }
+  return value;
+}
+
+function requireIsoString(value, field) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 必须是 ISO 时间字符串`, { field });
+  }
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 不是合法时间：${value}`, { field, value });
+  }
+  return new Date(ms).toISOString();
+}
+
+/**
+ * 字符串数组：去重 + 确定性排序，保证指纹稳定。
+ * allowEmpty=true 用于 toolIds：纯组织授权不授予任何工具，空数组是合法语义。
+ */
+function requireSortedStringArray(value, field, { allowEmpty = false } = {}) {
+  if (!Array.isArray(value)) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 必须是字符串数组`, { field });
+  }
+  if (value.length === 0) {
+    if (allowEmpty) return [];
+    throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 必须是非空字符串数组`, { field });
+  }
+  const out = new Set();
+  for (const item of value) {
+    if (typeof item !== 'string' || item.trim() === '') {
+      throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 含非法元素`, { field, item });
+    }
+    if (item.length > 200) {
+      throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 元素过长（>200）`, { field });
+    }
+    out.add(item);
+  }
+  return [...out].sort();
+}
+
+/** resourceScope：结构化、无通配符、无表达式。 */
+function requireResourceScope(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, 'resourceScope 必须是对象');
+  }
+  const allowed = new Set(['resourceTypes', 'resourceIds', 'dataDomains']);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      throw domainError(ORG_ERROR.INVALID_INPUT, `resourceScope 含未知字段：${key}`, { field: key });
+    }
+  }
+  const out = {};
+  for (const key of ['resourceTypes', 'resourceIds', 'dataDomains']) {
+    const arr = value[key];
+    if (arr === undefined) { out[key] = []; continue; }
+    if (!Array.isArray(arr)) {
+      throw domainError(ORG_ERROR.INVALID_INPUT, `resourceScope.${key} 必须是数组`, { field: key });
+    }
+    const set = new Set();
+    for (const item of arr) {
+      if (typeof item !== 'string' || item.trim() === '') {
+        throw domainError(ORG_ERROR.INVALID_INPUT, `resourceScope.${key} 含非法元素`, { field: key });
+      }
+      if (item === '*' || item.includes('*')) {
+        throw domainError(ORG_ERROR.INVALID_INPUT, `resourceScope.${key} 不允许通配符：${item}`, { field: key });
+      }
+      if (/[\u0000-\u001f]/.test(item)) {
+        throw domainError(ORG_ERROR.INVALID_INPUT, `resourceScope.${key} 含控制字符`, { field: key });
+      }
+      set.add(item);
+    }
+    out[key] = [...set].sort();
+  }
+  return out;
+}
+
+/** constraints：固定字段、固定枚举，不接受未知键。 */
+function requireConstraints(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, 'constraints 必须是对象');
+  }
+  const allowed = new Set(['maxRisk', 'maxInvocationMs', 'maxOutputBytes', 'networkAllowed', 'dataDomains']);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) {
+      throw domainError(ORG_ERROR.INVALID_INPUT, `constraints 含未知字段：${key}`, { field: key });
+    }
+  }
+  const maxRisk = value.maxRisk;
+  if (!RISK_LEVELS.includes(maxRisk)) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, `constraints.maxRisk 必须是 ${RISK_LEVELS.join(' / ')}`, { field: 'maxRisk' });
+  }
+  const maxInvocationMs = value.maxInvocationMs;
+  if (!Number.isInteger(maxInvocationMs) || maxInvocationMs <= 0 || maxInvocationMs > 600000) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, 'constraints.maxInvocationMs 必须是 1..600000 的整数', { field: 'maxInvocationMs' });
+  }
+  const maxOutputBytes = value.maxOutputBytes;
+  if (!Number.isInteger(maxOutputBytes) || maxOutputBytes <= 0 || maxOutputBytes > 64 * 1024 * 1024) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, 'constraints.maxOutputBytes 必须是 1..67108864 的整数', { field: 'maxOutputBytes' });
+  }
+  if (typeof value.networkAllowed !== 'boolean') {
+    throw domainError(ORG_ERROR.INVALID_INPUT, 'constraints.networkAllowed 必须是布尔值', { field: 'networkAllowed' });
+  }
+  if (value.networkAllowed === true) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, '本阶段不允许网络访问（networkAllowed 必须为 false）', { field: 'networkAllowed' });
+  }
+  const out = {
+    maxRisk,
+    maxInvocationMs,
+    maxOutputBytes,
+    networkAllowed: false,
+  };
+  if (value.dataDomains !== undefined) {
+    if (!Array.isArray(value.dataDomains)) {
+      throw domainError(ORG_ERROR.INVALID_INPUT, 'constraints.dataDomains 必须是数组', { field: 'dataDomains' });
+    }
+    const set = new Set();
+    for (const d of value.dataDomains) {
+      if (!DATA_DOMAINS.includes(d)) {
+        throw domainError(ORG_ERROR.INVALID_INPUT, `constraints.dataDomains 含非法值：${String(d)}`, { field: 'dataDomains' });
+      }
+      set.add(d);
+    }
+    out.dataDomains = [...set].sort();
+  }
+  return out;
 }
 
 function requireEnum(value, allowed, field, code = ORG_ERROR.INVALID_INPUT) {
@@ -137,6 +285,49 @@ export function validatePayload(eventType, payload, schemaVersion = EVENT_SCHEMA
     case 'RoleAssignmentRevoked':
       return {
         roleAssignmentId: requireNonEmptyString(p.roleAssignmentId, 'roleAssignmentId'),
+        ...(p.reason === undefined ? {} : { reason: requireNonEmptyString(p.reason, 'reason') }),
+      };
+
+    case 'MandateIssued':
+      return {
+        mandateId: requireNonEmptyString(p.mandateId, 'mandateId'),
+        issuerPrincipalId: requireNonEmptyString(p.issuerPrincipalId, 'issuerPrincipalId'),
+        granteePrincipalId: requireNonEmptyString(p.granteePrincipalId, 'granteePrincipalId'),
+        committeeId: requireNonEmptyString(p.committeeId, 'committeeId'),
+        membershipId: requireNonEmptyString(p.membershipId, 'membershipId'),
+        basisRoleAssignmentId: requireNullableString(p.basisRoleAssignmentId, 'basisRoleAssignmentId'),
+        actions: requireSortedStringArray(p.actions, 'actions'),
+        toolIds: requireSortedStringArray(p.toolIds, 'toolIds', { allowEmpty: true }),
+        resourceScope: requireResourceScope(p.resourceScope),
+        constraints: requireConstraints(p.constraints),
+        validFrom: requireIsoString(p.validFrom, 'validFrom'),
+        expiresAt: requireIsoString(p.expiresAt, 'expiresAt'),
+        delegable: requireBoolean(p.delegable, 'delegable'),
+        maxDelegationDepth: requireNonNegativeInt(p.maxDelegationDepth, 'maxDelegationDepth'),
+        parentMandateId: requireNullableString(p.parentMandateId, 'parentMandateId'),
+        delegationId: requireNullableString(p.delegationId, 'delegationId'),
+        policyVersion: requireNonEmptyString(p.policyVersion, 'policyVersion'),
+      };
+
+    case 'MandateRevoked':
+      return {
+        mandateId: requireNonEmptyString(p.mandateId, 'mandateId'),
+        ...(p.reason === undefined ? {} : { reason: requireNonEmptyString(p.reason, 'reason') }),
+      };
+
+    case 'DelegationCreated':
+      return {
+        delegationId: requireNonEmptyString(p.delegationId, 'delegationId'),
+        sourceMandateId: requireNonEmptyString(p.sourceMandateId, 'sourceMandateId'),
+        childMandateId: requireNonEmptyString(p.childMandateId, 'childMandateId'),
+        delegatorPrincipalId: requireNonEmptyString(p.delegatorPrincipalId, 'delegatorPrincipalId'),
+        delegateePrincipalId: requireNonEmptyString(p.delegateePrincipalId, 'delegateePrincipalId'),
+        depth: requireNonNegativeInt(p.depth, 'depth'),
+      };
+
+    case 'DelegationRevoked':
+      return {
+        delegationId: requireNonEmptyString(p.delegationId, 'delegationId'),
         ...(p.reason === undefined ? {} : { reason: requireNonEmptyString(p.reason, 'reason') }),
       };
 

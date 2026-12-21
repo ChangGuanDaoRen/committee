@@ -1,0 +1,109 @@
+// 固定 Action Catalog（POC-03）。
+//
+// 为什么必须是固定目录而不是动态表达式：
+// - 权限判断的对象集合必须可枚举、可审计、可版本化。
+// - 任意表达式（Rego/CEL/JS）会把「谁能做什么」变成「谁能写对表达式」，
+//   在 POC 阶段引入这种自由度只会制造绕过面。
+//
+// 版本号变更意味着授权语义变化：已有的 Mandate 记录的 actions 是字符串 ID，
+// 若某个 ID 被移除或语义改变，必须提升 policyVersion 并让旧授权重新签发。
+
+import { authError, AUTH_ERROR } from './errors.mjs';
+
+export const ACTION_CATALOG_VERSION = 'poc-03-action-catalog-v1';
+
+/** 组织管理动作。 */
+const ORGANIZATION_ACTIONS = Object.freeze([
+  'organization.principal.register',
+  'organization.committee.create',
+  'organization.committee.reparent',
+  'organization.committee.archive',
+  'organization.membership.grant',
+  'organization.membership.revoke',
+  'organization.role.define',
+  'organization.role.assign',
+  'organization.role.revoke',
+]);
+
+/** 授权管理动作。 */
+const AUTHORIZATION_ACTIONS = Object.freeze([
+  'authorization.mandate.issue',
+  'authorization.mandate.revoke',
+  'authorization.delegation.create',
+  'authorization.delegation.revoke',
+]);
+
+/** 工具执行动作。 */
+const TOOL_ACTIONS = Object.freeze([
+  'tool.invoke.read',
+  'tool.invoke.write',
+  'tool.invoke.process',
+]);
+
+export const ALL_ACTIONS = Object.freeze([
+  ...ORGANIZATION_ACTIONS,
+  ...AUTHORIZATION_ACTIONS,
+  ...TOOL_ACTIONS,
+]);
+
+const ACTION_SET = new Set(ALL_ACTIONS);
+
+/**
+ * 系统保护动作：即使有 Mandate 也不允许执行。
+ *
+ * 这是当前安全实现的最低保护集合，**不是**最终的根保留事项清单。
+ * 完整的根保留事项属于用户的治理意志，本阶段不擅自定义。
+ *
+ * 这些动作在本阶段根本没有实现，列出来是为了：
+ * 1. 明确「不存在」而不是「忘了保护」；
+ * 2. 若将来实现，必须先经过用户确认并更新这里。
+ */
+export const SYSTEM_GUARDED_ACTIONS = Object.freeze([
+  'system.root.initialize',
+  'system.root.replace',
+  'system.credentials.configure',
+  'system.root-charter.activate',
+  'system.root-charter.amend',
+  'system.trust-root.change',
+  'system.policy.activate',
+  'system.tool-adapter.enable',
+]);
+
+const SYSTEM_GUARDED_SET = new Set(SYSTEM_GUARDED_ACTIONS);
+
+export function isKnownAction(action) {
+  return typeof action === 'string' && ACTION_SET.has(action);
+}
+
+export function isSystemGuardedAction(action) {
+  return typeof action === 'string' && SYSTEM_GUARDED_SET.has(action);
+}
+
+/** 校验 action 是否合法，非法即抛（默认拒绝）。 */
+export function assertKnownAction(action) {
+  if (!isKnownAction(action)) {
+    throw authError(
+      AUTH_ERROR.UNKNOWN_ACTION,
+      `未知 action：${String(action)}（action catalog 版本 ${ACTION_CATALOG_VERSION}）`,
+      { action },
+    );
+  }
+  return action;
+}
+
+/** 按前缀分组，便于策略层判断「这是组织动作还是工具动作」。 */
+export function actionDomain(action) {
+  if (typeof action !== 'string') return null;
+  if (action.startsWith('organization.')) return 'organization';
+  if (action.startsWith('authorization.')) return 'authorization';
+  if (action.startsWith('tool.')) return 'tool';
+  if (action.startsWith('system.')) return 'system';
+  return null;
+}
+
+export const ACTION_GROUPS = Object.freeze({
+  organization: ORGANIZATION_ACTIONS,
+  authorization: AUTHORIZATION_ACTIONS,
+  tool: TOOL_ACTIONS,
+  system: SYSTEM_GUARDED_ACTIONS,
+});

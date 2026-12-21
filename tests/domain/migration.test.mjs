@@ -276,7 +276,7 @@ test('G7：迁移后事件版本正确区分新旧', (t) => {
   const events = store.readEvents();
   assert.equal(events[0].schemaVersion, 1, '旧事件保持 v1');
   assert.equal(events[1].schemaVersion, EVENT_SCHEMA_VERSION, '新事件为当前版本');
-  assert.equal(EVENT_SCHEMA_VERSION, 2);
+  assert.equal(EVENT_SCHEMA_VERSION, 3);
 });
 
 test('G8：未来版本库拒绝打开', (t) => {
