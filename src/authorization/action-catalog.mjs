@@ -10,7 +10,7 @@
 
 import { authError, AUTH_ERROR } from './errors.mjs';
 
-export const ACTION_CATALOG_VERSION = 'poc-05-action-catalog-v1';
+export const ACTION_CATALOG_VERSION = 'poc-06-action-catalog-v1';
 
 /** 组织管理动作。 */
 const ORGANIZATION_ACTIONS = Object.freeze([
@@ -66,6 +66,32 @@ const GOVERNANCE_ACTIONS = Object.freeze([
 ]);
 
 /**
+ * 知识档案动作（POC-06）。
+ *
+ * 知识权限同样来自 Mandate，不来自职务名称或 Root 身份。
+ */
+const KNOWLEDGE_ACTIONS = Object.freeze([
+  'knowledge.item.create',
+  'knowledge.item.read',
+  'knowledge.item.version.add',
+  'knowledge.item.archive',
+  'knowledge.item.search',
+  'knowledge.reference.link',
+  'knowledge.official.link',
+  'knowledge.trace.read',
+]);
+
+/**
+ * 审计读取动作（POC-06）。
+ *
+ * Runtime / Tool Journal 的读取不能因为「本地 UI 需要展示」就绕过授权。
+ */
+const AUDIT_ACTIONS = Object.freeze([
+  'audit.runtime.read',
+  'audit.tool-invocation.read',
+]);
+
+/**
  * Runtime 执行动作（POC-04）。
  *
  * 与 tool.* 分开：Runtime 是「执行引擎的接入边界」，工具是「副作用入口」。
@@ -94,6 +120,8 @@ export const ALL_ACTIONS = Object.freeze([
   ...TOOL_ACTIONS,
   ...RUNTIME_ACTIONS,
   ...GOVERNANCE_ACTIONS,
+  ...KNOWLEDGE_ACTIONS,
+  ...AUDIT_ACTIONS,
 ]);
 
 const ACTION_SET = new Set(ALL_ACTIONS);
@@ -154,6 +182,8 @@ export function actionDomain(action) {
   if (action.startsWith('tool.')) return 'tool';
   if (action.startsWith('runtime.')) return 'runtime';
   if (action.startsWith('governance.')) return 'governance';
+  if (action.startsWith('knowledge.')) return 'knowledge';
+  if (action.startsWith('audit.')) return 'audit';
   if (action.startsWith('system.')) return 'system';
   return null;
 }
@@ -162,6 +192,8 @@ export const ACTION_GROUPS = Object.freeze({
   organization: ORGANIZATION_ACTIONS,
   runtime: RUNTIME_ACTIONS,
   governance: GOVERNANCE_ACTIONS,
+  knowledge: KNOWLEDGE_ACTIONS,
+  audit: AUDIT_ACTIONS,
   authorization: AUTHORIZATION_ACTIONS,
   tool: TOOL_ACTIONS,
   system: SYSTEM_GUARDED_ACTIONS,

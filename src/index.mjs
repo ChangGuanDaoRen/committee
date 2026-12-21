@@ -35,6 +35,17 @@ import { createAdapterRegistry } from './runtime/adapter-registry.mjs';
 import { createRuntimeService } from './runtime/runtime-service.mjs';
 import { createGovernanceService } from './governance/governance-service.mjs';
 import { createGovernancePolicyGate } from './authorization/governance-policy-gate.mjs';
+import { openKnowledgeStore } from './knowledge/knowledge-store.mjs';
+import { openContentStore } from './knowledge/content-store.mjs';
+import { createKnowledgeService } from './knowledge/knowledge-service.mjs';
+import { createKnowledgePolicyGate } from './authorization/knowledge-policy-gate.mjs';
+import { searchKnowledge } from './knowledge/knowledge-search.mjs';
+import { checkScopeAccess } from './knowledge/knowledge-access-policy.mjs';
+import {
+  createBackup as createKnowledgeBackup,
+  verifyBackup as verifyKnowledgeBackup,
+  findOrphanBlobs, findMissingBlobs,
+} from './knowledge/knowledge-backup.mjs';
 import { createTestGovernanceRuleRegistry, createGovernanceRuleRegistry } from './governance/policy/governance-rule-registry.mjs';
 import { createFakeRuntimeAdapter } from './runtime/adapters/fake-runtime-adapter.mjs';
 import { createMyAgentRuntimeAdapter } from './runtime/adapters/my-agent/my-agent-adapter.mjs';
@@ -64,6 +75,8 @@ export function openCommittee({
   authenticator = null, approvalProvider = null, now = () => Date.now(), busyTimeoutMs = 5000,
   runtimeFile: runtimeFileOption = null, artifactDir: artifactDirOption = null,
   myAgent: myAgentOption = null,
+  knowledgeFile: knowledgeFileOption = null,
+  knowledgeContentDir: knowledgeContentDirOption = null,
 } = {}) {
   if (typeof file !== 'string' || file === '') {
     throw new OrgDomainError(ORG_ERROR.INVALID_INPUT, 'file 必填');
@@ -510,6 +523,183 @@ export function openCommittee({
     listRuleSets: () => ruleRegistry.list(),
   });
 
+  // ---- Knowledge（POC-06）----
+  // 独立 knowledge.db + 内容寻址 Blob Store，与组织/工具/Runtime 事实域分离。
+  const knowledgeDbFile = knowledgeFileOption ?? path.join(path.dirname(file), 'knowledge', 'knowledge.db');
+  const knowledgeContentRoot = knowledgeContentDirOption ?? path.join(path.dirname(file), 'knowledge');
+  fs.mkdirSync(path.dirname(knowledgeDbFile), { recursive: true });
+
+  const knowledgeStore = openKnowledgeStore({ file: knowledgeDbFile, busyTimeoutMs });
+  const contentStore = openContentStore({ root: knowledgeContentRoot });
+  const knowledgeService = createKnowledgeService({
+    store: knowledgeStore, contentStore, orgStore: store, now,
+  });
+  const knowledgeGate = createKnowledgePolicyGate({
+    orgStore: store, assertContext: boundAssertContext, now,
+  });
+
+  /**
+   * 知识公开 API。
+   *
+   * 每条命令先过 Knowledge Policy Gate（身份 + Mandate + Scope），再进服务层。
+   */
+  const knowledge = Object.freeze({
+    createItem: (actorContext, input = {}) => {
+      knowledgeGate.authorize({
+        actorContext,
+        action: 'knowledge.item.create',
+        committeeId: input.committeeId ?? (input.kind && ['personal_private', 'member_memory'].includes(input.kind)
+          ? seedCommitteeIdFallback(actorContext, input) : input.committeeId),
+        classification: input.classification ?? null,
+      });
+      return knowledgeService.createItem({ actorContext, ...input });
+    },
+
+    addVersion: (actorContext, input = {}) => {
+      const item = requireKnowledgeItem(input.itemId);
+      knowledgeGate.authorize({
+        actorContext, action: 'knowledge.item.version.add',
+        committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
+        item, classification: null,
+      });
+      return knowledgeService.addVersion({ actorContext, ...input });
+    },
+
+    archiveItem: (actorContext, input = {}) => {
+      const item = requireKnowledgeItem(input.itemId);
+      knowledgeGate.authorize({
+        actorContext, action: 'knowledge.item.archive',
+        committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
+        item,
+      });
+      return knowledgeService.archiveItem({ actorContext, itemId: input.itemId });
+    },
+
+    addReference: (actorContext, input = {}) => {
+      const item = requireKnowledgeItem(input.itemId);
+      const action = item.kind === 'official_archive'
+        ? 'knowledge.official.link' : 'knowledge.reference.link';
+      knowledgeGate.authorize({
+        actorContext, action,
+        committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
+        item,
+      });
+      return knowledgeService.addReference({ actorContext, ...input });
+    },
+
+    getItem: (actorContext, itemId) => {
+      const item = requireKnowledgeItem(itemId);
+      knowledgeGate.authorize({
+        actorContext, action: 'knowledge.item.read',
+        committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
+        item,
+      });
+      return deepFreeze({ ...item });
+    },
+
+    listItems: (actorContext, filter = {}) => {
+      const committeeId = filter.committeeId ?? fallbackCommitteeOf(actorContext);
+      knowledgeGate.authorize({
+        actorContext, action: 'knowledge.item.read', committeeId,
+      });
+      const org = store.readSnapshot();
+      // 逐项过滤：无权项不出现
+      return knowledgeStore.listItems({
+        kind: filter.kind ?? null,
+        ownerPrincipalId: filter.ownerPrincipalId ?? null,
+        committeeId: filter.committeeId ?? null,
+        status: filter.status ?? 'active',
+      })
+        .filter((item) => checkScopeAccess({
+          item: {
+            kind: item.kind,
+            owner_principal_id: item.ownerPrincipalId,
+            committee_id: item.committeeId,
+            role_definition_id: item.roleDefinitionId,
+          },
+          principalId: actorContext.principalId,
+          snapshot: org,
+        }).allowed)
+        .map((i) => deepFreeze({ ...i }));
+    },
+
+    readContent: (actorContext, itemId, version = null) => {
+      const item = requireKnowledgeItem(itemId);
+      knowledgeGate.authorize({
+        actorContext, action: 'knowledge.item.read',
+        committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
+        item,
+      });
+      return knowledgeService.readContent({ itemId, version });
+    },
+
+    listVersions: (actorContext, itemId) => {
+      const item = requireKnowledgeItem(itemId);
+      knowledgeGate.authorize({
+        actorContext, action: 'knowledge.item.read',
+        committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
+        item,
+      });
+      return knowledgeStore.listVersions(itemId).map((v) => deepFreeze({ ...v }));
+    },
+
+    listReferences: (actorContext, itemId) => {
+      const item = requireKnowledgeItem(itemId);
+      knowledgeGate.authorize({
+        actorContext, action: 'knowledge.item.read',
+        committeeId: item.committeeId ?? item.committee_id ?? fallbackCommitteeOf(actorContext),
+        item,
+      });
+      return knowledgeStore.listReferences(itemId).map((r) => deepFreeze({ ...r }));
+    },
+
+    search: (actorContext, input = {}) => {
+      const committeeId = input.committeeId ?? fallbackCommitteeOf(actorContext);
+      knowledgeGate.authorize({
+        actorContext, action: 'knowledge.item.search', committeeId,
+      });
+      return searchKnowledge({
+        store: knowledgeStore,
+        orgStore: store,
+        principalId: actorContext.principalId,
+        query: input.query ?? '',
+        filter: input.filter ?? {},
+      });
+    },
+
+    spaces: () => Object.freeze([
+      { kind: 'personal_private', label: '个人私有知识', ownerOnly: true },
+      { kind: 'member_memory', label: '成员个人记忆', ownerOnly: true },
+      { kind: 'role_memory', label: '职务记忆', roleBound: true },
+      { kind: 'committee_knowledge', label: '委员会公共知识' },
+      { kind: 'official_archive', label: '正式组织档案（引用）', referenceOnly: true },
+      { kind: 'execution_trace', label: '执行追踪引用', referenceOnly: true },
+    ]),
+  });
+
+  /** 取知识项，找不到抛稳定错误。 */
+  function requireKnowledgeItem(itemId) {
+    const item = knowledgeStore.getItem(itemId);
+    if (!item) {
+      throw authError(AUTH_ERROR.POLICY_DENIED, `知识项不存在：${itemId}`);
+    }
+    return item;
+  }
+
+  /** owner-only 空间没有 committeeId，用当前主体的任一 active 委员会做授权上下文。 */
+  function fallbackCommitteeOf(actorContext) {
+    const org = store.readSnapshot();
+    const membership = org.memberships.find(
+      (m) => m.principal_id === actorContext.principalId && m.status === 'active',
+    );
+    return membership?.committee_id ?? null;
+  }
+
+  function seedCommitteeIdFallback(actorContext, input) {
+    if (input.committeeId) return input.committeeId;
+    return fallbackCommitteeOf(actorContext);
+  }
+
   const effectiveApprovalProvider = approvalProvider
     ?? (mode === MODES.TEST_ONLY
       ? createTestApprovalProvider({ service: approvals })
@@ -577,6 +767,7 @@ export function openCommittee({
       runEventSchemaVersion: RUN_EVENT_SCHEMA_VERSION,
       runtimePolicyVersion: RUNTIME_POLICY_VERSION,
       governanceRuleCount: ruleRegistry.list().length,
+      knowledgeDbSchemaVersion: knowledgeStore.dbSchemaVersion,
     }),
     authenticator: effectiveAuthenticator,
     approvalProvider: effectiveApprovalProvider,
@@ -614,10 +805,12 @@ export function openCommittee({
       })),
     }),
     governance,
+    knowledge,
     bootstrap,
     // journal / approvals 是运行期基础设施，只读能力通过 queries 暴露；
     // 不把可写对象直接交给调用方。
     close() {
+      try { knowledgeStore.close(); } catch { /* 已关闭 */ }
       try { adapterRegistry.close(); } catch { /* 已关闭 */ }
       try { runStore.close(); } catch { /* 已关闭 */ }
       try { journal.close(); } catch { /* 已关闭 */ }
@@ -646,6 +839,18 @@ export function openCommittee({
       governanceService,
       governanceGate,
       ruleRegistry,
+      knowledge,
+      knowledgeStore,
+      knowledgeService,
+      knowledgeGate,
+      contentStore,
+      knowledgeBackup: (target) => createKnowledgeBackup({
+        store: knowledgeStore, contentStore, targetDir: target,
+      }),
+      knowledgeVerifyBackup: (dir) => verifyKnowledgeBackup({ backupDir: dir }),
+      knowledgeOrphans: () => findOrphanBlobs({ store: knowledgeStore, contentStore }),
+      knowledgeMissing: () => findMissingBlobs({ store: knowledgeStore, contentStore }),
+      rebuildKnowledgeProjection: () => knowledgeStore.rebuildProjection(),
       // ---- 测试专用钩子（生产代码不要调用）----
       expireApprovalForTests: (id) => approvals.__expireForTests(id),
       setPermitTtlForTests: (ms) => gateway.__setPermitTtlForTests(ms),
