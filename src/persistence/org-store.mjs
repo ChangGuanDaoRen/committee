@@ -110,12 +110,38 @@ export function openOrgStore({
     readAllEvents() { return readAllEvents(db); },
     currentRevision(streamId = STREAM_ID) { return currentRevision(db, streamId); },
     readProjection() { return readProjection(db); },
+
+    /**
+     * 原子一致性快照（POC-03 修复）。
+     *
+     * 所有投影与 revision 在同一个 SQLite 读事务内读取。
+     * 为什么必须如此：领域服务需要「用这份状态判断，并用同一个版本提交」。
+     * 若分开读（先 readProjection 再 currentRevision），中间有别人提交时，
+     * 就会拿旧快照的判断结果配新 revision 提交，版本校验形同虚设。
+     *
+     * 注意：SQLite 的读事务在 WAL 下看到的是事务开始那一刻的一致视图，
+     * 因此这里读到的 revision 与投影必然同属一个版本。
+     */
+    readSnapshot() {
+      return db.transaction(() => {
+        const p = readProjection(db);
+        const row = db.get('SELECT current_revision FROM org_stream WHERE stream_id = ?', STREAM_ID);
+        return {
+          revision: row ? row.current_revision : 0,
+          principals: p.principals,
+          committees: p.committees,
+          memberships: p.memberships,
+          roleDefinitions: p.roleDefinitions,
+          roleAssignments: p.roleAssignments,
+        };
+      }, { immediate: false });
+    },
     rebuildProjection() { return rebuildProjection(db); },
     checkIntegrity(options) { return checkIntegrity(db, options); },
     verifyProjectionConsistency() { return verifyProjectionConsistency(db); },
     async backupTo(target) { return db.backupTo(target); },
 
-    /** 只读快照：领域服务用它在事务外读取当前状态。 */
+    /** 只读快照（已废弃：用 readSnapshot() 保证 revision 与投影同版本）。 */
     snapshot() {
       const p = readProjection(db);
       return {

@@ -43,21 +43,28 @@ export function makeId(prefix) {
  * @param {function} [options.idFactory] 自定义 ID 生成（测试用）
  */
 export function createOrganizationService(store, { idFactory = makeId } = {}) {
-  /** 读当前投影快照（只读，不写库）。 */
-  function snapshot() {
-    const p = store.readProjection();
-    return {
-      principals: p.principals,
-      committees: p.committees,
-      memberships: p.memberships,
-      roleDefinitions: p.roleDefinitions,
-      roleAssignments: p.roleAssignments,
-    };
+  /**
+   * 原子一致性快照：投影与 revision 同属一个版本。
+   *
+   * 这是 POC-03 的关键修复。以前分成 snapshot() + revision() 两步读，
+   * 中间若有人提交，就会用旧快照的判断结果配新 revision 提交，
+   * 版本校验形同虚设（实测可产生「靠数据库唯一索引兜底」的假安全）。
+   * 现在两者必须来自同一次读事务。
+   */
+  function readSnapshot() {
+    return store.readSnapshot();
   }
 
-  /** 读当前流版本，用于 expectedRevision。 */
-  function revision() {
-    return store.currentRevision();
+  /** 兼容旧调用：只返回状态部分（不含 revision）。 */
+  function snapshot() {
+    const s = readSnapshot();
+    return {
+      principals: s.principals,
+      committees: s.committees,
+      memberships: s.memberships,
+      roleDefinitions: s.roleDefinitions,
+      roleAssignments: s.roleAssignments,
+    };
   }
 
   // -------------------------------------------------------------------------
@@ -73,14 +80,16 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
       );
     }
     const payload = validatePayload('PrincipalRegistered', { principalId, kind, displayName });
-    // 事务外先做一次快速检查（给出友好错误），事务内再检查一次（防并发插队）
-    assertCanRegisterPrincipal(snapshot(), payload);
+    // 用同一份快照做判断，并用它的 revision 提交：
+    // 快照之后若有别人写入，这里的 expectedRevision 会冲突，而不是拿旧判断背书。
+    const snap = readSnapshot();
+    assertCanRegisterPrincipal(snap, payload);
 
     const result = store.appendEvents([{
       eventType: 'PrincipalRegistered',
       payload,
       actorRef,
-      expectedRevision: revision(),
+      expectedRevision: snap.revision,
       idempotencyKey: `principal:${principalId}`,
     }]);
     return result.events[0];
@@ -102,13 +111,14 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
     committeeId = idFactory('cmt'), name, parentCommitteeId = null, actorRef,
   }) {
     const payload = validatePayload('CommitteeCreated', { committeeId, name, parentCommitteeId });
-    assertCanCreateCommittee(snapshot(), payload);
+    const snap = readSnapshot();
+    assertCanCreateCommittee(snap, payload);
 
     const result = store.appendEvents([{
       eventType: 'CommitteeCreated',
       payload,
       actorRef,
-      expectedRevision: revision(),
+      expectedRevision: snap.revision,
       idempotencyKey: `committee:${committeeId}`,
     }]);
     return result.events[0];
@@ -116,14 +126,15 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
 
   function changeCommitteeParent({ committeeId, parentCommitteeId, actorRef }) {
     const payload = validatePayload('CommitteeParentChanged', { committeeId, parentCommitteeId });
-    assertCanChangeParent(snapshot(), payload);
+    const snap = readSnapshot();
+    assertCanChangeParent(snap, payload);
 
     const result = store.appendEvents([{
       eventType: 'CommitteeParentChanged',
       payload,
       actorRef,
-      expectedRevision: revision(),
-      idempotencyKey: `committee-parent:${committeeId}:${payload.parentCommitteeId ?? 'root'}:${revision()}`,
+      expectedRevision: snap.revision,
+      idempotencyKey: `committee-parent:${committeeId}:${payload.parentCommitteeId ?? 'root'}:${snap.revision}`,
     }]);
     return result.events[0];
   }
@@ -140,7 +151,7 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
    * 「委员会已归档但还有 active 成员/职务」的中间态。
    */
   function archiveCommittee({ committeeId, reason = null, actorRef }) {
-    const snap = snapshot();
+    const snap = readSnapshot();
     assertCanArchiveCommittee(snap, { committeeId });
 
     const plan = planCommitteeArchive(snap, { committeeId });
@@ -169,7 +180,7 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
     // 整批共享一个基准版本；批内 eventId 自动生成
     const result = store.appendEvents(events.map((e, i) => ({
       ...e,
-      expectedRevision: i === 0 ? revision() : null,
+      expectedRevision: i === 0 ? snap.revision : null,
       idempotencyKey: `archive:${committeeId}:${i}`,
     })));
 
@@ -234,13 +245,14 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
     membershipId = idFactory('mbs'), principalId, committeeId, actorRef,
   }) {
     const payload = validatePayload('MembershipGranted', { membershipId, principalId, committeeId });
-    assertCanGrantMembership(snapshot(), payload);
+    const snap = readSnapshot();
+    assertCanGrantMembership(snap, payload);
 
     const result = store.appendEvents([{
       eventType: 'MembershipGranted',
       payload,
       actorRef,
-      expectedRevision: revision(),
+      expectedRevision: snap.revision,
       idempotencyKey: `membership:${membershipId}`,
     }]);
     return result.events[0];
@@ -253,7 +265,7 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
    * 保证不变量「active RoleAssignment => active Membership」在任何时刻成立。
    */
   function revokeMembership({ membershipId, reason = null, actorRef }) {
-    const snap = snapshot();
+    const snap = readSnapshot();
     assertCanRevokeMembership(snap, { membershipId });
 
     const plan = planCascadeRevocation(snap, { membershipId, reason });
@@ -270,7 +282,7 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
 
     const result = store.appendEvents(events.map((e, i) => ({
       ...e,
-      expectedRevision: i === 0 ? revision() : null,
+      expectedRevision: i === 0 ? snap.revision : null,
       idempotencyKey: `revoke-membership:${membershipId}:${i}`,
     })));
 
@@ -342,13 +354,14 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
       );
     }
     const payload = validatePayload('RoleDefined', { roleDefinitionId, committeeId, name, scope });
-    assertCanDefineRole(snapshot(), payload);
+    const snap = readSnapshot();
+    assertCanDefineRole(snap, payload);
 
     const result = store.appendEvents([{
       eventType: 'RoleDefined',
       payload,
       actorRef,
-      expectedRevision: revision(),
+      expectedRevision: snap.revision,
       idempotencyKey: `role:${roleDefinitionId}`,
     }]);
     return result.events[0];
@@ -360,20 +373,21 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
     const payload = validatePayload('RoleAssigned', {
       roleAssignmentId, membershipId, roleDefinitionId, assignedBy,
     });
-    assertCanAssignRole(snapshot(), payload);
+    const snap = readSnapshot();
+    assertCanAssignRole(snap, payload);
 
     const result = store.appendEvents([{
       eventType: 'RoleAssigned',
       payload,
       actorRef,
-      expectedRevision: revision(),
+      expectedRevision: snap.revision,
       idempotencyKey: `role-assignment:${roleAssignmentId}`,
     }]);
     return result.events[0];
   }
 
   function revokeRoleAssignment({ roleAssignmentId, reason = null, actorRef }) {
-    const snap = snapshot();
+    const snap = readSnapshot();
     assertCanRevokeRoleAssignment(snap, { roleAssignmentId });
 
     const payload = validatePayload('RoleAssignmentRevoked', {
@@ -383,8 +397,8 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
       eventType: 'RoleAssignmentRevoked',
       payload,
       actorRef,
-      expectedRevision: revision(),
-      idempotencyKey: `revoke-assignment:${roleAssignmentId}:${revision()}`,
+      expectedRevision: snap.revision,
+      idempotencyKey: `revoke-assignment:${roleAssignmentId}:${snap.revision}`,
     }]);
     return result.events[0];
   }
@@ -431,9 +445,9 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
 
   /** 组织概览（只读）。 */
   function getOrganizationOverview() {
-    const snap = snapshot();
+    const snap = readSnapshot();
     return {
-      revision: revision(),
+      revision: snap.revision,
       principals: snap.principals.length,
       committees: snap.committees.length,
       activeCommittees: snap.committees.filter((c) => c.status === 'active').length,
