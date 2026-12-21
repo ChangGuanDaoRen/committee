@@ -24,7 +24,7 @@ import { createSimulatedToolRegistry } from './gateway/tool-registry.mjs';
 import { createToolGateway } from './gateway/tool-gateway.mjs';
 import { openToolJournal } from './execution/tool-journal.mjs';
 import { OrgDomainError, ORG_ERROR } from './domain/errors.mjs';
-import { AuthError, AUTH_ERROR } from './authorization/errors.mjs';
+import { AuthError, AUTH_ERROR, authError } from './authorization/errors.mjs';
 import { DB_SCHEMA_VERSION, EVENT_SCHEMA_VERSION, STREAM_ID } from './persistence/schema.mjs';
 import { EVENT_TYPES, PRINCIPAL_KINDS, ROLE_SCOPES } from './domain/events.mjs';
 import { ACTION_CATALOG_VERSION, ALL_ACTIONS, SYSTEM_GUARDED_ACTIONS } from './authorization/action-catalog.mjs';
