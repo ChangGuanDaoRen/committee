@@ -24,8 +24,8 @@
 | POC-02 | 最小组织实体（Organization Domain Core） | **已完成** |
 | POC-03 | 授权与 Tool Gateway 双门禁 | **已完成** |
 | POC-04 | Runtime Adapter 与 my-agent 受控接入 | **已完成** |
-| POC-05 | 治理内核：Meeting / Proposal / Vote / Decision / Minutes | **已实现，待验收** |
-| POC-06 | 用户界面、知识档案和旧项目迁移 | 待批准 |
+| POC-05 | 治理内核：Meeting / Proposal / Vote / Decision / Minutes | **已完成** |
+| POC-06 | 本地控制台、知识档案与旧项目 dry-run 迁移 | **已实现，待验收** |
 
 ## 三、逐阶段说明
 
@@ -172,7 +172,7 @@ POC-03 前置修复：领域服务原先分两步读状态（readProjection 再 
 
 **本阶段不做**：真实 Root、真实工具、真实文件/进程/网络、会议、Runtime、界面。
 
-### POC-05 —— 已实现，待验收
+### POC-05 —— 已完成
 
 目标：验证会议制度能确定性地产生决议与授权（POC-04 已把 Runtime 接入完成，
 因此本阶段专注治理制度本身）。
@@ -219,16 +219,64 @@ Runtime 75 + 治理 73）。
 **本阶段不做**：真实 Root、正式制度激活、秘密/代理投票、决议撤销制度、
 会议 UI、真实模型与真实工具。
 
-### POC-06 —— 待批准
+### POC-06 —— 已实现，待验收
 
-目标：可用界面、知识档案分域、旧项目选择性迁移。
+目标：让 Committee 第一次成为一个可通过本地控制台操作、能严格管理知识归属、
+能保持组织事实权威、能安全盘点旧项目而不破坏旧项目的系统。
+
+已实现（均有测试）：
+
+- **本地控制台**：8 个视图（Dashboard / Organization / Authorization /
+  Governance / Runtime / Knowledge / Migration / System）、22 个 API 端点、
+  原生 ESM + 原生 CSS、零第三方依赖。
+- **Server 安全**：只绑 loopback、Host 校验、Origin/CSRF 双校验、
+  HttpOnly + SameSite=Strict Cookie、1MB Body 上限、Rate Limit、
+  CSP 全 `'self'`、无 CORS、错误脱敏。
+- **六类知识域**：personal_private / member_memory / role_memory /
+  committee_knowledge / official_archive / execution_trace；
+  独立 `knowledge.db` + 内容寻址 Blob；版本化；SHA-256 校验；
+  投影重建；备份含 Blob 与 manifest。
+- **知识访问控制**：Mandate AND 归属 AND 分类 AND 源授权；
+  RoleAssignment 只作附加资格；搜索逐项过滤，不泄漏总数。
+- **旧项目盘点**：metadata-only 扫描器（不读内容）、
+  Symlink/Junction 防护、凭据排除、深度/数量/大小上限、
+  central 9 类分类（全部需人工确认）、my-agent 9 项资产映射、
+  dry-run 计划、`executeImport()` 永远拒绝。
+- **官方档案引用**：只存 sourceRef + sourceHash，不复制权威文本，
+  读取时重新校验源对象。
+
+关键证明：
+
+```text
+未登录访问受保护接口 → 401
+缺 CSRF → 403；外部 Host → 400；外部 Origin → 403
+body 里的 principalId 不被采纳
+搜索只返回有权项；他人私有知识 returned=0
+迁移报告 contentRead=false，导入被拒 MIGRATION_IMPORT_NOT_IMPLEMENTED
+Org 与 Knowledge 投影重建后各自一致
+production_locked 无 Demo 身份、无 Adapter、无候选规则
+```
+
+测试：570 项全部通过（存储 77 + 领域 110 + 授权 90 + 网关 51 +
+Runtime 75 + 治理 73 + 知识 29 + 迁移 24 + Server 24 + UI 17）。
+
+**未验收原因**：需你审阅实施报告与两份安全文档。
+
+**本阶段不做**：真实 Root、正式制度激活、真实数据导入、知识库加密、
+TLS、Worker OS 沙箱、真实模型与真实工具。
+
+### POC-07 —— 待批准
+
+目标：在 POC-06 已交付的控制台与知识域之上，补齐真实运行所需的隔离与加密，
+并（在你批准正式制度后）让真实组织可以安全成立。
 
 候选范围：
 
-- 最小管理界面（组织、会议、授权、审计）。
-- 知识分域（个人 / 职务 / 公共 / 档案 / 日志）。
-- `C:\central` 只读导入 dry-run。
-- `C:\tools\my-agent` 资产映射（不整体搬迁）。
+- Worker OS 级隔离（容器 / 独立用户 / 文件系统白名单）。
+- 知识库静态加密与密钥管理。
+- 真实 Root 认证方案（凭据形态需你决定）。
+- 真实数据导入执行器（需你逐条批准 dry-run 计划）。
+- 正式治理规则激活（需你批准法定人数与通过门槛）。
 
 ## 四、必须由你决定的事项
 
