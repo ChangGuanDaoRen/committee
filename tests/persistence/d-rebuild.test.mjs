@@ -73,7 +73,11 @@ test('D4：空库重建得到空投影，不报错', async (t) => {
   const result = store.rebuildProjection();
   assert.equal(result.applied, 0);
   const projection = store.readProjection();
-  assert.deepEqual(projection, { principals: [], committees: [], memberships: [], roleDefinitions: [], roleAssignments: [], mandates: [], delegations: [] });
+  assert.deepEqual(projection, {
+    principals: [], committees: [], memberships: [], roleDefinitions: [], roleAssignments: [],
+    mandates: [], delegations: [],
+    meetings: [], attendances: [], proposals: [], votes: [], ballots: [], decisions: [], minutes: [],
+  });
   assert.equal(store.verifyProjectionConsistency().ok, true);
 });
 

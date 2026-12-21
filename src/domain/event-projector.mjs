@@ -34,6 +34,9 @@ export function deriveProjectionRows(event) {
   const out = {
     principals: [], committees: [], memberships: [], roleDefinitions: [], roleAssignments: [],
     mandates: [], delegations: [],
+    // POC-05 治理投影
+    meetings: [], attendances: [], proposals: [], votes: [], ballots: [],
+    decisions: [], minutes: [],
   };
 
   switch (event.eventType) {
@@ -144,6 +147,7 @@ export function deriveProjectionRows(event) {
         issued_at: at,
         revoked_at: null,
         request_fingerprint: event.requestHash ?? '',
+        basis_decision_id: p.basisDecisionId ?? null,
       });
       return out;
 
@@ -174,6 +178,221 @@ export function deriveProjectionRows(event) {
         delegation_id: p.delegationId,
         status: 'revoked',
         revoked_at: at,
+      });
+      return out;
+
+    // ---- POC-05 治理事件 ----
+
+    case 'MeetingScheduled':
+      out.meetings.push({
+        meeting_id: p.meetingId,
+        committee_id: p.committeeId,
+        title: p.title,
+        description: p.description ?? '',
+        scheduled_at: p.scheduledAt ?? null,
+        opened_at: null,
+        closed_at: null,
+        status: 'scheduled',
+        rule_set_id: p.ruleSetId,
+        rule_set_version: p.ruleSetVersion,
+        rule_set_fingerprint: p.ruleSetFingerprint,
+        electorate_json: canonicalJson([]),
+        electorate_snapshot_hash: null,
+        created_by: p.createdBy,
+        created_at: at,
+        cancelled_at: null,
+      });
+      return out;
+
+    case 'MeetingOpened':
+      out.meetings.push({
+        meeting_id: p.meetingId,
+        status: 'open',
+        opened_at: at,
+        electorate_json: canonicalJson(p.electorateMembershipIds),
+        electorate_snapshot_hash: p.electorateSnapshotHash,
+        rule_set_id: p.ruleSetId,
+        rule_set_version: p.ruleSetVersion,
+        rule_set_fingerprint: p.ruleSetFingerprint,
+      });
+      return out;
+
+    case 'MeetingAttendanceRecorded':
+      out.attendances.push({
+        meeting_id: p.meetingId,
+        membership_id: p.membershipId,
+        principal_id: p.principalId,
+        recorded_at: p.recordedAt ?? at,
+      });
+      return out;
+
+    case 'MeetingClosed':
+      out.meetings.push({
+        meeting_id: p.meetingId,
+        status: 'closed',
+        closed_at: p.closedAt ?? at,
+      });
+      return out;
+
+    case 'MeetingCancelled':
+      out.meetings.push({
+        meeting_id: p.meetingId,
+        status: 'cancelled',
+        cancelled_at: p.cancelledAt ?? at,
+      });
+      return out;
+
+    case 'ProposalSubmitted':
+      out.proposals.push({
+        proposal_id: p.proposalId,
+        meeting_id: p.meetingId,
+        committee_id: p.committeeId,
+        proposer_principal_id: p.proposerPrincipalId,
+        proposer_membership_id: p.proposerMembershipId,
+        title: p.title,
+        description: p.description ?? '',
+        proposal_type: p.proposalType ?? 'general',
+        mandate_intent_json: p.mandateIntent ? canonicalJson(p.mandateIntent) : null,
+        revision: p.revision,
+        status: 'submitted',
+        created_at: at,
+        updated_at: at,
+      });
+      return out;
+
+    case 'ProposalAmended':
+      out.proposals.push({
+        proposal_id: p.proposalId,
+        revision: p.revision,
+        title: p.title,
+        description: p.description ?? '',
+        mandate_intent_json: p.mandateIntent ? canonicalJson(p.mandateIntent) : null,
+        updated_at: at,
+      });
+      return out;
+
+    case 'ProposalWithdrawn':
+      out.proposals.push({
+        proposal_id: p.proposalId,
+        status: 'withdrawn',
+        updated_at: at,
+      });
+      return out;
+
+    case 'ProposalDeferred':
+      out.proposals.push({
+        proposal_id: p.proposalId,
+        status: 'deferred',
+        updated_at: at,
+      });
+      return out;
+
+    case 'VoteOpened':
+      out.votes.push({
+        vote_id: p.voteId,
+        meeting_id: p.meetingId,
+        proposal_id: p.proposalId,
+        committee_id: p.committeeId,
+        rule_set_id: p.ruleSetId,
+        rule_set_version: p.ruleSetVersion,
+        rule_set_fingerprint: p.ruleSetFingerprint,
+        opened_at: p.openedAt ?? at,
+        closed_at: null,
+        eligible_json: canonicalJson(p.eligibleMembershipIds),
+        attending_json: canonicalJson(p.attendingMembershipIds),
+        quorum_required: p.quorumRequired,
+        quorum_achieved: null,
+        for_count: null,
+        against_count: null,
+        abstain_count: null,
+        attending_count: null,
+        eligible_count: null,
+        outcome: null,
+        status: 'open',
+        proposal_revision: p.proposalRevision,
+      });
+      // 同时把 Proposal 置为 voting
+      out.proposals.push({
+        proposal_id: p.proposalId,
+        status: 'voting',
+        updated_at: at,
+      });
+      return out;
+
+    case 'VoteCast':
+      out.ballots.push({
+        vote_id: p.voteId,
+        membership_id: p.membershipId,
+        principal_id: p.principalId,
+        choice: p.choice,
+        cast_at: p.castAt ?? at,
+      });
+      return out;
+
+    case 'VoteClosed':
+      out.votes.push({
+        vote_id: p.voteId,
+        closed_at: p.closedAt ?? at,
+        status: 'closed',
+        outcome: p.outcome,
+        quorum_required: p.quorumRequired,
+        quorum_achieved: p.quorumAchieved ? 1 : 0,
+        for_count: p.forCount,
+        against_count: p.againstCount,
+        abstain_count: p.abstainCount,
+        attending_count: p.attendingCount,
+        eligible_count: p.eligibleCount,
+      });
+      return out;
+
+    case 'DecisionRecorded':
+      out.decisions.push({
+        decision_id: p.decisionId,
+        meeting_id: p.meetingId,
+        proposal_id: p.proposalId,
+        vote_id: p.voteId,
+        committee_id: p.committeeId,
+        outcome: p.outcome,
+        rule_set_id: p.ruleSetId,
+        rule_set_version: p.ruleSetVersion,
+        rule_set_fingerprint: p.ruleSetFingerprint,
+        proposal_revision: p.proposalRevision,
+        tally_json: canonicalJson(p.tally),
+        recorded_at: p.recordedAt ?? at,
+      });
+      // Proposal 进入 decided
+      out.proposals.push({
+        proposal_id: p.proposalId,
+        status: 'decided',
+        updated_at: at,
+      });
+      return out;
+
+    case 'MeetingMinutesDrafted':
+      out.minutes.push({
+        minutes_id: p.minutesId,
+        meeting_id: p.meetingId,
+        version: p.version,
+        content: p.content,
+        content_hash: p.contentHash,
+        referenced_event_ids_json: canonicalJson(p.referencedEventIds ?? []),
+        decision_ids_json: canonicalJson(p.decisionIds ?? []),
+        supersedes_minutes_id: p.supersedesMinutesId ?? null,
+        status: 'draft',
+        created_by: p.createdBy,
+        created_at: at,
+        approved_by: null,
+        approved_at: null,
+      });
+      return out;
+
+    case 'MeetingMinutesApproved':
+      out.minutes.push({
+        minutes_id: p.minutesId,
+        meeting_id: p.meetingId,
+        status: 'approved',
+        approved_by: p.approvedBy,
+        approved_at: p.approvedAt ?? at,
       });
       return out;
 
@@ -369,6 +588,9 @@ export function applyEventToDb(db, event) {
       );
     }
   }
+
+  // ---- POC-05 治理投影（Db）----
+  applyGovernanceRowsToDb(db, rows);
 }
 
 // ---------------------------------------------------------------------------
@@ -384,6 +606,14 @@ export function createMemoryProjection() {
     roleAssignments: new Map(),
     mandates: new Map(),
     delegations: new Map(),
+    // POC-05
+    meetings: new Map(),
+    attendances: new Map(),
+    proposals: new Map(),
+    votes: new Map(),
+    ballots: new Map(),
+    decisions: new Map(),
+    minutes: new Map(),
   };
 }
 
@@ -483,6 +713,9 @@ export function applyEventToMemory(state, event) {
       });
     }
   }
+
+  // ---- POC-05 治理投影（Memory）----
+  applyGovernanceRowsToMemory(state, rows);
 }
 
 /** 把内存投影转成与 SQLite 查询结果同形的数组（排序一致）。 */
@@ -496,5 +729,214 @@ export function memoryProjectionToRows(state) {
     roleAssignments: [...state.roleAssignments.values()].sort(byKey('role_assignment_id')),
     mandates: [...state.mandates.values()].sort(byKey('mandate_id')),
     delegations: [...state.delegations.values()].sort(byKey('delegation_id')),
+    // POC-05 治理投影：键顺序必须与 readProjection 的 SQL ORDER BY 一致
+    meetings: [...state.meetings.values()].sort(byKey('meeting_id')),
+    attendances: [...state.attendances.values()]
+      .sort((a, b) => a.meeting_id.localeCompare(b.meeting_id) || a.membership_id.localeCompare(b.membership_id)),
+    proposals: [...state.proposals.values()].sort(byKey('proposal_id')),
+    votes: [...state.votes.values()].sort(byKey('vote_id')),
+    ballots: [...state.ballots.values()]
+      .sort((a, b) => a.vote_id.localeCompare(b.vote_id) || a.membership_id.localeCompare(b.membership_id)),
+    decisions: [...state.decisions.values()].sort(byKey('decision_id')),
+    minutes: [...state.minutes.values()].sort(byKey('minutes_id')),
   };
+}
+
+// ---------------------------------------------------------------------------
+// POC-05 治理投影应用（Db 与 Memory 共用 deriveProjectionRows 的输出）
+// ---------------------------------------------------------------------------
+
+/** 把治理行写入数据库投影。 */
+function applyGovernanceRowsToDb(db, rows) {
+  for (const r of rows.meetings) {
+    const existing = db.get('SELECT * FROM org_projection_meeting WHERE meeting_id = ?', r.meeting_id);
+    if (existing) {
+      db.run(
+        `UPDATE org_projection_meeting SET
+           title = ?, description = ?, scheduled_at = ?, opened_at = ?, closed_at = ?,
+           status = ?, rule_set_id = ?, rule_set_version = ?, rule_set_fingerprint = ?,
+           electorate_json = ?, electorate_snapshot_hash = ?, cancelled_at = ?
+         WHERE meeting_id = ?`,
+        r.title ?? existing.title,
+        r.description ?? existing.description,
+        r.scheduled_at !== undefined ? r.scheduled_at : existing.scheduled_at,
+        r.opened_at !== undefined ? r.opened_at : existing.opened_at,
+        r.closed_at !== undefined ? r.closed_at : existing.closed_at,
+        r.status ?? existing.status,
+        r.rule_set_id ?? existing.rule_set_id,
+        r.rule_set_version ?? existing.rule_set_version,
+        r.rule_set_fingerprint ?? existing.rule_set_fingerprint,
+        r.electorate_json ?? existing.electorate_json,
+        r.electorate_snapshot_hash !== undefined ? r.electorate_snapshot_hash : existing.electorate_snapshot_hash,
+        r.cancelled_at !== undefined ? r.cancelled_at : existing.cancelled_at,
+        r.meeting_id,
+      );
+    } else {
+      db.run(
+        `INSERT INTO org_projection_meeting
+           (meeting_id, committee_id, title, description, scheduled_at, opened_at, closed_at,
+            status, rule_set_id, rule_set_version, rule_set_fingerprint, electorate_json,
+            electorate_snapshot_hash, created_by, created_at, cancelled_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        r.meeting_id, r.committee_id, r.title, r.description ?? '', r.scheduled_at ?? null,
+        r.opened_at ?? null, r.closed_at ?? null, r.status ?? 'scheduled',
+        r.rule_set_id, r.rule_set_version, r.rule_set_fingerprint,
+        r.electorate_json ?? canonicalJson([]), r.electorate_snapshot_hash ?? null,
+        r.created_by, r.created_at, r.cancelled_at ?? null,
+      );
+    }
+  }
+
+  for (const r of rows.attendances) {
+    db.run(
+      `INSERT INTO org_projection_attendance (meeting_id, membership_id, principal_id, recorded_at)
+       VALUES (?,?,?,?)
+       ON CONFLICT(meeting_id, membership_id) DO NOTHING`,
+      r.meeting_id, r.membership_id, r.principal_id, r.recorded_at,
+    );
+  }
+
+  for (const r of rows.proposals) {
+    const existing = db.get('SELECT * FROM org_projection_proposal WHERE proposal_id = ?', r.proposal_id);
+    if (existing) {
+      db.run(
+        `UPDATE org_projection_proposal SET
+           title = ?, description = ?, mandate_intent_json = ?, revision = ?, status = ?, updated_at = ?
+         WHERE proposal_id = ?`,
+        r.title ?? existing.title,
+        r.description ?? existing.description,
+        r.mandate_intent_json !== undefined ? r.mandate_intent_json : existing.mandate_intent_json,
+        r.revision ?? existing.revision,
+        r.status ?? existing.status,
+        r.updated_at ?? existing.updated_at,
+        r.proposal_id,
+      );
+    } else {
+      db.run(
+        `INSERT INTO org_projection_proposal
+           (proposal_id, meeting_id, committee_id, proposer_principal_id, proposer_membership_id,
+            title, description, proposal_type, mandate_intent_json, revision, status, created_at, updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        r.proposal_id, r.meeting_id, r.committee_id, r.proposer_principal_id, r.proposer_membership_id,
+        r.title, r.description ?? '', r.proposal_type ?? 'general',
+        r.mandate_intent_json ?? null, r.revision, r.status ?? 'submitted',
+        r.created_at, r.updated_at ?? r.created_at,
+      );
+    }
+  }
+
+  for (const r of rows.votes) {
+    const existing = db.get('SELECT * FROM org_projection_vote WHERE vote_id = ?', r.vote_id);
+    if (existing) {
+      db.run(
+        `UPDATE org_projection_vote SET
+           closed_at = ?, status = ?, outcome = ?, quorum_achieved = ?,
+           for_count = ?, against_count = ?, abstain_count = ?,
+           attending_count = ?, eligible_count = ?, quorum_required = ?
+         WHERE vote_id = ?`,
+        r.closed_at !== undefined ? r.closed_at : existing.closed_at,
+        r.status ?? existing.status,
+        r.outcome !== undefined ? r.outcome : existing.outcome,
+        r.quorum_achieved !== undefined ? r.quorum_achieved : existing.quorum_achieved,
+        r.for_count !== undefined ? r.for_count : existing.for_count,
+        r.against_count !== undefined ? r.against_count : existing.against_count,
+        r.abstain_count !== undefined ? r.abstain_count : existing.abstain_count,
+        r.attending_count !== undefined ? r.attending_count : existing.attending_count,
+        r.eligible_count !== undefined ? r.eligible_count : existing.eligible_count,
+        r.quorum_required !== undefined ? r.quorum_required : existing.quorum_required,
+        r.vote_id,
+      );
+    } else {
+      db.run(
+        `INSERT INTO org_projection_vote
+           (vote_id, meeting_id, proposal_id, committee_id, rule_set_id, rule_set_version,
+            rule_set_fingerprint, opened_at, closed_at, eligible_json, attending_json,
+            quorum_required, quorum_achieved, for_count, against_count, abstain_count,
+            attending_count, eligible_count, outcome, status, proposal_revision)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        r.vote_id, r.meeting_id, r.proposal_id, r.committee_id, r.rule_set_id, r.rule_set_version,
+        r.rule_set_fingerprint, r.opened_at, r.closed_at ?? null,
+        r.eligible_json ?? canonicalJson([]), r.attending_json ?? canonicalJson([]),
+        r.quorum_required, r.quorum_achieved ?? null, r.for_count ?? null, r.against_count ?? null,
+        r.abstain_count ?? null, r.attending_count ?? null, r.eligible_count ?? null,
+        r.outcome ?? null, r.status ?? 'open', r.proposal_revision,
+      );
+    }
+  }
+
+  for (const r of rows.ballots) {
+    db.run(
+      `INSERT INTO org_projection_ballot (vote_id, membership_id, principal_id, choice, cast_at)
+       VALUES (?,?,?,?,?)
+       ON CONFLICT(vote_id, membership_id) DO NOTHING`,
+      r.vote_id, r.membership_id, r.principal_id, r.choice, r.cast_at,
+    );
+  }
+
+  for (const r of rows.decisions) {
+    db.run(
+      `INSERT INTO org_projection_decision
+         (decision_id, meeting_id, proposal_id, vote_id, committee_id, outcome,
+          rule_set_id, rule_set_version, rule_set_fingerprint, proposal_revision, tally_json, recorded_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(decision_id) DO NOTHING`,
+      r.decision_id, r.meeting_id, r.proposal_id, r.vote_id, r.committee_id, r.outcome,
+      r.rule_set_id, r.rule_set_version, r.rule_set_fingerprint, r.proposal_revision,
+      r.tally_json, r.recorded_at,
+    );
+  }
+
+  for (const r of rows.minutes) {
+    const existing = db.get('SELECT * FROM org_projection_minutes WHERE minutes_id = ?', r.minutes_id);
+    if (existing) {
+      db.run(
+        `UPDATE org_projection_minutes SET status = ?, approved_by = ?, approved_at = ? WHERE minutes_id = ?`,
+        r.status ?? existing.status,
+        r.approved_by !== undefined ? r.approved_by : existing.approved_by,
+        r.approved_at !== undefined ? r.approved_at : existing.approved_at,
+        r.minutes_id,
+      );
+    } else {
+      db.run(
+        `INSERT INTO org_projection_minutes
+           (minutes_id, meeting_id, version, content, content_hash, referenced_event_ids_json,
+            decision_ids_json, supersedes_minutes_id, status, created_by, created_at, approved_by, approved_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        r.minutes_id, r.meeting_id, r.version, r.content, r.content_hash,
+        r.referenced_event_ids_json ?? canonicalJson([]), r.decision_ids_json ?? canonicalJson([]),
+        r.supersedes_minutes_id ?? null, r.status ?? 'draft', r.created_by, r.created_at,
+        r.approved_by ?? null, r.approved_at ?? null,
+      );
+    }
+  }
+}
+
+/** 把治理行写入内存投影（与 Db 版语义一致）。 */
+function applyGovernanceRowsToMemory(state, rows) {
+  const merge = (map, key, row) => {
+    const existing = map.get(key);
+    if (!existing) { map.set(key, { ...row }); return; }
+    const merged = { ...existing };
+    for (const [k, v] of Object.entries(row)) {
+      if (v !== undefined) merged[k] = v;
+    }
+    map.set(key, merged);
+  };
+
+  for (const r of rows.meetings) merge(state.meetings, r.meeting_id, r);
+  for (const r of rows.attendances) {
+    if (!state.attendances.has(`${r.meeting_id}|${r.membership_id}`)) {
+      state.attendances.set(`${r.meeting_id}|${r.membership_id}`, { ...r });
+    }
+  }
+  for (const r of rows.proposals) merge(state.proposals, r.proposal_id, r);
+  for (const r of rows.votes) merge(state.votes, r.vote_id, r);
+  for (const r of rows.ballots) {
+    const key = `${r.vote_id}|${r.membership_id}`;
+    if (!state.ballots.has(key)) state.ballots.set(key, { ...r });
+  }
+  for (const r of rows.decisions) {
+    if (!state.decisions.has(r.decision_id)) state.decisions.set(r.decision_id, { ...r });
+  }
+  for (const r of rows.minutes) merge(state.minutes, r.minutes_id, r);
 }

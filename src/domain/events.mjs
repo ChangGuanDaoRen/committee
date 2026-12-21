@@ -5,9 +5,10 @@
 // 不合法的 payload 必须在写入前被拒绝，而不是等到重建投影时才炸。
 
 import { domainError, ORG_ERROR } from './errors.mjs';
+import { validateGovernancePayload, isGovernanceEventType } from '../governance/governance-events.mjs';
 
 /** 事件结构版本。POC-03 新增授权事件为 v3；POC-01/POC-02 旧事件保持 v1/v2。 */
-export const EVENT_SCHEMA_VERSION = 3;
+export const EVENT_SCHEMA_VERSION = 4;
 export const LEGACY_EVENT_SCHEMA_VERSION = 1;
 
 export const PRINCIPAL_KINDS = Object.freeze(['user-root', 'agent', 'service']);
@@ -36,6 +37,22 @@ export const EVENT_TYPES = Object.freeze([
   'MandateRevoked',
   'DelegationCreated',
   'DelegationRevoked',
+  // POC-05 治理事件（由 governance-events.mjs 校验）
+  'MeetingScheduled',
+  'MeetingOpened',
+  'MeetingAttendanceRecorded',
+  'MeetingClosed',
+  'MeetingCancelled',
+  'ProposalSubmitted',
+  'ProposalAmended',
+  'ProposalWithdrawn',
+  'ProposalDeferred',
+  'VoteOpened',
+  'VoteCast',
+  'VoteClosed',
+  'DecisionRecorded',
+  'MeetingMinutesDrafted',
+  'MeetingMinutesApproved',
 ]);
 
 function requireNonEmptyString(value, field) {
@@ -209,6 +226,10 @@ function requireEnum(value, allowed, field, code = ORG_ERROR.INVALID_INPUT) {
 export function validatePayload(eventType, payload, schemaVersion = EVENT_SCHEMA_VERSION) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     throw domainError(ORG_ERROR.INVALID_INPUT, 'payload 必须是对象');
+  }
+  // 治理事件交给 governance-events.mjs 校验（职责分离，错误码保持治理域语义）
+  if (isGovernanceEventType(eventType)) {
+    return validateGovernancePayload(eventType, payload);
   }
   const p = payload;
   switch (eventType) {

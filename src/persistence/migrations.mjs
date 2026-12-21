@@ -97,6 +97,20 @@ export const MIGRATIONS = Object.freeze([
       'SELECT 1',
     ],
   },
+  {
+    from: 4,
+    to: 5,
+    description: 'POC-03 → POC-05：新增治理投影，Mandate 增加 basis_decision_id',
+    statements: [
+      // 注意：从 v1/v2 直升 v5 的老库里 org_projection_mandate 还不存在
+      // （它由 v3→v4 之后的 CORE_SCHEMA_SQL 补齐）。因此这里必须容错：
+      // 表不存在时跳过加列，由后续 CORE_SCHEMA_SQL 直接建出带该列的新表。
+      // 迁移只负责「已有旧表需要补列」的情形。
+      // 迁移语句只做「表已存在则补列」。表不存在的场景由 CORE_SCHEMA_SQL 直接建新表，
+      // 这里的 ALTER 由 runMigrations 的 guard 按需执行（见下方 conditional）。
+      { conditional: 'add_mandate_basis_decision' },
+    ],
+  },
 ]);
 
 /**
@@ -110,7 +124,20 @@ export function runMigrations(db, fromVersion, targetVersion) {
   for (const step of MIGRATIONS) {
     if (step.from !== current) continue;
     db.transaction(() => {
-      for (const statement of step.statements) db.exec(statement);
+      for (const statement of step.statements) {
+        if (typeof statement === 'object' && statement?.conditional === 'add_mandate_basis_decision') {
+          // 只有旧库已经存在 mandate 投影表、且缺该列时才补列。
+          const hasTable = db.get(
+            "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='org_projection_mandate'",
+          );
+          if (!hasTable) continue;
+          const hasCol = db.all("SELECT name FROM pragma_table_info('org_projection_mandate')")
+            .some((c) => c.name === 'basis_decision_id');
+          if (!hasCol) db.exec('ALTER TABLE org_projection_mandate ADD COLUMN basis_decision_id TEXT');
+          continue;
+        }
+        db.exec(statement);
+      }
       db.setUserVersion(step.to);
     });
     current = step.to;

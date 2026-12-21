@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { EVENT_SCHEMA_VERSION } from '../../src/persistence/schema.mjs';
 import { openOrgStore } from '../../src/persistence/org-store.mjs';
 import { makeTempDir, removeDir, dbPath, sampleEvents } from './helpers.mjs';
 
@@ -23,7 +24,8 @@ test('A：基本写入与投影更新', async (t) => {
     'PrincipalRegistered', 'CommitteeCreated', 'MembershipGranted',
   ]);
   assert.equal(stored[0].payload.principalId, 'p-1');
-  assert.equal(stored[0].schemaVersion, 3, 'POC-03 起新事件为 v3');
+  // 版本号随阶段升级（POC-05 起为 4），这里只断言「等于当前常量」
+  assert.equal(stored[0].schemaVersion, EVENT_SCHEMA_VERSION);
   assert.equal(store.currentRevision('org'), 3);
 
   // 投影：五类实体，本用例只产生前三条

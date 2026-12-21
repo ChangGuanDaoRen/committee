@@ -135,6 +135,14 @@ export function openOrgStore({
           roleAssignments: p.roleAssignments,
           mandates: p.mandates,
           delegations: p.delegations,
+          // POC-05 治理投影：与 revision 同一读事务，保证一致快照
+          meetings: p.meetings,
+          attendances: p.attendances,
+          proposals: p.proposals,
+          votes: p.votes,
+          ballots: p.ballots,
+          decisions: p.decisions,
+          minutes: p.minutes,
         };
       }, { immediate: false });
     },
@@ -513,6 +521,14 @@ function readProjection(db) {
     roleAssignments: db.all('SELECT * FROM org_projection_role_assignment ORDER BY role_assignment_id ASC'),
     mandates: db.all('SELECT * FROM org_projection_mandate ORDER BY mandate_id ASC'),
     delegations: db.all('SELECT * FROM org_projection_delegation ORDER BY delegation_id ASC'),
+    // POC-05 治理投影
+    meetings: db.all('SELECT * FROM org_projection_meeting ORDER BY meeting_id ASC'),
+    attendances: db.all('SELECT * FROM org_projection_attendance ORDER BY meeting_id ASC, membership_id ASC'),
+    proposals: db.all('SELECT * FROM org_projection_proposal ORDER BY proposal_id ASC'),
+    votes: db.all('SELECT * FROM org_projection_vote ORDER BY vote_id ASC'),
+    ballots: db.all('SELECT * FROM org_projection_ballot ORDER BY vote_id ASC, membership_id ASC'),
+    decisions: db.all('SELECT * FROM org_projection_decision ORDER BY decision_id ASC'),
+    minutes: db.all('SELECT * FROM org_projection_minutes ORDER BY minutes_id ASC'),
   };
 }
 
