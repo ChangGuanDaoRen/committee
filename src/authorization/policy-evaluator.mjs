@@ -160,10 +160,14 @@ export function evaluateOrganizationPolicy(snapshot, request, { now = Date.now()
         }
       }
       // 5.3 资源覆盖
-      // 只有工具类动作受 resourceScope 约束：组织/授权类动作的资源是「哪个委员会/哪个
-      // Mandate」，它们的边界由 committeeId / 委派不扩权规则负责，不由工具资源范围表达。
-      // 若对组织动作也套 resourceScope，会导致「授权了工具资源就不能管理组织」的荒谬结果。
-      if (domain === 'tool' && !resourceMatches(mandate.resourceScope, resource)) {
+      // 工具与 Runtime 动作都受 resourceScope 约束：
+      //   - 工具动作的资源是「哪个业务资源」
+      //   - Runtime 动作的资源是「哪个 adapter / 哪个 run」
+      // 组织/授权类动作不受约束：它们的资源是「哪个委员会/哪个 Mandate」，
+      // 边界由 committeeId 与委派不扩权规则负责。若对组织动作也套 resourceScope，
+      // 会导致「授权了工具资源就不能管理组织」的荒谬结果。
+      const scopeBound = domain === 'tool' || domain === 'runtime';
+      if (scopeBound && !resourceMatches(mandate.resourceScope, resource)) {
         failures.push([mandate.mandateId, AUTH_ERROR.MANDATE_RESOURCE_NOT_COVERED]);
         continue;
       }

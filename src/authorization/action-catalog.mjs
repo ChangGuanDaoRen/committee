@@ -10,7 +10,7 @@
 
 import { authError, AUTH_ERROR } from './errors.mjs';
 
-export const ACTION_CATALOG_VERSION = 'poc-03-action-catalog-v1';
+export const ACTION_CATALOG_VERSION = 'poc-04-action-catalog-v1';
 
 /** 组织管理动作。 */
 const ORGANIZATION_ACTIONS = Object.freeze([
@@ -33,6 +33,22 @@ const AUTHORIZATION_ACTIONS = Object.freeze([
   'authorization.delegation.revoke',
 ]);
 
+/**
+ * Runtime 执行动作（POC-04）。
+ *
+ * 与 tool.* 分开：Runtime 是「执行引擎的接入边界」，工具是「副作用入口」。
+ * 启动一个 Run 不等于允许它调用工具 —— 每次工具调用仍要单独过 Tool Gateway。
+ */
+const RUNTIME_ACTIONS = Object.freeze([
+  'runtime.run.start',
+  'runtime.run.cancel',
+  'runtime.run.resume',
+  'runtime.run.inspect',
+  'runtime.run.events.read',
+  'runtime.run.result.read',
+  'runtime.run.artifact.read',
+]);
+
 /** 工具执行动作。 */
 const TOOL_ACTIONS = Object.freeze([
   'tool.invoke.read',
@@ -44,6 +60,7 @@ export const ALL_ACTIONS = Object.freeze([
   ...ORGANIZATION_ACTIONS,
   ...AUTHORIZATION_ACTIONS,
   ...TOOL_ACTIONS,
+  ...RUNTIME_ACTIONS,
 ]);
 
 const ACTION_SET = new Set(ALL_ACTIONS);
@@ -67,6 +84,11 @@ export const SYSTEM_GUARDED_ACTIONS = Object.freeze([
   'system.trust-root.change',
   'system.policy.activate',
   'system.tool-adapter.enable',
+  'system.runtime.adapter.register',
+  'system.runtime.adapter.enable',
+  'system.runtime.adapter.disable',
+  'system.runtime.adapter.replace',
+  'system.runtime.policy.modify',
 ]);
 
 const SYSTEM_GUARDED_SET = new Set(SYSTEM_GUARDED_ACTIONS);
@@ -97,12 +119,14 @@ export function actionDomain(action) {
   if (action.startsWith('organization.')) return 'organization';
   if (action.startsWith('authorization.')) return 'authorization';
   if (action.startsWith('tool.')) return 'tool';
+  if (action.startsWith('runtime.')) return 'runtime';
   if (action.startsWith('system.')) return 'system';
   return null;
 }
 
 export const ACTION_GROUPS = Object.freeze({
   organization: ORGANIZATION_ACTIONS,
+  runtime: RUNTIME_ACTIONS,
   authorization: AUTHORIZATION_ACTIONS,
   tool: TOOL_ACTIONS,
   system: SYSTEM_GUARDED_ACTIONS,
