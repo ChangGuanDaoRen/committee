@@ -10,7 +10,7 @@
 
 import { authError, AUTH_ERROR } from './errors.mjs';
 
-export const ACTION_CATALOG_VERSION = 'poc-04-action-catalog-v1';
+export const ACTION_CATALOG_VERSION = 'poc-05-action-catalog-v1';
 
 /** 组织管理动作。 */
 const ORGANIZATION_ACTIONS = Object.freeze([
@@ -31,6 +31,38 @@ const AUTHORIZATION_ACTIONS = Object.freeze([
   'authorization.mandate.revoke',
   'authorization.delegation.create',
   'authorization.delegation.revoke',
+]);
+
+/**
+ * 治理动作（POC-05）。
+ *
+ * 会议、提案、表决、决议、纪要都是组织事实，权限同样来自 Mandate，
+ * 不来自职务名称（主席/秘书/委员长都不自动获得任何治理权）。
+ */
+const GOVERNANCE_ACTIONS = Object.freeze([
+  'governance.meeting.create',
+  'governance.meeting.open',
+  'governance.meeting.attendance.record',
+  'governance.meeting.close',
+  'governance.meeting.cancel',
+  'governance.meeting.read',
+
+  'governance.proposal.submit',
+  'governance.proposal.amend',
+  'governance.proposal.withdraw',
+  'governance.proposal.defer',
+  'governance.proposal.read',
+
+  'governance.vote.open',
+  'governance.vote.cast',
+  'governance.vote.close',
+  'governance.vote.read',
+
+  'governance.decision.read',
+
+  'governance.minutes.draft',
+  'governance.minutes.approve',
+  'governance.minutes.read',
 ]);
 
 /**
@@ -61,6 +93,7 @@ export const ALL_ACTIONS = Object.freeze([
   ...AUTHORIZATION_ACTIONS,
   ...TOOL_ACTIONS,
   ...RUNTIME_ACTIONS,
+  ...GOVERNANCE_ACTIONS,
 ]);
 
 const ACTION_SET = new Set(ALL_ACTIONS);
@@ -120,6 +153,7 @@ export function actionDomain(action) {
   if (action.startsWith('authorization.')) return 'authorization';
   if (action.startsWith('tool.')) return 'tool';
   if (action.startsWith('runtime.')) return 'runtime';
+  if (action.startsWith('governance.')) return 'governance';
   if (action.startsWith('system.')) return 'system';
   return null;
 }
@@ -127,6 +161,7 @@ export function actionDomain(action) {
 export const ACTION_GROUPS = Object.freeze({
   organization: ORGANIZATION_ACTIONS,
   runtime: RUNTIME_ACTIONS,
+  governance: GOVERNANCE_ACTIONS,
   authorization: AUTHORIZATION_ACTIONS,
   tool: TOOL_ACTIONS,
   system: SYSTEM_GUARDED_ACTIONS,

@@ -536,12 +536,13 @@ export function applyEventToDb(db, event) {
            (mandate_id, issuer_principal_id, grantee_principal_id, committee_id, membership_id,
             basis_role_assignment_id, actions_json, tool_ids_json, resource_scope_json, constraints_json,
             valid_from, expires_at, delegable, max_delegation_depth, parent_mandate_id, delegation_id,
-            policy_version, status, issued_at, revoked_at, request_fingerprint)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            policy_version, status, issued_at, revoked_at, request_fingerprint, basis_decision_id)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         r.mandate_id, r.issuer_principal_id, r.grantee_principal_id, r.committee_id, r.membership_id,
         r.basis_role_assignment_id, r.actions_json, r.tool_ids_json, r.resource_scope_json, r.constraints_json,
         r.valid_from, r.expires_at, r.delegable, r.max_delegation_depth, r.parent_mandate_id, r.delegation_id,
         r.policy_version, r.status, r.issued_at, r.revoked_at, r.request_fingerprint,
+        r.basis_decision_id ?? null,
       );
     }
   }

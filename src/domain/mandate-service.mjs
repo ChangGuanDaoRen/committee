@@ -82,6 +82,7 @@ export function createAuthorizationService(store, { idFactory = makeId, now = ()
       maxDelegationDepth = 0,
       parentMandateId = null,
       delegationId = null,
+      basisDecisionId = null,
       mandateId = idFactory('mnd'),
       actorRef,
       maxTtlMs = MAX_MANDATE_TTL_MS,
@@ -108,6 +109,7 @@ export function createAuthorizationService(store, { idFactory = makeId, now = ()
       basisRoleAssignmentId, actions, toolIds, resourceScope, constraints,
       validFrom, expiresAt, delegable, maxDelegationDepth,
       parentMandateId, delegationId, policyVersion: ACTION_CATALOG_VERSION,
+      basisDecisionId,
     });
 
     assertMandateFields(payload, { maxTtlMs, now: now() });
@@ -168,6 +170,18 @@ export function createAuthorizationService(store, { idFactory = makeId, now = ()
     }
     if (snap.mandates.some((m) => m.mandate_id === payload.mandateId)) {
       throw authError(AUTH_ERROR.MANDATE_INVALID_FIELDS, `Mandate ID 已存在：${payload.mandateId}`);
+    }
+    // POC-05：一个 Decision 最多对应一个 Mandate（即使该 Mandate 后来被撤销，
+    // 也不能再用同一 Decision 重新签发；重新授权需要新的正式决策过程）。
+    if (payload.basisDecisionId) {
+      const existing = snap.mandates.find((m) => m.basis_decision_id === payload.basisDecisionId);
+      if (existing) {
+        throw authError(
+          AUTH_ERROR.MANDATE_INVALID_FIELDS,
+          `决议 ${payload.basisDecisionId} 已用于签发 Mandate ${existing.mandate_id}，不能重复使用`,
+          { basisDecisionId: payload.basisDecisionId, mandateId: existing.mandate_id },
+        );
+      }
     }
 
     const result = store.appendEvents([{

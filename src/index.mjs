@@ -33,6 +33,9 @@ import { TOOL_REGISTRY_VERSION } from './gateway/tool-registry.mjs';
 import { openRunStore } from './runtime/run-store.mjs';
 import { createAdapterRegistry } from './runtime/adapter-registry.mjs';
 import { createRuntimeService } from './runtime/runtime-service.mjs';
+import { createGovernanceService } from './governance/governance-service.mjs';
+import { createGovernancePolicyGate } from './authorization/governance-policy-gate.mjs';
+import { createTestGovernanceRuleRegistry, createGovernanceRuleRegistry } from './governance/policy/governance-rule-registry.mjs';
 import { createFakeRuntimeAdapter } from './runtime/adapters/fake-runtime-adapter.mjs';
 import { createMyAgentRuntimeAdapter } from './runtime/adapters/my-agent/my-agent-adapter.mjs';
 import fs from 'node:fs';
@@ -206,6 +209,307 @@ export function openCommittee({
     }
   }
 
+  // ---- Governance（POC-05）----
+  // 规则注册表：test_only 预装候选规则；生产模式不装任何规则（无可用治理制度）
+  const ruleRegistry = mode === MODES.TEST_ONLY
+    ? createTestGovernanceRuleRegistry()
+    : createGovernanceRuleRegistry({ allowActive: false });
+
+  const governanceService = createGovernanceService({ store, ruleRegistry, now });
+  const governanceGate = createGovernancePolicyGate({
+    store,
+    assertContext: boundAssertContext,
+    now,
+  });
+
+  /** 从快照读取对象（找不到抛稳定错误码）。用于在授权前确定 committeeId。 */
+  function governanceServiceReadMeeting(meetingId) {
+    const m = store.readSnapshot().meetings.find((x) => x.meeting_id === meetingId);
+    if (!m) throw govErrorForMissing('MEETING_NOT_FOUND', `会议不存在：${meetingId}`);
+    return m;
+  }
+  function governanceServiceReadProposal(proposalId) {
+    const p = store.readSnapshot().proposals.find((x) => x.proposal_id === proposalId);
+    if (!p) throw govErrorForMissing('PROPOSAL_NOT_FOUND', `提案不存在：${proposalId}`);
+    return p;
+  }
+  function governanceServiceReadVote(voteId) {
+    const v = store.readSnapshot().votes.find((x) => x.vote_id === voteId);
+    if (!v) throw govErrorForMissing('VOTE_NOT_FOUND', `表决不存在：${voteId}`);
+    return v;
+  }
+
+  /** 治理域稳定错误。 */
+  function govErrorForMissing(kind, message) {
+    return new AuthError(
+      AUTH_ERROR.POLICY_DENIED,
+      message,
+      { kind },
+    );
+  }
+
+  /** 递归冻结查询结果，防止调用方改到内部对象。 */
+  function deepFreeze(value) {
+    if (value === null || typeof value !== 'object') return value;
+    if (Object.isFrozen(value)) return value;
+    for (const key of Object.keys(value)) deepFreeze(value[key]);
+    return Object.freeze(value);
+  }
+
+  /**
+   * 治理公开 API。
+   *
+   * 每条写命令都先过 Governance Policy Gate（身份 + 组织授权 + Committee Scope），
+   * 再交给领域服务。查询同样要求 read 授权。
+   */
+  const governance = Object.freeze({
+    // ---- Meeting ----
+    scheduleMeeting: (actorContext, input = {}) => {
+      const committeeId = input.committeeId;
+      governanceGate.authorize({
+        actorContext, action: 'governance.meeting.create', committeeId,
+      });
+      return governanceService.scheduleMeeting({
+        actorContext, committeeId,
+        title: input.title, description: input.description ?? '',
+        scheduledAt: input.scheduledAt ?? null,
+        ruleSetId: input.ruleSetId, ruleSetVersion: input.ruleSetVersion,
+        ruleSetFingerprint: input.ruleSetFingerprint,
+      });
+    },
+    openMeeting: (actorContext, input = {}) => {
+      const meeting = governanceServiceReadMeeting(input.meetingId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.meeting.open', committeeId: meeting.committee_id,
+      });
+      return governanceService.openMeeting({ actorContext, meetingId: input.meetingId });
+    },
+    recordAttendance: (actorContext, input = {}) => {
+      const meeting = governanceServiceReadMeeting(input.meetingId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.meeting.attendance.record', committeeId: meeting.committee_id,
+      });
+      return governanceService.recordAttendance({
+        actorContext, meetingId: input.meetingId, membershipId: input.membershipId,
+      });
+    },
+    closeMeeting: (actorContext, input = {}) => {
+      const meeting = governanceServiceReadMeeting(input.meetingId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.meeting.close', committeeId: meeting.committee_id,
+      });
+      return governanceService.closeMeeting({
+        actorContext, meetingId: input.meetingId, reason: input.reason ?? null,
+      });
+    },
+    cancelMeeting: (actorContext, input = {}) => {
+      const meeting = governanceServiceReadMeeting(input.meetingId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.meeting.cancel', committeeId: meeting.committee_id,
+      });
+      return governanceService.cancelMeeting({
+        actorContext, meetingId: input.meetingId, reason: input.reason ?? null,
+      });
+    },
+
+    // ---- Proposal ----
+    submitProposal: (actorContext, input = {}) => {
+      const meeting = governanceServiceReadMeeting(input.meetingId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.proposal.submit', committeeId: meeting.committee_id,
+      });
+      return governanceService.submitProposal({
+        actorContext, meetingId: input.meetingId,
+        title: input.title, description: input.description ?? '',
+        proposalType: input.proposalType ?? 'general',
+        mandateIntent: input.mandateIntent ?? null,
+      });
+    },
+    amendProposal: (actorContext, input = {}) => {
+      const proposal = governanceServiceReadProposal(input.proposalId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.proposal.amend', committeeId: proposal.committee_id,
+      });
+      return governanceService.amendProposal({
+        actorContext, proposalId: input.proposalId,
+        expectedRevision: input.expectedRevision,
+        title: input.title, description: input.description ?? '',
+        mandateIntent: input.mandateIntent ?? null,
+      });
+    },
+    withdrawProposal: (actorContext, input = {}) => {
+      const proposal = governanceServiceReadProposal(input.proposalId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.proposal.withdraw', committeeId: proposal.committee_id,
+      });
+      return governanceService.withdrawProposal({
+        actorContext, proposalId: input.proposalId, reason: input.reason ?? null,
+      });
+    },
+    deferProposal: (actorContext, input = {}) => {
+      const proposal = governanceServiceReadProposal(input.proposalId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.proposal.defer', committeeId: proposal.committee_id,
+      });
+      return governanceService.deferProposal({
+        actorContext, proposalId: input.proposalId, reason: input.reason ?? null,
+      });
+    },
+
+    // ---- Vote ----
+    openVote: (actorContext, input = {}) => {
+      const proposal = governanceServiceReadProposal(input.proposalId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.vote.open', committeeId: proposal.committee_id,
+      });
+      return governanceService.openVote({ actorContext, proposalId: input.proposalId });
+    },
+    castVote: (actorContext, input = {}) => {
+      const vote = governanceServiceReadVote(input.voteId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.vote.cast', committeeId: vote.committee_id,
+      });
+      return governanceService.castVote({
+        actorContext, voteId: input.voteId, choice: input.choice,
+      });
+    },
+    closeVote: (actorContext, input = {}) => {
+      const vote = governanceServiceReadVote(input.voteId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.vote.close', committeeId: vote.committee_id,
+      });
+      return governanceService.closeVote({ actorContext, voteId: input.voteId });
+    },
+
+    // ---- Minutes ----
+    draftMinutes: (actorContext, input = {}) => {
+      const meeting = governanceServiceReadMeeting(input.meetingId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.minutes.draft', committeeId: meeting.committee_id,
+      });
+      return governanceService.draftMinutes({
+        actorContext, meetingId: input.meetingId, content: input.content,
+        referencedEventIds: input.referencedEventIds ?? [],
+        decisionIds: input.decisionIds ?? [],
+        supersedesMinutesId: input.supersedesMinutesId ?? null,
+      });
+    },
+    approveMinutes: (actorContext, input = {}) => {
+      const minutes = store.readSnapshot().minutes.find((m) => m.minutes_id === input.minutesId);
+      if (!minutes) {
+        throw authError(AUTH_ERROR.POLICY_DENIED, `纪要不存在：${input.minutesId}`);
+      }
+      const meeting = governanceServiceReadMeeting(minutes.meeting_id);
+      governanceGate.authorize({
+        actorContext, action: 'governance.minutes.approve', committeeId: meeting.committee_id,
+      });
+      return governanceService.approveMinutes({ actorContext, minutesId: input.minutesId });
+    },
+
+    // ---- 查询（同样要求 read 授权）----
+    getMeeting: (actorContext, meetingId) => {
+      const meeting = governanceServiceReadMeeting(meetingId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.meeting.read', committeeId: meeting.committee_id,
+      });
+      return deepFreeze({ ...meeting });
+    },
+    listMeetings: (actorContext, filter = {}) => {
+      if (!filter.committeeId) {
+        throw authError(AUTH_ERROR.POLICY_DENIED, 'listMeetings 必须指定 committeeId');
+      }
+      governanceGate.authorize({
+        actorContext, action: 'governance.meeting.read', committeeId: filter.committeeId,
+      });
+      const snap = store.readSnapshot();
+      return snap.meetings
+        .filter((m) => m.committee_id === filter.committeeId)
+        .map((m) => deepFreeze({ ...m }));
+    },
+    getProposal: (actorContext, proposalId) => {
+      const proposal = governanceServiceReadProposal(proposalId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.proposal.read', committeeId: proposal.committee_id,
+      });
+      return deepFreeze({ ...proposal });
+    },
+    listProposals: (actorContext, filter = {}) => {
+      if (!filter.meetingId) {
+        throw authError(AUTH_ERROR.POLICY_DENIED, 'listProposals 必须指定 meetingId');
+      }
+      const meeting = governanceServiceReadMeeting(filter.meetingId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.proposal.read', committeeId: meeting.committee_id,
+      });
+      const snap = store.readSnapshot();
+      return snap.proposals
+        .filter((p) => p.meeting_id === filter.meetingId)
+        .map((p) => deepFreeze({ ...p }));
+    },
+    getVote: (actorContext, voteId) => {
+      const vote = governanceServiceReadVote(voteId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.vote.read', committeeId: vote.committee_id,
+      });
+      return deepFreeze({ ...vote });
+    },
+    listVotes: (actorContext, filter = {}) => {
+      if (!filter.proposalId) {
+        throw authError(AUTH_ERROR.POLICY_DENIED, 'listVotes 必须指定 proposalId');
+      }
+      const proposal = governanceServiceReadProposal(filter.proposalId);
+      governanceGate.authorize({
+        actorContext, action: 'governance.vote.read', committeeId: proposal.committee_id,
+      });
+      const snap = store.readSnapshot();
+      return snap.votes
+        .filter((v) => v.proposal_id === filter.proposalId)
+        .map((v) => deepFreeze({ ...v }));
+    },
+    getDecision: (actorContext, decisionId) => {
+      const snap = store.readSnapshot();
+      const decision = snap.decisions.find((d) => d.decision_id === decisionId);
+      if (!decision) {
+        throw govErrorForMissing('DECISION_NOT_FOUND', `决议不存在：${decisionId}`);
+      }
+      governanceGate.authorize({
+        actorContext, action: 'governance.decision.read', committeeId: decision.committee_id,
+      });
+      return deepFreeze({ ...decision });
+    },
+    getMinutes: (actorContext, minutesId) => {
+      const snap = store.readSnapshot();
+      const minutes = snap.minutes.find((m) => m.minutes_id === minutesId);
+      if (!minutes) {
+        throw govErrorForMissing('MINUTES_NOT_FOUND', `纪要不存在：${minutesId}`);
+      }
+      const meeting = governanceServiceReadMeeting(minutes.meeting_id);
+      governanceGate.authorize({
+        actorContext, action: 'governance.minutes.read', committeeId: meeting.committee_id,
+      });
+      return deepFreeze({ ...minutes });
+    },
+
+    // ---- Decision → Mandate 依据校验（只校验，不签发）----
+    assertDecisionBasis: (actorContext, input = {}) => {
+      const snap = store.readSnapshot();
+      const decision = snap.decisions.find((d) => d.decision_id === input.decisionId);
+      if (!decision) {
+        throw govErrorForMissing('DECISION_NOT_FOUND', `决议不存在：${input.decisionId}`);
+      }
+      governanceGate.authorize({
+        actorContext, action: 'governance.decision.read', committeeId: decision.committee_id,
+      });
+      return governanceService.assertDecisionBasis({
+        decisionId: input.decisionId,
+        mandateCandidate: input.mandateCandidate,
+      });
+    },
+
+    // ---- 只读元信息 ----
+    listRuleSets: () => ruleRegistry.list(),
+  });
+
   const effectiveApprovalProvider = approvalProvider
     ?? (mode === MODES.TEST_ONLY
       ? createTestApprovalProvider({ service: approvals })
@@ -272,6 +576,7 @@ export function openCommittee({
       runDbSchemaVersion: RUN_DB_SCHEMA_VERSION,
       runEventSchemaVersion: RUN_EVENT_SCHEMA_VERSION,
       runtimePolicyVersion: RUNTIME_POLICY_VERSION,
+      governanceRuleCount: ruleRegistry.list().length,
     }),
     authenticator: effectiveAuthenticator,
     approvalProvider: effectiveApprovalProvider,
@@ -308,6 +613,7 @@ export function openCommittee({
         capabilities: r.manifest.capabilities,
       })),
     }),
+    governance,
     bootstrap,
     // journal / approvals 是运行期基础设施，只读能力通过 queries 暴露；
     // 不把可写对象直接交给调用方。
@@ -336,6 +642,10 @@ export function openCommittee({
       runStore,
       adapterRegistry,
       runtime,
+      governance,
+      governanceService,
+      governanceGate,
+      ruleRegistry,
       // ---- 测试专用钩子（生产代码不要调用）----
       expireApprovalForTests: (id) => approvals.__expireForTests(id),
       setPermitTtlForTests: (ms) => gateway.__setPermitTtlForTests(ms),

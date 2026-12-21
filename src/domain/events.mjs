@@ -328,6 +328,8 @@ export function validatePayload(eventType, payload, schemaVersion = EVENT_SCHEMA
         parentMandateId: requireNullableString(p.parentMandateId, 'parentMandateId'),
         delegationId: requireNullableString(p.delegationId, 'delegationId'),
         policyVersion: requireNonEmptyString(p.policyVersion, 'policyVersion'),
+        // POC-05：Decision → Mandate 依据关联（历史 Mandate 为 null）
+        basisDecisionId: requireNullableString(p.basisDecisionId, 'basisDecisionId'),
       };
 
     case 'MandateRevoked':

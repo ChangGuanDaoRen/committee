@@ -252,7 +252,9 @@ test('RT18：Run 记录 Organization Revision 与 Policy Version', async (t) => 
   const r = await c.runtime.startRun({ actorContext: ctx, runRequestId: 'req-1', adapterId: 'fake', text: 'hi' });
   const run = c.runtime.inspectRun({ actorContext: ctx, runId: r.runId });
   assert.ok(Number.isInteger(run.organizationRevision) && run.organizationRevision > 0);
-  assert.match(run.policyVersion, /poc-04/);
+  // 策略版本形如 poc-03-org-policy-v1@poc-NN-action-catalog-vN，
+  // 会随 action catalog 升级；这里只断言结构，不绑具体阶段号。
+  assert.match(run.policyVersion, /^poc-\d+-org-policy-v\d+@poc-\d+-action-catalog-v\d+$/);
   assert.equal(run.adapterVersion, '1.0.0');
 });
 
