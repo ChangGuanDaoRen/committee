@@ -63,6 +63,7 @@ import { collectSecurityPosture, scanApiBoundary } from './security/posture/dyna
 import { openDefaultKeyProvider } from './security/crypto/key-provider.mjs';
 import { openEncryptedContentStore } from './security/crypto/encrypted-content-store.mjs';
 import { buildSqliteEncryptionReport } from './security/posture/sqlite-encryption-assessment.mjs';
+import { runIntegrityAudit } from './backup/integrity-auditor.mjs';
 
 export const MODES = Object.freeze({
   PRODUCTION_LOCKED: 'production_locked',
@@ -1113,6 +1114,11 @@ export function openCommittee({
       ruleRegistry,
       knowledge,
       queryFacade,
+      authStore,
+      authFile: authDbFile,
+      integrityAudit: (opts = {}) => runIntegrityAudit({
+        store, runStore, journal, knowledgeStore, contentStore, authStore, ...opts,
+      }),
       knowledgeStore,
       knowledgeService,
       knowledgeGate,
