@@ -2,7 +2,7 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**POC-01 ~ POC-06 已实现；POC-07 安全边界加固（API Query Facade、Sandbox 合同、信封加密、Security Posture）已实现，等待验收。** Root 未初始化；正式治理规则未激活；未执行任何真实数据导入；本机无 Docker，生产 Runtime fail-closed。
+当前状态：**POC-01 ~ POC-07 已实现；POC-08 安全能力闭环（持久化 DPAPI 密钥、WebAuthn 认证、跨 Store 统一备份、迁移审批、治理生命周期、Security Center）已实现，等待验收。** Root 未注册；正式治理规则未激活；未执行任何真实数据导入；本机无 Docker，生产 Runtime fail-closed；SQLite 数据库本身未加密。
 
 ---
 
@@ -79,10 +79,14 @@ POC-05（已实现）
 POC-06（已实现）
   └─ 本地 Web 控制台（8 视图 / 22 API）、六类知识域（独立 knowledge.db +
      内容寻址 Blob）、旧项目只读盘点与 dry-run 迁移规划
-POC-07（已实现，待验收）
+POC-07（已完成）
   └─ Query Facade（Server 零 __internal、Membership 不等于读取授权）、
      Sandbox 合同与双 Provider（Test/Docker）、信封加密与 Key Provider、
      Security Posture 自检
+POC-08（已实现，待验收）
+  └─ DPAPI 持久化 KEK、WebAuthn/Passkey 认证与 Root Enrollment 流程、
+     13 项 Sandbox 隔离验证、跨 Store 统一备份 + HMAC、迁移审批绑定、
+     治理规则生命周期与激活门禁、Security Center
 ```
 
 完整路线见 [`docs/PROJECT-ROADMAP.md`](docs/PROJECT-ROADMAP.md)。
@@ -118,11 +122,12 @@ POC-07（已实现，待验收）
 | [`docs/security/poc-06-local-server-security.md`](docs/security/poc-06-local-server-security.md) | 本地 Server 安全边界 |
 | [`docs/security/poc-06-knowledge-access-control.md`](docs/security/poc-06-knowledge-access-control.md) | 知识访问控制 |
 | [`docs/poc/poc-07-security-hardening-and-production-foundation.md`](docs/poc/poc-07-security-hardening-and-production-foundation.md) | POC-07 实施报告 |
-| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-025） |
+| [`docs/poc/poc-08-operational-security-and-controlled-runtime.md`](docs/poc/poc-08-operational-security-and-controlled-runtime.md) | POC-08 实施报告 |
+| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-031） |
 
 ## 六、当前正在做什么
 
-POC-01 ~ POC-06 已完成。POC-07（安全边界加固）已实现，**等待你验收**。
+POC-01 ~ POC-07 已完成。POC-08（安全能力闭环）已实现，**等待你验收**。
 
 已能做的事：注册主体、建立多级委员会（含环检测）、授予与撤销成员资格、定义与任命职务、级联撤销、签发与撤销 Mandate、建立受限委派、通过双门禁执行模拟工具、精确指纹审批、执行审计与重建、启动受控 Run、运行真实 my-agent Worker、召开会议、登记出席、提交与修订提案、开启表决、确定性计票、生成决议、起草与批准纪要、从决议签发带溯源的授权、**通过浏览器操作本地控制台（8 视图）、管理六类知识空间（含版本与内容寻址 Blob）、对旧项目做只读 dry-run 盘点**。
 
@@ -190,8 +195,20 @@ npm run test:security
 # 只跑 Sandbox 测试（25 项）
 npm run test:sandbox
 
-# 只跑加密测试（22 项）
+# 只跑加密测试（38 项）
 npm run test:crypto
+
+# 只跑认证测试（33 项，真实 WebAuthn 验证）
+npm run test:auth
+
+# 只跑备份测试（24 项）
+npm run test:backup
+
+# 只跑平台测试（16 项，含 5 项真实 Windows DPAPI）
+npm run test:platform
+
+# 只跑 Docker 集成测试（15 项；本机无 Docker 时全部 skip）
+npm run test:docker
 
 # POC-01 演示：存储层写入→重建→备份→恢复
 npm run poc01
@@ -228,6 +245,24 @@ npm run security:status
 
 # Root 状态（NOT ENROLLED）
 npm run root:status
+
+# POC-08 演示：安全闭环 12 组
+npm run poc08
+
+# 动态安全状态（真实探测）
+npm run security:posture
+
+# Docker 隔离验证（无 Docker 时报告未执行）
+npm run docker:verify
+
+# 统一备份 / 校验 / 恢复 staging
+npm run backup:create -- --home <dir>
+npm run backup:verify -- --home <dir> --backup <dir>
+npm run restore:staging -- --home <dir> --backup <dir> --staging <dir>
+
+# Root Enrollment（**不会自动注册**）
+npm run root:enroll -- status
+npm run root:enroll -- begin --origin http://localhost:7801
 ```
 
 测试全部使用系统临时目录，不读取、不写入任何真实项目数据。
@@ -244,7 +279,8 @@ npm run root:status
 | POC-04 | Runtime Adapter 与 my-agent 受控接入 | 已实现 |
 | POC-05 | Meeting / Proposal / Vote / Decision / Minutes | 已实现 |
 | POC-06 | 本地控制台、知识档案、旧项目 dry-run 迁移 | 已实现 |
-| POC-07 | 安全边界加固、Sandbox、加密、Posture | 已实现，待验收 |
+| POC-07 | 安全边界加固、Sandbox、加密、Posture | 已完成 |
+| POC-08 | 持久化密钥、Passkey、统一备份、审批门禁、Security Center | 已实现，待验收 |
 
 每一阶段开始前都需要你确认，不自动推进。
 
@@ -258,9 +294,11 @@ npm run root:status
 - 不激活正式会议与表决制度：候选规则仅供 `test_only`，正式法定人数/通过门槛需用户批准。
 - 不执行真实数据导入：旧项目只做 metadata-only 只读盘点与 dry-run 计划。
 - 不提供 SQLite 全库加密：Blob 已加密，但数据库本身与元数据仍是明文，不能当密码仓库。
-- 不初始化真实 Root：`ROOT NOT ENROLLED`，需你亲自执行。
+- 不注册真实 Root：`ROOT NOT ENROLLED`，需你亲自执行 `npm run root:enroll`。
 - 不激活正式治理规则：`NO FORMAL GOVERNANCE RULE ACTIVATED`。
 - 生产 Runtime 在无 OS 级隔离时 fail-closed（本机无 Docker）。
+- 不执行真实数据导入：`PRODUCTION IMPORT LOCKED`。
+- 不自动安装 Docker、不自动拉取镜像、不修改系统安全配置。
 - 不接模型、不接 MCP、不接 Agent Runtime。
 - 不做前端管理面板。
 - 不迁移 `C:\central` 与 `C:\tools\my-agent` 的任何真实数据。

@@ -26,7 +26,8 @@
 | POC-04 | Runtime Adapter 与 my-agent 受控接入 | **已完成** |
 | POC-05 | 治理内核：Meeting / Proposal / Vote / Decision / Minutes | **已完成** |
 | POC-06 | 本地控制台、知识档案与旧项目 dry-run 迁移 | **已完成** |
-| POC-07 | 安全边界加固、Sandbox、加密、Posture | **已实现，待验收** |
+| POC-07 | 安全边界加固、Sandbox、加密、Posture | **已完成** |
+| POC-08 | 持久化密钥、Passkey、统一备份、审批门禁、Security Center | **已实现，待验收** |
 
 ## 三、逐阶段说明
 
@@ -266,7 +267,7 @@ Runtime 75 + 治理 73 + 知识 29 + 迁移 24 + Server 24 + UI 17）。
 **本阶段不做**：真实 Root、正式制度激活、真实数据导入、知识库加密、
 TLS、Worker OS 沙箱、真实模型与真实工具。
 
-### POC-07 —— 已实现，待验收
+### POC-07 —— 已完成
 
 目标：把 Committee 从「具备完整组织功能的本地原型」推进为
 「具备可验证安全边界的单机系统」。
@@ -291,16 +292,45 @@ Governance 激活门禁、统一备份管理器、Security Center UI。
 这些依赖真实 Root 初始化或跨 Store 一致性设计，在 Root 未初始化、
 Docker 不可用的前提下强行实现会产出无法验证的代码。
 
-### POC-08 —— 待批准
+### POC-08 —— 已实现，待验收
 
-候选范围（依 POC-07 真实结果制定）：
+目标：把 Committee 从「具备可验证安全边界的单机系统」推进为
+「具有持久化身份、可验证隔离、可靠密钥、统一备份与安全状态控制台」。
 
-- Passkey / WebAuthn Root 认证（需你决定凭据形态并亲自 Enrollment）。
-- Migration Manifest 不可变审批与 Test-only Import Executor。
-- Governance Rule 生命周期与激活门禁（需你批准正式制度）。
-- 跨 Store 一致性快照的统一备份与恢复。
-- Security Center UI。
-- SQLCipher 可行性评估（不强行引入）。
+已实现：
+
+- **P0 缺陷修复**：DPAPI 持久化 KEK（跨重启可恢复）、13 项 Sandbox 隔离验证、
+  Security Posture 改为动态探测。
+- **P1 可信身份**：WebAuthn/Passkey（`@simplewebauthn/server@14.2.1`）、
+  完整 Root Enrollment Ceremony、独立 Auth Store、会话双过期与撤销。
+- **P2 数据保护**：Blob 加密闭环、SQLite 加密评估（实测确认明文，
+  结论 `sqlite_encryption_unavailable`）。
+- **P3 统一备份**：5 个 Store + Blob + Artifact、quiesce 一致性、
+  HMAC 签名 Manifest、Restore Staging。
+- **P4 迁移审批**：不可变 Manifest、指纹绑定、审批失效检测、
+  Production Executor 永久锁定。
+- **P5 治理门禁**：完整生命周期、7 项激活门禁、**不代填制度参数**。
+- **P6 Sandbox**：13 项判据、固定 digest、禁止自动拉取。
+- **P7 Security Center**：8 视图 + Security Center、5 个新 API。
+- **P8 验收**：862 项测试（847 pass / 15 skip）、8 组演示。
+
+本机实测：`security_ready_for_review`、`ROOT NOT ENROLLED`、
+`NO FORMAL GOVERNANCE RULE ACTIVATED`、`PRODUCTION IMPORT LOCKED`、
+`DOCKER_INTEGRATION_NOT_RUN`、`sqlite_encryption_unavailable`。
+
+**未交付**（如实）：Apply Restore 自动执行、真实 Docker 验证、
+Worker 容器化、凭据丢失恢复路径、TLS。
+
+### POC-09 —— 待批准
+
+候选范围（依 POC-08 真实结果制定）：
+
+- Worker 容器化（把独立进程真正放进容器，才能验证 Worker 级隔离）。
+- 凭据丢失恢复路径（需你设计并批准）。
+- Apply Restore 的安全执行器（目录切换 + 回滚）。
+- 跨 Store 引用完整性校验。
+- TLS 与 Secure Cookie。
+- 多用户 / 角色区分。
 
 ## 四、必须由你决定的事项
 
