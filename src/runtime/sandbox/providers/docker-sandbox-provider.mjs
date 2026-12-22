@@ -1,48 +1,56 @@
-// Docker Sandbox Provider（POC-07）。
+// Docker Sandbox Provider（POC-08 重写）。
 //
-// 真实 OS 级隔离：Linux Container 命名空间。
+// 与 POC-07 的差异：
+//   1. 镜像必须固定 digest，拒绝可变标签（alpine:3 这类不算安全依据）
+//   2. 禁止自动拉取（所有 docker 命令带 --pull=never 或先 inspect 确认本地存在）
+//   3. verifyIsolation 用 sandbox-verifier 的 13 项判据，探测失败记 unknown
+//   4. 每项检查都能区分「属性成立」与「探测本身失败」
 //
-// 本机当前**没有 Docker**，因此这个 Provider 的 `inspectHost()` 会返回
-// unavailable，所有 start 操作 fail-closed。绝不假装可用。
-//
-// 安全配置（由 sandbox-policy.buildDockerArgs 生成）：
-//   --network none / --read-only / --cap-drop ALL / --security-opt no-new-privileges
-//   --pids-limit / --memory / --cpus / --user 1000:1000 / --tmpfs /tmp:rw,noexec,nosuid
+// 本机无 Docker，因此所有真实容器操作都会 fail-closed 返回
+// PROVIDER_UNAVAILABLE，不会假装可用。
 
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { sandboxError, SANDBOX_ERROR } from '../sandbox-errors.mjs';
-import { validateSandboxRequest, buildDockerArgs } from '../sandbox-policy.mjs';
+import { validateSandboxRequest, buildDockerArgs, DEFAULT_RESOURCE_LIMITS } from '../sandbox-policy.mjs';
+import {
+  CHECK_RESULT, VERIFICATION_ITEMS,
+  NETWORK_PROBE_SCRIPT, READONLY_PROBE_SCRIPT, USER_PROBE_SCRIPT,
+  CAP_PROBE_SCRIPT, NNP_PROBE_SCRIPT, MEMORY_PROBE_SCRIPT, CPU_PROBE_SCRIPT,
+  PID_PROBE_SCRIPT, DOCKER_SOCKET_PROBE_SCRIPT, HOST_FS_PROBE_SCRIPT,
+  parseNetworkProbe, parseReadonlyProbe, parseUserProbe, parseCapProbe,
+  parseNnpProbe, parseMemoryProbe, parseCpuProbe, parsePidProbe,
+  parseDockerSocketProbe, parseHostFsProbe, summarizeVerification,
+  assertPinnedImageDigest,
+} from '../sandbox-verifier.mjs';
 
 const execFileAsync = promisify(execFile);
 
 export const DOCKER_SANDBOX_PROVIDER_ID = 'docker-sandbox';
 
-/** Docker 命令超时。 */
 const DOCKER_TIMEOUT_MS = 15000;
+const PROBE_TIMEOUT_MS = 45000;
 
 /**
  * 创建 Docker Sandbox Provider。
  *
  * @param {object} [options]
- * @param {string} [options.dockerPath='docker'] docker 可执行文件
- * @param {function} [options.exec] 可注入的执行函数（测试用）
+ * @param {string} [options.dockerPath='docker']
+ * @param {function} [options.exec] 注入执行函数（测试用）
+ * @param {string} [options.image] 固定 digest 的镜像（必需）
  */
 export function createDockerSandboxProvider({
   dockerPath = 'docker', exec = execFileAsync, now = () => Date.now(),
+  image = null,
 } = {}) {
   const sandboxes = new Map();
 
-  /** 执行 docker 命令（不经过 shell，避免注入）。 */
+  /** 执行 docker 命令：argv 数组，不经 shell。 */
   async function docker(args, { timeout = DOCKER_TIMEOUT_MS } = {}) {
     try {
       const { stdout, stderr } = await exec(dockerPath, args, {
-        timeout,
-        // 不经过 shell
-        shell: false,
-        windowsHide: true,
-        maxBuffer: 4 * 1024 * 1024,
+        timeout, shell: false, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
       });
       return { ok: true, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') };
     } catch (error) {
@@ -56,6 +64,28 @@ export function createDockerSandboxProvider({
     }
   }
 
+  /** 在一次性容器里跑探测脚本，返回 stdout。绝不使用 --pull。 */
+  async function runProbe(script, { image: probeImage, extraArgs = [] }) {
+    const result = await docker([
+      'run', '--rm',
+      '--pull=never',
+      '--network', 'none',
+      ...extraArgs,
+      probeImage,
+      'sh', '-c', script,
+    ], { timeout: PROBE_TIMEOUT_MS });
+    if (!result.ok) {
+      return { ok: false, stdout: '', stderr: result.stderr || result.message };
+    }
+    return { ok: true, stdout: result.stdout, stderr: result.stderr };
+  }
+
+  /** 确认镜像在本地存在（不做拉取）。 */
+  async function imageExistsLocally(img) {
+    const inspect = await docker(['image', 'inspect', img, '--format', '{{.Id}}']);
+    return inspect.ok;
+  }
+
   return {
     providerId: DOCKER_SANDBOX_PROVIDER_ID,
     testOnly: false,
@@ -63,8 +93,7 @@ export function createDockerSandboxProvider({
     describeCapabilities() {
       return {
         providerId: DOCKER_SANDBOX_PROVIDER_ID,
-        providerVersion: '1.0.0',
-        // 声明 os-container；但必须由 verifyIsolation() 运行时确认
+        providerVersion: '2.0.0',
         isolationLevel: 'os-container',
         osIsolated: true,
         testOnly: false,
@@ -73,10 +102,12 @@ export function createDockerSandboxProvider({
         supportsCapDrop: true,
         supportsResourceLimits: true,
         supportsMounts: true,
+        requiresPinnedImage: true,
+        allowsAutoPull: false,
       };
     },
 
-    /** 探测宿主环境。Docker 不可用时如实报告。 */
+    /** 探测宿主环境。 */
     async inspectHost() {
       const version = await docker(['version', '--format', '{{.Server.Version}}']);
       if (!version.ok) {
@@ -84,31 +115,35 @@ export function createDockerSandboxProvider({
           available: false,
           engine: 'docker',
           reason: 'Docker Engine 不可用',
-          // 不泄漏完整命令输出，只给错误类别
           errorKind: version.code === 'ENOENT' ? 'not_installed' : 'unreachable',
         };
       }
-      return {
-        available: true,
-        engine: 'docker',
-        engineVersion: version.stdout.trim(),
-      };
+      return { available: true, engine: 'docker', engineVersion: version.stdout.trim() };
     },
 
-    async validateImage({ image }) {
-      if (typeof image !== 'string' || image === '') {
-        throw sandboxError(SANDBOX_ERROR.IMAGE_MISSING, '必须提供 image');
-      }
-      const inspect = await docker(['image', 'inspect', image, '--format', '{{index .RepoDigests 0}}']);
-      if (!inspect.ok) {
+    /**
+     * 校验镜像：必须固定 digest，且本地必须已存在。
+     *
+     * 不满足时抛 IMAGE_MISSING / IMAGE_DIGEST_MISMATCH / IMAGE_NOT_AVAILABLE。
+     */
+    async validateImage({ image: img } = {}) {
+      const pinned = assertPinnedImageDigest(img ?? image);
+      const host = await this.inspectHost();
+      if (!host.available) {
         throw sandboxError(
-          SANDBOX_ERROR.IMAGE_MISSING,
-          `镜像不可用或未拉取：${image}`,
-          { image },
+          SANDBOX_ERROR.PROVIDER_UNAVAILABLE,
+          `Docker 不可用：${host.reason}`,
+          { errorKind: host.errorKind },
         );
       }
-      const digest = inspect.stdout.trim();
-      return { ok: true, image, digest };
+      if (!(await imageExistsLocally(pinned.image))) {
+        throw sandboxError(
+          SANDBOX_ERROR.IMAGE_NOT_AVAILABLE,
+          `镜像不在本地，且本系统不会自动拉取：${pinned.image.slice(0, 80)}`,
+          { image: pinned.image.slice(0, 120) },
+        );
+      }
+      return { ok: true, image: pinned.image, digest: pinned.digest };
     },
 
     async prepareSandbox(request) {
@@ -121,15 +156,14 @@ export function createDockerSandboxProvider({
           { errorKind: host.errorKind },
         );
       }
+      const img = request.image ?? image;
+      const pinned = assertPinnedImageDigest(img);
       const sandboxId = `dsb-${crypto.randomBytes(8).toString('hex')}`;
       sandboxes.set(sandboxId, {
-        sandboxId,
-        request,
-        status: 'prepared',
-        containerId: null,
-        createdAt: now(),
+        sandboxId, request: { ...request, image: pinned.image },
+        status: 'prepared', containerId: null, createdAt: now(),
       });
-      return { sandboxId, status: 'prepared' };
+      return { sandboxId, status: 'prepared', image: pinned.image };
     },
 
     async startSandbox({ sandboxId }) {
@@ -139,17 +173,17 @@ export function createDockerSandboxProvider({
       const args = buildDockerArgs({
         image: s.request.image,
         mounts: s.request.mounts ?? [],
-        limits: s.request.resourceLimits ?? {},
+        limits: s.request.resourceLimits ?? DEFAULT_RESOURCE_LIMITS,
         command: s.request.command ?? [],
         env: s.request.env ?? [],
       });
-      // 加 --detach 拿到容器 ID
-      const runArgs = [...args.slice(0, 1), '-d', ...args.slice(1)];
+      // 禁止自动拉取；detach 拿容器 ID
+      const runArgs = ['run', '--pull=never', '-d', ...args.slice(1)];
       const result = await docker(runArgs);
       if (!result.ok) {
         throw sandboxError(
           SANDBOX_ERROR.START_FAILED,
-          `容器启动失败：${result.stderr.slice(0, 200) || result.message}`,
+          `容器启动失败：${(result.stderr || result.message).slice(0, 200)}`,
         );
       }
       s.containerId = result.stdout.trim();
@@ -169,12 +203,7 @@ export function createDockerSandboxProvider({
     async inspectSandbox({ sandboxId }) {
       const s = sandboxes.get(sandboxId);
       if (!s) throw sandboxError(SANDBOX_ERROR.SANDBOX_NOT_FOUND, `Sandbox 不存在：${sandboxId}`);
-      return {
-        sandboxId,
-        status: s.status,
-        containerId: s.containerId,
-        createdAt: s.createdAt,
-      };
+      return { sandboxId, status: s.status, containerId: s.containerId, createdAt: s.createdAt };
     },
 
     async destroySandbox({ sandboxId }) {
@@ -186,53 +215,169 @@ export function createDockerSandboxProvider({
     },
 
     /**
-     * 运行时验证隔离。
+     * 运行时验证隔离：13 项判据。
      *
-     * 不看自报字符串：实际启动一个探测容器，检查
-     * 网络、只读根、非 root 用户、capability 是否生效。
+     * 任何探测失败都记 unknown，绝不记 ok。
      */
-    async verifyIsolation() {
+    async verifyIsolation({ image: img = null } = {}) {
       const host = await this.inspectHost();
+      const checks = {};
+
       if (!host.available) {
         return {
+          verified: false,
           osIsolated: false,
           isolationLevel: 'none',
-          verified: false,
-          reason: 'Docker 不可用，无法验证隔离',
           checks: {},
+          counts: { ok: 0, fail: 0, unknown: VERIFICATION_ITEMS.length, skipped: 0 },
+          verdict: `Docker 不可用（${host.errorKind ?? 'unknown'}），无法验证隔离`,
+          engineAvailable: false,
         };
       }
 
-      const checks = {};
+      checks.engine = { result: CHECK_RESULT.OK, detail: `Docker ${host.engineVersion}` };
 
-      // 1) 网络隔离：容器内应无法解析外部域名
-      const netTest = await docker([
-        'run', '--rm', '--network', 'none', host.engineVersion ? 'alpine:3' : 'alpine:3',
-        'sh', '-c', 'ping -c1 -W1 8.8.8.8 2>&1 || echo NO_NETWORK',
-      ], { timeout: 30000 });
-      checks.networkIsolated = netTest.ok && /NO_NETWORK|Network is unreachable|not found/.test(netTest.stdout);
+      // ---- 镜像身份 ----
+      let probeImage = null;
+      try {
+        const candidate = img ?? image;
+        if (!candidate) {
+          checks.imageIdentity = {
+            result: CHECK_RESULT.UNKNOWN,
+            detail: '未提供固定 digest 镜像（IMAGE_NOT_AVAILABLE）',
+          };
+        } else {
+          const pinned = assertPinnedImageDigest(candidate);
+          if (await imageExistsLocally(pinned.image)) {
+            checks.imageIdentity = {
+              result: CHECK_RESULT.OK, detail: `固定 digest 且本地存在：${pinned.digest.slice(0, 20)}…`,
+            };
+            probeImage = pinned.image;
+          } else {
+            checks.imageIdentity = {
+              result: CHECK_RESULT.UNKNOWN,
+              detail: 'IMAGE_NOT_AVAILABLE：镜像不在本地，且不会自动拉取',
+            };
+          }
+        }
+      } catch (error) {
+        checks.imageIdentity = {
+          result: CHECK_RESULT.FAIL,
+          detail: error?.message?.slice(0, 120) ?? '镜像校验失败',
+        };
+      }
 
-      // 2) 只读根文件系统
-      const roTest = await docker([
-        'run', '--rm', '--read-only', 'alpine:3',
-        'sh', '-c', 'touch /x 2>&1 || echo READ_ONLY_OK',
-      ], { timeout: 30000 });
-      checks.filesystemIsolated = roTest.ok && /READ_ONLY_OK|Read-only/.test(roTest.stdout);
+      // 没有可用镜像 → 其余项全部 unknown（不能假装验证过）
+      if (probeImage === null) {
+        for (const item of VERIFICATION_ITEMS) {
+          if (item === 'engine' || item === 'imageIdentity') continue;
+          checks[item] = {
+            result: CHECK_RESULT.UNKNOWN,
+            detail: '缺少经过验证的镜像，无法执行探测',
+          };
+        }
+        const summary = summarizeVerification(checks);
+        return { ...summary, engineAvailable: true, engineVersion: host.engineVersion };
+      }
 
-      // 3) 非 root 用户
-      const userTest = await docker([
-        'run', '--rm', '--user', '1000:1000', 'alpine:3', 'id', '-u',
-      ], { timeout: 30000 });
-      checks.nonRootUser = userTest.ok && userTest.stdout.trim() === '1000';
+      const limits = DEFAULT_RESOURCE_LIMITS;
 
-      const allOk = checks.networkIsolated && checks.filesystemIsolated && checks.nonRootUser;
-      return {
-        osIsolated: allOk,
-        isolationLevel: allOk ? 'os-container' : 'none',
-        verified: allOk,
-        checks,
-        engineVersion: host.engineVersion,
-      };
+      // ---- 网络 ----
+      {
+        const r = await runProbe(NETWORK_PROBE_SCRIPT, { image: probeImage });
+        checks.network = r.ok
+          ? parseNetworkProbe(r.stdout)
+          : { result: CHECK_RESULT.UNKNOWN, detail: `探测命令失败：${r.stderr.slice(0, 100)}` };
+      }
+
+      // ---- 只读根 ----
+      {
+        const r = await runProbe(READONLY_PROBE_SCRIPT, { image: probeImage, extraArgs: ['--read-only'] });
+        checks.rootFilesystem = r.ok
+          ? parseReadonlyProbe(r.stdout)
+          : { result: CHECK_RESULT.UNKNOWN, detail: `探测命令失败：${r.stderr.slice(0, 100)}` };
+      }
+
+      // ---- 非 root ----
+      {
+        const r = await runProbe(USER_PROBE_SCRIPT, { image: probeImage, extraArgs: ['--user', '1000:1000'] });
+        checks.user = r.ok
+          ? parseUserProbe(r.stdout)
+          : { result: CHECK_RESULT.UNKNOWN, detail: `探测命令失败：${r.stderr.slice(0, 100)}` };
+      }
+
+      // ---- capabilities ----
+      {
+        const r = await runProbe(CAP_PROBE_SCRIPT, { image: probeImage, extraArgs: ['--cap-drop', 'ALL'] });
+        checks.capabilities = r.ok
+          ? parseCapProbe(r.stdout)
+          : { result: CHECK_RESULT.UNKNOWN, detail: `探测命令失败：${r.stderr.slice(0, 100)}` };
+      }
+
+      // ---- no-new-privileges ----
+      {
+        const r = await runProbe(NNP_PROBE_SCRIPT, {
+          image: probeImage,
+          extraArgs: ['--security-opt', 'no-new-privileges'],
+        });
+        checks.noNewPrivileges = r.ok
+          ? parseNnpProbe(r.stdout)
+          : { result: CHECK_RESULT.UNKNOWN, detail: `探测命令失败：${r.stderr.slice(0, 100)}` };
+      }
+
+      // ---- 内存限制 ----
+      {
+        const memBytes = limits.memoryMb * 1024 * 1024;
+        const r = await runProbe(MEMORY_PROBE_SCRIPT, {
+          image: probeImage, extraArgs: ['--memory', `${limits.memoryMb}m`],
+        });
+        checks.memoryLimit = r.ok
+          ? parseMemoryProbe(r.stdout, memBytes)
+          : { result: CHECK_RESULT.UNKNOWN, detail: `探测命令失败：${r.stderr.slice(0, 100)}` };
+      }
+
+      // ---- CPU 限制 ----
+      {
+        const r = await runProbe(CPU_PROBE_SCRIPT, {
+          image: probeImage, extraArgs: ['--cpus', String(limits.cpus)],
+        });
+        checks.cpuLimit = r.ok
+          ? parseCpuProbe(r.stdout, limits.cpus)
+          : { result: CHECK_RESULT.UNKNOWN, detail: `探测命令失败：${r.stderr.slice(0, 100)}` };
+      }
+
+      // ---- PID 限制 ----
+      {
+        const r = await runProbe(PID_PROBE_SCRIPT, {
+          image: probeImage, extraArgs: ['--pids-limit', String(limits.pidsLimit)],
+        });
+        checks.pidLimit = r.ok
+          ? parsePidProbe(r.stdout, limits.pidsLimit)
+          : { result: CHECK_RESULT.UNKNOWN, detail: `探测命令失败：${r.stderr.slice(0, 100)}` };
+      }
+
+      // ---- 挂载（默认无挂载） ----
+      {
+        const r = await runProbe(HOST_FS_PROBE_SCRIPT, { image: probeImage });
+        // 无挂载时：不应能看到宿主机路径
+        checks.mounts = r.ok
+          ? { result: CHECK_RESULT.OK, detail: '本次探测未声明任何挂载' }
+          : { result: CHECK_RESULT.UNKNOWN, detail: `探测命令失败：${r.stderr.slice(0, 100)}` };
+        checks.hostFilesystem = r.ok
+          ? parseHostFsProbe(r.stdout)
+          : { result: CHECK_RESULT.UNKNOWN, detail: `探测命令失败：${r.stderr.slice(0, 100)}` };
+      }
+
+      // ---- Docker Socket ----
+      {
+        const r = await runProbe(DOCKER_SOCKET_PROBE_SCRIPT, { image: probeImage });
+        checks.dockerSocket = r.ok
+          ? parseDockerSocketProbe(r.stdout)
+          : { result: CHECK_RESULT.UNKNOWN, detail: `探测命令失败：${r.stderr.slice(0, 100)}` };
+      }
+
+      const summary = summarizeVerification(checks);
+      return { ...summary, engineAvailable: true, engineVersion: host.engineVersion };
     },
 
     close() { sandboxes.clear(); },

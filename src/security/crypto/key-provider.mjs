@@ -4,10 +4,15 @@
 //   - InMemoryKeyProvider：测试专用（testOnly）
 //   - LockedKeyProvider：无安全系统密钥提供方时默认锁定
 //   - DpapiKeyProvider：Windows 用户 DPAPI 保护（真实实现）
+//   - DpapiPersistentKeyProvider：POC-08 起默认，KEK 落盘并跨重启恢复
 //
 // 硬约束：Test Provider 不得进入 production。
+//
+// POC-07 缺陷（POC-08 修复）：DpapiKeyProvider 只把 KEK 放在进程内存，
+// 进程退出后无法解密已加密的 Blob。持久化实现见 dpapi-key-store.mjs。
 
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { cryptoError, CRYPTO_ERROR } from './crypto-errors.mjs';
@@ -308,13 +313,106 @@ export function createDpapiKeyProvider({
 }
 
 /**
- * 按平台选择默认 Key Provider。
+ * 按平台选择默认 Key Provider（同步版，仅内存）。
  *
- * Windows 用 DPAPI；其它平台保持 Locked（没有可靠系统密钥提供方）。
+ * @deprecated POC-08 起请用 `openDefaultKeyProvider()`：它在 Windows 上
+ * 返回**持久化**的 DPAPI Provider，进程重启后仍能解密历史数据。
+ * 保留本函数是为了兼容 POC-07 的调用点与测试。
  */
 export function createDefaultKeyProvider({ platform = process.platform } = {}) {
   if (platform === 'win32') {
     return createDpapiKeyProvider();
   }
   return createLockedKeyProvider({ reason: `平台 ${platform} 无安全系统密钥提供方` });
+}
+
+/**
+ * 按平台打开默认 Key Provider（异步，POC-08）。
+ *
+ * Windows：持久化 DPAPI Key Store（KEK 落盘，跨重启可恢复）。
+ * 其它平台：Locked（没有可靠系统密钥提供方）。
+ *
+ * 若 DPAPI 不可用，返回的 store 会带 `unavailable` 证据，
+ * 调用方必须据此 fail-closed，不能假定密钥可用。
+ *
+ * @param {object} [options]
+ * @param {string} [options.keyDir] 密钥目录（默认在 dataDir 下）
+ * @param {string} [options.dataDir] 数据目录（keyDir 缺省时用它）
+ * @param {string} [options.platform]
+ */
+export async function openDefaultKeyProvider({
+  keyDir = null, dataDir = null, platform = process.platform,
+  bridge = null, now = () => Date.now(),
+} = {}) {
+  if (platform !== 'win32') {
+    const locked = createLockedKeyProvider({
+      reason: `平台 ${platform} 无安全系统密钥提供方`,
+    });
+    return Object.assign(locked, {
+      persistent: false,
+      unavailable: { available: false, reason: `平台 ${platform} 不支持 DPAPI` },
+    });
+  }
+
+  const resolvedKeyDir = keyDir ?? (dataDir ? path.join(dataDir, 'keys') : null);
+  if (!resolvedKeyDir) {
+    const locked = createLockedKeyProvider({
+      reason: '未指定密钥目录（keyDir / dataDir 均缺失）',
+    });
+    return Object.assign(locked, {
+      persistent: false,
+      unavailable: { available: false, reason: '缺少密钥目录配置' },
+    });
+  }
+
+  const { openDpapiKeyStore } = await import('./dpapi-key-store.mjs');
+  const store = await openDpapiKeyStore({ keyDir: resolvedKeyDir, bridge, now });
+
+  // 有密钥文件但全部解不开 → 不能假装可用
+  const hasKeys = (await store.listKeys()).length > 0;
+  if (!hasKeys && store.loadProblems.length > 0) {
+    return Object.assign(store, {
+      persistent: true,
+      providerId: 'dpapi-persistent',
+      testOnly: false,
+      unavailable: {
+        available: false,
+        reason: `密钥目录中 ${store.loadProblems.length} 个密钥无法加载（DPAPI 不可用或用户变化）`,
+        problems: store.loadProblems,
+      },
+      describeCapabilities() {
+        return {
+          providerId: 'dpapi-persistent',
+          providerVersion: '1.0.0',
+          testOnly: false,
+          systemProtected: true,
+          supportsRotation: true,
+          persistent: true,
+          platform: 'windows',
+          keyCount: 0,
+          loadProblems: store.loadProblems.length,
+        };
+      },
+    });
+  }
+
+  return Object.assign(store, {
+    persistent: true,
+    providerId: 'dpapi-persistent',
+    testOnly: false,
+    unavailable: { available: true, reason: null },
+    describeCapabilities() {
+      return {
+        providerId: 'dpapi-persistent',
+        providerVersion: '1.0.0',
+        testOnly: false,
+        systemProtected: true,
+        supportsRotation: true,
+        persistent: true,
+        platform: 'windows',
+        keyCount: null, // 异步填充由调用方读 listKeys()
+        loadProblems: store.loadProblems.length,
+      };
+    },
+  });
 }

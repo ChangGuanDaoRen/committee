@@ -41,5 +41,8 @@
     "security:status": "node scripts/security-status.mjs",
     "root:status": "node scripts/root-status.mjs",
     "poc07": "node scripts/poc-07-demo.mjs"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "14.2.1"
   }
 }
