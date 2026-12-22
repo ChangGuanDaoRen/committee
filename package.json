@@ -1,6 +1,6 @@
 {
   "name": "committee",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "description": "Committee：以用户为最高治理主体、以中央委员会和多级委员会为组织结构的智能组织系统",
   "type": "module",
@@ -40,7 +40,18 @@
     "test:crypto": "node --test tests/crypto/",
     "security:status": "node scripts/security-status.mjs",
     "root:status": "node scripts/root-status.mjs",
-    "poc07": "node scripts/poc-07-demo.mjs"
+    "poc07": "node scripts/poc-07-demo.mjs",
+    "test:auth": "node --test tests/auth/",
+    "test:backup": "node --test tests/backup/",
+    "test:platform": "node --test tests/crypto/dpapi-key-store.test.mjs",
+    "test:docker": "node --test tests/sandbox/docker-integration.test.mjs",
+    "poc08": "node scripts/poc-08-demo.mjs",
+    "security:posture": "node scripts/security-posture.mjs",
+    "root:enroll": "node scripts/root-enroll.mjs",
+    "backup:create": "node scripts/backup-cli.mjs create",
+    "backup:verify": "node scripts/backup-cli.mjs verify",
+    "restore:staging": "node scripts/backup-cli.mjs restore-staging",
+    "docker:verify": "node scripts/docker-verify.mjs"
   },
   "dependencies": {
     "@simplewebauthn/server": "14.2.1"

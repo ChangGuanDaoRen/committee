@@ -156,6 +156,12 @@ export function createRouter({
         return sendJson(res, 200, { authenticated: false }, securityHeaders({ isApi: true }));
       }
 
+      // ---- Security Center（POC-08）----
+      // Root 状态不需要登录：登录页要先知道是否已注册 Root。
+      if (path === '/api/v1/security/root-status' && method === 'GET') {
+        return sendJson(res, 200, api.rootStatus(ctx), securityHeaders({ isApi: true }));
+      }
+
       // ---- 以下所有接口都要求 Session ----
 
       if (path === '/api/v1/status' && method === 'GET') {
@@ -165,6 +171,24 @@ export function createRouter({
       if (path === '/api/v1/dashboard' && method === 'GET') {
         api.requireSession(ctx);
         return sendJson(res, 200, api.dashboard(ctx), securityHeaders({ isApi: true }));
+      }
+
+      // Security Center
+      if (path === '/api/v1/security/posture' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, await api.securityPosture(ctx), securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/security/sqlite-encryption' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.sqliteEncryption(ctx), securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/security/auth-diagnostics' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.authDiagnostics(ctx), securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/security/backup' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.backupStatus(ctx), securityHeaders({ isApi: true }));
       }
 
       // Organization

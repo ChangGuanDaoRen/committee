@@ -10,6 +10,7 @@ export const ROUTES = Object.freeze([
   { path: '/runtime', label: 'Runtime & Execution', view: 'runtime' },
   { path: '/knowledge', label: 'Knowledge & Archive', view: 'knowledge' },
   { path: '/migration', label: 'Migration Center', view: 'migration' },
+  { path: '/security', label: 'Security Center', view: 'security' },
   { path: '/system', label: 'System & Integrity', view: 'system' },
 ]);
 

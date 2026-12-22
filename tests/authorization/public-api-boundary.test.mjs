@@ -73,13 +73,35 @@ test('PA4：production_locked 不返回 __internal', (t) => {
   assert.equal(c.__internal, undefined);
 });
 
-test('PA5：production_locked 不返回原始 store / org / auth / journal', (t) => {
+test('PA5：production_locked 不返回原始 store / org / journal', (t) => {
   const dir = tmpDir(t, 'committee-pa5-');
   const c = openCommittee({ file: path.join(dir, 'org.db') });
   t.after(() => { try { c.close(); } catch { /* 已关闭 */ } });
-  for (const key of ['store', 'org', 'auth', 'journal', 'approvals', 'registry']) {
+  // 这些是底层可写对象：暴露就等于绕过全部门禁
+  for (const key of ['store', 'org', 'journal', 'approvals', 'registry', 'runStore']) {
     assert.equal(key in c, false, `生产模式不应暴露 ${key}`);
   }
+});
+
+test('PA5b：auth 门面只暴露流程，不暴露底层 store', (t) => {
+  const dir = tmpDir(t, 'committee-pa5b-');
+  const c = openCommittee({ file: path.join(dir, 'org.db') });
+  t.after(() => { try { c.close(); } catch { /* 已关闭 */ } });
+
+  // 认证流程入口必须存在（否则无法登录）
+  assert.equal(typeof c.auth.beginAuthentication, 'function');
+  assert.equal(typeof c.auth.completeAuthentication, 'function');
+  assert.equal(typeof c.auth.getRootStatus, 'function');
+
+  // 但底层对象与写能力不得直接暴露
+  assert.equal('store' in c.auth, false);
+  assert.equal('authStore' in c.auth, false);
+  assert.equal('db' in c.auth, false);
+
+  // 管理操作必须要求 actorContext（不能无参调用）
+  assert.throws(() => c.auth.listCredentials(),
+    (e) => e.code === 'AUTH_ACTOR_CONTEXT_REQUIRED' || e.code === 'AUTH_POLICY_DENIED'
+      || e.code === 'AUTH_AUTHENTICATOR_PRODUCTION_LOCKED');
 });
 
 test('PA6：test_only 才提供 __internal，且带明确标记', (t) => {

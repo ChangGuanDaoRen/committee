@@ -1,4 +1,4 @@
-// API 实现（POC-07）。
+// API 实现（POC-07 / POC-08）。
 //
 // POC-06 的真实问题：本文件直接访问 `committee.__internal.store` /
 // `runStore` / `journal`，并用「是委员会成员」代替完整读取授权。
@@ -28,7 +28,7 @@ import { buildNotScannedReport } from '../../migration/migration-report.mjs';
  * @param {string} deps.mode
  * @param {string} [deps.version]
  */
-export function createApi({ committee, sessions, csrf, mode, version = '0.7.0' }) {
+export function createApi({ committee, sessions, csrf, mode, version = '0.8.0' }) {
   /** 从请求上下文取已认证 Session。 */
   function requireSession(ctx) {
     if (!ctx.session) {
@@ -260,6 +260,57 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.7.0' }
     };
   }
 
+  // ---- Security Center（POC-08）----
+
+  /**
+   * Root 状态（无需登录：登录页需要知道是否已注册 Root）。
+   *
+   * 只返回聚合状态，不返回任何凭据标识。
+   */
+  function rootStatus(ctx) {
+    return committee.auth.getRootStatus();
+  }
+
+  /**
+   * 完整安全状态（需要登录）。
+   *
+   * 数据全部来自服务端真实探测；前端不做推断。
+   */
+  async function securityPosture(ctx) {
+    actorOf(ctx);
+    const posture = await committee.security.getPosture();
+    return posture;
+  }
+
+  /** SQLite 加密评估（真实读文件）。 */
+  function sqliteEncryption(ctx) {
+    actorOf(ctx);
+    return committee.security.sqliteEncryptionReport();
+  }
+
+  /** 认证诊断（需要 Root 会话）。 */
+  function authDiagnostics(ctx) {
+    const actor = actorOf(ctx);
+    return {
+      root: committee.auth.getRootStatus(),
+      credentials: committee.auth.listCredentials({ actorContext: actor }),
+      sessions: committee.auth.listSessions({ actorContext: actor }),
+      audit: committee.auth.listAudit({ actorContext: actor, limit: 50 }),
+      integrity: committee.auth.checkIntegrity({ actorContext: actor }),
+    };
+  }
+
+  /** 备份状态（需要登录）。 */
+  function backupStatus(ctx) {
+    actorOf(ctx);
+    return {
+      defaultDir: committee.backup.defaultDir,
+      quiesce: committee.backup.quiesceStats(),
+      encryptedByDefault: true,
+      note: '备份默认加密并用 HMAC 签名；恢复只做 staging，不覆盖现有数据。',
+    };
+  }
+
   return Object.freeze({
     status, dashboard,
     committees, principals, memberships, roles,
@@ -269,6 +320,7 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.7.0' }
     knowledgeSpaces, knowledgeItems, knowledgeItem,
     createKnowledgeItem, addKnowledgeVersion, archiveKnowledgeItem,
     migrationSources, migrationStatus,
+    rootStatus, securityPosture, sqliteEncryption, authDiagnostics, backupStatus,
     requireSession, actorOf, requireCommitteeId,
   });
 }

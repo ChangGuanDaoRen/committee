@@ -23,3 +23,55 @@
   border-radius: var(--radius); padding: var(--space-4); margin-top: var(--space-3);
 }
 .section-note { font-size: 12px; color: var(--text-faint); margin: var(--space-2) 0; }
+
+
+/* ---- Security Center（POC-08）---- */
+
+.status-badge {
+  display: inline-block;
+  min-width: 3.5rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 0.25rem;
+  font-size: 0.78rem;
+  text-align: center;
+  font-weight: 600;
+  color: #fff;
+  background: #6b7280;
+}
+.status-badge.status-ok { background: #15803d; }
+.status-badge.status-warn { background: #b45309; }
+.status-badge.status-fail { background: #b91c1c; }
+.status-badge.status-locked { background: #4b5563; }
+.status-badge.status-na { background: #6b7280; }
+/* 未验证必须与「通过」明显不同色，避免误读为绿色 */
+.status-badge.status-unknown { background: #7c3aed; }
+
+.check-list { display: flex; flex-direction: column; gap: 0.6rem; }
+.check-item {
+  border-left: 3px solid #d1d5db;
+  padding: 0.35rem 0 0.35rem 0.6rem;
+}
+.check-head { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.check-head code { font-size: 0.85rem; }
+.check-blocking {
+  font-size: 0.72rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 0.2rem;
+  background: #fee2e2;
+  color: #991b1b;
+}
+.check-reason { margin: 0.25rem 0 0; font-size: 0.88rem; color: #374151; }
+.check-evidence { margin: 0.15rem 0 0; font-size: 0.8rem; color: #6b7280; word-break: break-all; }
+.check-time { margin: 0.1rem 0 0; font-size: 0.75rem; color: #9ca3af; }
+
+.readiness-row { margin: 0.4rem 0; }
+.readiness-level {
+  display: inline-block;
+  padding: 0.2rem 0.7rem;
+  border-radius: 0.3rem;
+  background: #1f2937;
+  color: #fff;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.hint { font-size: 0.86rem; color: #4b5563; margin-top: 0.5rem; }

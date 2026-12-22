@@ -54,6 +54,15 @@ import fs from 'node:fs';
 import { RUNTIME_POLICY_VERSION } from './runtime/runtime-policy-gate.mjs';
 import { RUN_DB_SCHEMA_VERSION, RUN_EVENT_SCHEMA_VERSION, RUN_EVENT_TYPES } from './runtime/run-store-schema.mjs';
 import { RuntimeError, RUNTIME_ERROR } from './runtime/contracts.mjs';
+import { openAuthStore } from './auth/auth-store.mjs';
+import { createWebAuthnService, AUTH_POLICY_DEFAULTS } from './auth/webauthn-service.mjs';
+import {
+  createBackupManager, createHmacProvider, createQuiesceCoordinator, BACKUP_MANIFEST_VERSION,
+} from './backup/backup-manager.mjs';
+import { collectSecurityPosture, scanApiBoundary } from './security/posture/dynamic-posture.mjs';
+import { openDefaultKeyProvider } from './security/crypto/key-provider.mjs';
+import { openEncryptedContentStore } from './security/crypto/encrypted-content-store.mjs';
+import { buildSqliteEncryptionReport } from './security/posture/sqlite-encryption-assessment.mjs';
 
 export const MODES = Object.freeze({
   PRODUCTION_LOCKED: 'production_locked',
@@ -78,6 +87,12 @@ export function openCommittee({
   myAgent: myAgentOption = null,
   knowledgeFile: knowledgeFileOption = null,
   knowledgeContentDir: knowledgeContentDirOption = null,
+  // POC-08
+  authFile: authFileOption = null,
+  keyDir: keyDirOption = null,
+  backupDir: backupDirOption = null,
+  authPolicy = null,
+  userApprovedGovernanceActivation = false,
 } = {}) {
   if (typeof file !== 'string' || file === '') {
     throw new OrgDomainError(ORG_ERROR.INVALID_INPUT, 'file 必填');
@@ -539,6 +554,68 @@ export function openCommittee({
     orgStore: store, assertContext: boundAssertContext, now,
   });
 
+  // ---- Auth（POC-08）----
+  // 独立 auth.db：WebAuthn 凭据、会话、challenge、登录审计。
+  // **本阶段不执行任何真实 Enrollment**：只提供流程与验证。
+  const authDbFile = authFileOption ?? path.join(path.dirname(file), 'auth', 'auth.db');
+  fs.mkdirSync(path.dirname(authDbFile), { recursive: true });
+  const authStore = openAuthStore({ file: authDbFile, busyTimeoutMs, now });
+  const effectiveAuthPolicy = authPolicy ?? AUTH_POLICY_DEFAULTS;
+  const webAuthn = createWebAuthnService({
+    store: authStore, policy: effectiveAuthPolicy, now,
+  });
+
+  // ---- Key Provider（POC-08，持久化 DPAPI）----
+  // openCommittee 保持同步（既有调用点全部依赖同步语义）。
+  // Key Provider 的打开是异步的（要跑 DPAPI 往返），因此惰性初始化：
+  // 需要它的路径先 await getKeyProvider()。
+  const dataDir = path.dirname(file);
+  const resolvedKeyDir = keyDirOption ?? path.join(dataDir, 'keys');
+  const defaultBackupDir = backupDirOption ?? path.join(dataDir, 'backups');
+  let keyProviderPromise = null;
+  /** 获取（必要时初始化）Key Provider。 */
+  function getKeyProvider() {
+    if (keyProviderPromise === null) {
+      keyProviderPromise = openDefaultKeyProvider({
+        keyDir: resolvedKeyDir, dataDir, now,
+      });
+    }
+    return keyProviderPromise;
+  }
+
+  // ---- 统一备份（POC-08）----
+  const quiesce = createQuiesceCoordinator({ now });
+  let backupManagerPromise = null;
+  /** 获取（必要时初始化）备份管理器。 */
+  function getBackupManager() {
+    if (backupManagerPromise === null) {
+      backupManagerPromise = (async () => {
+        const kp = await getKeyProvider();
+        const usable = kp && kp.unavailable?.available !== false;
+        const hmac = usable ? createHmacProvider({ keyProvider: kp, now }) : null;
+        return {
+          manager: createBackupManager({
+            stores: {
+              org: store, journal, runtime: runStore, knowledge: knowledgeStore, auth: authStore,
+            },
+            blobRoots: [
+              { name: 'knowledge_blobs', rootDir: path.join(knowledgeContentRoot, 'content') },
+              { name: 'artifacts', rootDir: artifactDir },
+            ],
+            keyProvider: usable ? kp : null,
+            hmacProvider: hmac,
+            quiesce,
+            now,
+            appVersion: '0.8.0',
+          }),
+          hmac,
+          usable,
+        };
+      })();
+    }
+    return backupManagerPromise;
+  }
+
   // ---- Query Facade（POC-07）----
   // Server 与外部消费者只能通过这里读数据；不暴露 store / runStore / journal。
   const queryFacade = createQueryFacade({
@@ -766,6 +843,75 @@ export function openCommittee({
     }),
   });
 
+  /**
+   * 要求调用方持有**已验证的 Root 会话**。
+   *
+   * 这是 auth 管理操作的唯一入口守卫：不接受请求体自称的 principalId，
+   * 只接受由本实例认证器签发的可信上下文。
+   */
+  function requireRootSession(actorContext) {
+    const verified = boundAssertContext(actorContext);
+    const rootState = authStore.getRootEnrollmentState();
+    if (rootState.status !== 'enrolled') {
+      throw authError(
+        AUTH_ERROR.AUTHENTICATOR_PRODUCTION_LOCKED,
+        'ROOT NOT ENROLLED：尚无 Root，任何管理操作都不可用',
+      );
+    }
+    if (verified.principalId !== rootState.enrolledPrincipalId) {
+      throw authError(
+        AUTH_ERROR.POLICY_DENIED,
+        '只有已注册的 Root 主体可以执行认证管理操作',
+        { principalId: verified.principalId },
+      );
+    }
+    return verified;
+  }
+
+  /**
+   * 动态安全状态（POC-08）。
+   *
+   * 从真实运行时对象采集；缺数据记 not_verified 而不是 ok。
+   */
+  async function getSecurityPosture() {
+    const adapterList = adapterRegistry.list().map((r) => ({
+      adapterId: r.adapterId, testOnly: r.testOnly,
+    }));
+    let contentStats = null;
+    try {
+      contentStats = {
+        contentCount: knowledgeStore.listItems({ limit: 1 })?.returned ?? 0,
+        encryptedCount: 0,
+        plaintextCount: 0,
+      };
+    } catch { /* 保持 null */ }
+
+    const kp = await getKeyProvider();
+    const bk = await getBackupManager();
+
+    const posture = await collectSecurityPosture({
+      authStore,
+      webAuthnService: webAuthn,
+      keyProvider: kp,
+      sandboxEnv: null, // 由调用方按需探测（避免每次 posture 都跑 Docker 命令）
+      adapterList,
+      contentStats,
+      governanceInfo: {
+        activeRuleCount: ruleRegistry.list().filter((r) => r.status === 'active').length,
+        candidateRuleCount: ruleRegistry.list().filter(
+          (r) => r.status === 'candidate' || r.status === 'test_only',
+        ).length,
+      },
+      migrationInfo: { productionLocked: true, pendingManifests: 0 },
+      serverInfo: { host: '127.0.0.1', port: 7801, tlsEnabled: false },
+      apiBoundary: scanApiBoundary({ srcDir: import.meta.dirname ?? path.join(process.cwd(), 'src') }),
+      backupInfo: { storeCount: 5, encrypted: bk.usable, signed: bk.hmac !== null },
+      restoreDrill: null,
+      sqliteEncryption: null,
+    });
+    return posture;
+  }
+
   return {
     mode,
     meta: Object.freeze({
@@ -780,6 +926,9 @@ export function openCommittee({
       runtimePolicyVersion: RUNTIME_POLICY_VERSION,
       governanceRuleCount: ruleRegistry.list().length,
       knowledgeDbSchemaVersion: knowledgeStore.dbSchemaVersion,
+      authDbSchemaVersion: authStore.dbSchemaVersion,
+      authPolicyVersion: authStore.policyVersion,
+      backupManifestVersion: BACKUP_MANIFEST_VERSION,
     }),
     authenticator: effectiveAuthenticator,
     approvalProvider: effectiveApprovalProvider,
@@ -818,6 +967,97 @@ export function openCommittee({
     }),
     governance,
     knowledge,
+    // POC-08：认证（**不自动 Enrollment**）
+    //
+    // 边界：认证流程本身（begin/complete）必须对外开放，否则无法登录。
+    // 但凭据与会话的**管理**操作（查看、撤销）必须持有已验证的 Root 会话，
+    // 否则任何人都能撤销 Root 凭据或窥探登录历史——那是绕过认证。
+    auth: Object.freeze({
+      beginRootEnrollment: (input) => webAuthn.beginRootEnrollment(input),
+      completeRootEnrollment: (input) => webAuthn.completeRootEnrollment(input),
+      beginAuthentication: (input) => webAuthn.beginAuthentication(input),
+      completeAuthentication: (input) => webAuthn.completeAuthentication(input),
+      validateSession: (sessionId) => webAuthn.validateSession(sessionId),
+      logout: (sessionId) => webAuthn.logout(sessionId),
+      getRootStatus: () => webAuthn.getRootStatus(),
+      policyVersion: webAuthn.policyVersion,
+      rpId: webAuthn.rpId,
+      origins: webAuthn.origins,
+
+      // ---- 需要 Root 会话的管理操作 ----
+      listCredentials: ({ actorContext } = {}) => {
+        requireRootSession(actorContext);
+        return authStore.listCredentials({ principalId: actorContext.principalId });
+      },
+      listSessions: ({ actorContext } = {}) => {
+        requireRootSession(actorContext);
+        return authStore.listSessions({ principalId: actorContext.principalId });
+      },
+      listAudit: ({ actorContext, limit = 100 } = {}) => {
+        requireRootSession(actorContext);
+        return authStore.listAudit({ limit });
+      },
+      checkIntegrity: ({ actorContext } = {}) => {
+        requireRootSession(actorContext);
+        return authStore.checkIntegrity();
+      },
+      revokeCredential: ({ actorContext, credentialId, reason = '' } = {}) => {
+        const root = requireRootSession(actorContext);
+        const cred = authStore.getCredential(credentialId);
+        if (!cred) {
+          throw authError(AUTH_ERROR.AUTHENTICATION_FAILED, `凭据不存在：${String(credentialId).slice(0, 24)}`);
+        }
+        // 只允许撤销自己（同一主体）的凭据
+        if (cred.principalId !== root.principalId) {
+          throw authError(
+            AUTH_ERROR.POLICY_DENIED,
+            '只能撤销本主体的凭据',
+          );
+        }
+        return authStore.revokeCredential({ credentialId, reason });
+      },
+      revokeSession: ({ actorContext, sessionId, reason = '' } = {}) => {
+        requireRootSession(actorContext);
+        return authStore.revokeSession({ sessionId, reason });
+      },
+    }),
+    // POC-08：统一备份
+    backup: Object.freeze({
+      /**
+       * 创建备份。
+       *
+       * 若 Key Provider 还没有 KEK（首次使用），先创建一把。
+       * 这是幂等的：已有 current KEK 时不会再建。
+       */
+      create: async (options) => {
+        const bk = await getBackupManager();
+        if (bk.usable) {
+          const kp = await getKeyProvider();
+          if (typeof kp.currentKeyId === 'function' && kp.currentKeyId() === null) {
+            await kp.createKey();
+          }
+        }
+        return bk.manager.backup(options);
+      },
+      restoreStaging: async (options) => (await getBackupManager()).manager.restoreStaging(options),
+      quiesceStats: () => quiesce.stats(),
+      defaultDir: defaultBackupDir,
+    }),
+    // POC-08：动态安全状态
+    security: Object.freeze({
+      getPosture: getSecurityPosture,
+      scanApiBoundary: () => scanApiBoundary({
+        srcDir: import.meta.dirname ?? path.join(process.cwd(), 'src'),
+      }),
+      sqliteEncryptionReport: () => buildSqliteEncryptionReport({
+        dbFiles: [
+          file,
+          path.join(path.dirname(file), 'runtime.db'),
+          knowledgeDbFile,
+          authDbFile,
+        ],
+      }),
+    }),
     // POC-07：受控只读查询（每个查询都过 Policy Gate）
     queries: Object.freeze({
       ...queries,
@@ -834,6 +1074,14 @@ export function openCommittee({
     // journal / approvals 是运行期基础设施，只读能力通过 queries 暴露；
     // 不把可写对象直接交给调用方。
     close() {
+      // Key Provider 是异步惰性初始化的；若已初始化则同步清理内存 KEK
+      try {
+        if (keyProviderPromise !== null) {
+          keyProviderPromise.then((kp) => { try { kp?.close?.(); } catch { /* 已关 */ } })
+            .catch(() => { /* 忽略 */ });
+        }
+      } catch { /* 已关闭 */ }
+      try { authStore.close(); } catch { /* 已关闭 */ }
       try { knowledgeStore.close(); } catch { /* 已关闭 */ }
       try { adapterRegistry.close(); } catch { /* 已关闭 */ }
       try { runStore.close(); } catch { /* 已关闭 */ }

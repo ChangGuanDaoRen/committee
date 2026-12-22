@@ -563,9 +563,8 @@ export function openAuthStore({ file, busyTimeoutMs = 5000, now = () => Date.now
     };
   }
 
-  function backupTo(targetPath) {
-    db.backup(targetPath);
-    return targetPath;
+  async function backupTo(targetPath) {
+    return db.backupTo(targetPath);
   }
 
   return Object.freeze({
