@@ -191,6 +191,24 @@ export function createRouter({
         return sendJson(res, 200, api.backupStatus(ctx), securityHeaders({ isApi: true }));
       }
 
+      // Operations Center（POC-09）
+      if (path === '/api/v1/operations/runtime' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.runtimeOperations(ctx), securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/operations/sandbox' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, await api.sandboxOperations(ctx), securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/operations/recovery' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.recoveryOperations(ctx), securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/operations/integrity' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.integrityAudit(ctx), securityHeaders({ isApi: true }));
+      }
+
       // Organization
       if (path === '/api/v1/organization/committees' && method === 'GET') {
         api.requireSession(ctx);

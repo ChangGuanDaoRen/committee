@@ -2,7 +2,7 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**POC-01 ~ POC-07 已实现；POC-08 安全能力闭环（持久化 DPAPI 密钥、WebAuthn 认证、跨 Store 统一备份、迁移审批、治理生命周期、Security Center）已实现，等待验收。** Root 未注册；正式治理规则未激活；未执行任何真实数据导入；本机无 Docker，生产 Runtime fail-closed；SQLite 数据库本身未加密。
+当前状态：**POC-01 ~ POC-08 已实现；POC-09 受控 Runtime 容器化、可靠恢复与运维闭环（原子 Outbox、Dispatcher、Run Recovery、Docker Worker Adapter、Apply Restore、跨 Store 完整性审计、多 Passkey、Operations Center）已实现，等待验收。** Root 未注册；正式治理规则未激活；未执行任何真实数据导入；本机无 Docker，Worker 容器化代码已实现但未真实验证；SQLite 数据库本身未加密。
 
 ---
 
@@ -83,10 +83,14 @@ POC-07（已完成）
   └─ Query Facade（Server 零 __internal、Membership 不等于读取授权）、
      Sandbox 合同与双 Provider（Test/Docker）、信封加密与 Key Provider、
      Security Posture 自检
-POC-08（已实现，待验收）
+POC-08（已完成）
   └─ DPAPI 持久化 KEK、WebAuthn/Passkey 认证与 Root Enrollment 流程、
      13 项 Sandbox 隔离验证、跨 Store 统一备份 + HMAC、迁移审批绑定、
      治理规则生命周期与激活门禁、Security Center
+POC-09（已实现，待验收）
+  └─ 原子 Outbox、Dispatcher、Run Recovery、Docker Worker Adapter、
+     Apply Restore（版本化目录切换）、跨 Store 完整性审计、
+     多 Passkey 冗余、Operations Center、三 Job CI
 ```
 
 完整路线见 [`docs/PROJECT-ROADMAP.md`](docs/PROJECT-ROADMAP.md)。
@@ -123,11 +127,13 @@ POC-08（已实现，待验收）
 | [`docs/security/poc-06-knowledge-access-control.md`](docs/security/poc-06-knowledge-access-control.md) | 知识访问控制 |
 | [`docs/poc/poc-07-security-hardening-and-production-foundation.md`](docs/poc/poc-07-security-hardening-and-production-foundation.md) | POC-07 实施报告 |
 | [`docs/poc/poc-08-operational-security-and-controlled-runtime.md`](docs/poc/poc-08-operational-security-and-controlled-runtime.md) | POC-08 实施报告 |
-| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-031） |
+| [`docs/poc/poc-09-containerized-runtime-and-recovery.md`](docs/poc/poc-09-containerized-runtime-and-recovery.md) | POC-09 实施报告 |
+| [`docs/operations/poc-09-operations-runbook.md`](docs/operations/poc-09-operations-runbook.md) | 运维手册 |
+| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-037） |
 
 ## 六、当前正在做什么
 
-POC-01 ~ POC-07 已完成。POC-08（安全能力闭环）已实现，**等待你验收**。
+POC-01 ~ POC-08 已完成。POC-09（容器化 Runtime 与可靠恢复）已实现，**等待你验收**。
 
 已能做的事：注册主体、建立多级委员会（含环检测）、授予与撤销成员资格、定义与任命职务、级联撤销、签发与撤销 Mandate、建立受限委派、通过双门禁执行模拟工具、精确指纹审批、执行审计与重建、启动受控 Run、运行真实 my-agent Worker、召开会议、登记出席、提交与修订提案、开启表决、确定性计票、生成决议、起草与批准纪要、从决议签发带溯源的授权、**通过浏览器操作本地控制台（8 视图）、管理六类知识空间（含版本与内容寻址 Blob）、对旧项目做只读 dry-run 盘点**。
 
@@ -210,6 +216,12 @@ npm run test:platform
 # 只跑 Docker 集成测试（15 项；本机无 Docker 时全部 skip）
 npm run test:docker
 
+# 只跑 Outbox / Dispatcher / Recovery 测试（30 项）
+npm run test:outbox
+
+# 只跑 Docker Worker Adapter 测试（36 项，含 2 项 Docker skip）
+npm run test:docker-worker
+
 # POC-01 演示：存储层写入→重建→备份→恢复
 npm run poc01
 
@@ -263,6 +275,15 @@ npm run restore:staging -- --home <dir> --backup <dir> --staging <dir>
 # Root Enrollment（**不会自动注册**）
 npm run root:enroll -- status
 npm run root:enroll -- begin --origin http://localhost:7801
+
+# POC-09 演示：容器化 Runtime 与恢复 11 组
+npm run poc09
+
+# 运维状态汇总
+npm run ops:status -- --home <数据目录>
+
+# Run Recovery 扫描（只读；--apply 才执行安全动作）
+npm run recovery:scan -- --home <数据目录>
 ```
 
 测试全部使用系统临时目录，不读取、不写入任何真实项目数据。
@@ -280,7 +301,8 @@ npm run root:enroll -- begin --origin http://localhost:7801
 | POC-05 | Meeting / Proposal / Vote / Decision / Minutes | 已实现 |
 | POC-06 | 本地控制台、知识档案、旧项目 dry-run 迁移 | 已实现 |
 | POC-07 | 安全边界加固、Sandbox、加密、Posture | 已完成 |
-| POC-08 | 持久化密钥、Passkey、统一备份、审批门禁、Security Center | 已实现，待验收 |
+| POC-08 | 持久化密钥、Passkey、统一备份、审批门禁、Security Center | 已完成 |
+| POC-09 | 原子 Outbox、Docker Worker、Apply Restore、完整性审计、Operations | 已实现，待验收 |
 
 每一阶段开始前都需要你确认，不自动推进。
 
@@ -299,6 +321,9 @@ npm run root:enroll -- begin --origin http://localhost:7801
 - 生产 Runtime 在无 OS 级隔离时 fail-closed（本机无 Docker）。
 - 不执行真实数据导入：`PRODUCTION IMPORT LOCKED`。
 - 不自动安装 Docker、不自动拉取镜像、不修改系统安全配置。
+- Worker 容器化代码已实现，但本机无 Docker Engine，**未真实验证**。
+- 不提供万能 Root 重置入口：用多 Passkey 冗余恢复。
+- 不提供一键 Apply Restore：必须人工逐参数确认。
 - 不接模型、不接 MCP、不接 Agent Runtime。
 - 不做前端管理面板。
 - 不迁移 `C:\central` 与 `C:\tools\my-agent` 的任何真实数据。

@@ -1,0 +1,148 @@
+# Committee CI（POC-09）
+#
+# 三个独立 Job，各自只做自己能真实做的事：
+#   windows-platform   Windows：DPAPI 平台测试（Linux 跑不了）
+#   linux-unit         Linux：单元 + 集成测试（无 Docker）
+#   linux-docker       Linux：真实 Docker 容器测试
+#
+# 刻意分开：不要把 Windows DPAPI 和 Linux Docker 混在一个 Job 里，
+# 也不要用 skip 掩盖未执行。
+
+name: CI
+
+on:
+  push:
+    branches:
+      - 'feat/**'
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # ---------------------------------------------------------------- Windows
+  windows-platform:
+    name: Windows platform (DPAPI)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Unit + integration (all)
+        run: npm test
+
+      - name: Platform tests (real Windows DPAPI)
+        run: npm run test:platform
+
+      - name: Demos
+        run: |
+          npm run poc01
+          npm run poc02
+          npm run poc03
+          npm run poc04
+          npm run poc05
+          npm run poc06
+          npm run poc07
+          npm run poc08
+          npm run poc09
+
+      - name: Security posture
+        run: npm run security:posture
+
+      - name: Root status (must stay NOT ENROLLED)
+        run: npm run root:status
+
+      - name: Whitespace check
+        run: git diff --check
+
+  # ------------------------------------------------------------------ Linux
+  linux-unit:
+    name: Linux unit + integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: All tests (Docker tests will skip)
+        run: npm test
+
+      - name: Sub-suites
+        run: |
+          npm run test:persistence
+          npm run test:domain
+          npm run test:authorization
+          npm run test:gateway
+          npm run test:runtime
+          npm run test:governance
+          npm run test:knowledge
+          npm run test:migration
+          npm run test:server
+          npm run test:ui
+          npm run test:security
+          npm run test:sandbox
+          npm run test:crypto
+          npm run test:auth
+          npm run test:backup
+          npm run test:outbox
+          npm run test:docker-worker
+
+      - name: Demos
+        run: |
+          npm run poc01
+          npm run poc08
+          npm run poc09
+
+  # ----------------------------------------------------------------- Docker
+  linux-docker:
+    name: Linux Docker (real containers)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Docker info
+        run: docker version
+
+      # 只用 Runner 预装/官方镜像，固定 digest 由本步骤解析后写入环境。
+      # 不访问 Docker Hub 之外的来源，不拉取未知第三方镜像。
+      - name: Resolve pinned base image digest
+        id: image
+        run: |
+          set -euo pipefail
+          docker pull node:26-alpine
+          DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' node:26-alpine)
+          echo "resolved=$DIGEST"
+          echo "worker_image=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      - name: Sandbox isolation verification
+        run: node scripts/docker-verify.mjs --image "${{ steps.image.outputs.worker_image }}"
+
+      - name: Docker sandbox tests
+        env:
+          COMMITTEE_DOCKER_IMAGE: ${{ steps.image.outputs.worker_image }}
+        run: npm run test:docker
+
+      - name: Docker worker adapter tests
+        env:
+          COMMITTEE_WORKER_IMAGE: ${{ steps.image.outputs.worker_image }}
+        run: npm run test:docker-worker

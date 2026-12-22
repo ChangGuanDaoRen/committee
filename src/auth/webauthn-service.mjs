@@ -258,6 +258,186 @@ export function createWebAuthnService({ store, policy = {}, now = () => Date.now
   }
 
   /**
+   * 开始注册**额外**凭据（第二把 / 第三把 Passkey）。
+   *
+   * 与 Root Enrollment 的区别：
+   * - 不创建 Root（Root 必须已存在）
+   * - 不关闭任何入口
+   * - 必须由已认证的 Root 会话发起（调用方负责校验 Session）
+   */
+  async function beginAdditionalCredential({ principalId = 'user-root', origin, userAgent = '' } = {}) {
+    assertOriginAllowed(origin, { origins });
+
+    const state = store.getRootEnrollmentState();
+    if (state.status !== 'enrolled') {
+      throw authDomainError(
+        AUTH_DOMAIN_ERROR.ROOT_NOT_ENROLLED,
+        'Root 尚未注册，不能添加额外凭据',
+      );
+    }
+    if (state.enrolledPrincipalId !== principalId) {
+      throw authDomainError(
+        AUTH_DOMAIN_ERROR.REGISTRATION_FAILED,
+        '只能为本主体添加凭据',
+      );
+    }
+
+    const existing = store.listCredentials({ principalId, includeRevoked: false });
+
+    const options = await generateRegistrationOptions({
+      rpName: cfg.rpName,
+      rpID: cfg.rpId,
+      userID: Buffer.from(principalId, 'utf8'),
+      userName: principalId,
+      userDisplayName: 'Committee Root',
+      attestationType: 'none',
+      // 排除已有凭据，避免重复注册同一认证器
+      excludeCredentials: existing.map((c) => ({
+        id: c.credentialId,
+        transports: c.transports ?? undefined,
+      })),
+      authenticatorSelection: {
+        residentKey: 'preferred',
+        userVerification: cfg.requireUserVerification ? 'required' : 'preferred',
+      },
+      supportedAlgorithmIDs: [-7, -257],
+    });
+
+    store.createChallenge({
+      purpose: CHALLENGE_PURPOSE.REGISTRATION,
+      principalId,
+      payload: { rpId: cfg.rpId, origin, mode: 'additional' },
+      ttlMs: cfg.challengeTtlMs,
+      challengeOverride: options.challenge,
+    });
+
+    store.audit({
+      eventType: 'registration_started',
+      principalId,
+      detail: { mode: 'additional', existingCount: existing.length, origin },
+    });
+
+    return { options, principalId, rpId: cfg.rpId, mode: 'additional' };
+  }
+
+  /**
+   * 完成额外凭据注册。
+   *
+   * 不修改 Root Enrollment 状态；只新增一条凭据。
+   */
+  async function completeAdditionalCredential({
+    principalId = 'user-root', response, origin, expectedChallenge, label = '',
+  } = {}) {
+    assertOriginAllowed(origin, { origins });
+
+    const state = store.getRootEnrollmentState();
+    if (state.status !== 'enrolled') {
+      throw authDomainError(AUTH_DOMAIN_ERROR.ROOT_NOT_ENROLLED, 'Root 尚未注册');
+    }
+
+    store.consumeChallenge({
+      challenge: expectedChallenge,
+      purpose: CHALLENGE_PURPOSE.REGISTRATION,
+      principalId,
+      consumedBy: 'additional-credential',
+    });
+
+    let verification;
+    try {
+      verification = await verifyRegistrationResponse({
+        response,
+        expectedChallenge,
+        expectedOrigin: origin,
+        expectedRPID: cfg.rpId,
+        requireUserVerification: cfg.requireUserVerification,
+      });
+    } catch (error) {
+      store.audit({
+        eventType: 'registration_failed',
+        principalId,
+        detail: { mode: 'additional', reason: String(error?.message ?? error).slice(0, 200) },
+        outcome: 'failed',
+      });
+      throw authDomainError(
+        AUTH_DOMAIN_ERROR.REGISTRATION_FAILED,
+        `额外凭据注册验证失败：${String(error?.message ?? error).slice(0, 160)}`,
+      );
+    }
+
+    if (!verification.verified || !verification.registrationInfo) {
+      throw authDomainError(AUTH_DOMAIN_ERROR.REGISTRATION_FAILED, '注册未被验证通过');
+    }
+
+    const info = verification.registrationInfo;
+    const credential = info.credential ?? {};
+    const credentialId = credential.id ?? info.credentialID;
+    const publicKey = credential.publicKey ?? info.credentialPublicKey;
+    if (!credentialId || !publicKey) {
+      throw authDomainError(
+        AUTH_DOMAIN_ERROR.REGISTRATION_FAILED,
+        '验证结果缺少 credentialId 或 publicKey',
+      );
+    }
+
+    store.addCredential({
+      credentialId,
+      principalId,
+      publicKey: Buffer.from(publicKey),
+      counter: Number(credential.counter ?? info.counter ?? 0),
+      transports: credential.transports ?? [],
+      deviceType: info.credentialDeviceType ?? null,
+      backedUp: info.credentialBackedUp === true,
+      label: String(label).slice(0, 60) || `Passkey ${Date.now().toString(36)}`,
+    });
+
+    store.audit({
+      eventType: 'registration_succeeded',
+      principalId, credentialId,
+      detail: { mode: 'additional', label },
+    });
+
+    return {
+      verified: true,
+      credentialId,
+      principalId,
+      mode: 'additional',
+      credentialCount: store.listCredentials({ principalId }).length,
+    };
+  }
+
+  /**
+   * 修改凭据标签。
+   */
+  function renameCredential({ credentialId, label }) {
+    if (typeof credentialId !== 'string' || credentialId === '') {
+      throw authDomainError(AUTH_DOMAIN_ERROR.INVALID_INPUT, 'credentialId 必填');
+    }
+    store.renameCredential({ credentialId, label: String(label ?? '').slice(0, 60) });
+    return store.getCredential(credentialId);
+  }
+
+  /**
+   * 撤销凭据（保护最后一个）。
+   *
+   * 撤销最后一个 active 凭据会导致无法登录，因此默认拒绝。
+   */
+  function revokeCredential({ credentialId, principalId = 'user-root', reason = '', force = false }) {
+    const active = store.listCredentials({ principalId });
+    const target = active.find((c) => c.credentialId === credentialId);
+    if (!target) {
+      throw authDomainError(AUTH_DOMAIN_ERROR.CREDENTIAL_NOT_FOUND, '凭据不存在或已撤销');
+    }
+    if (active.length <= 1 && force !== true) {
+      throw authDomainError(
+        AUTH_DOMAIN_ERROR.CREDENTIAL_REVOKED,
+        '这是最后一个 active 凭据，撤销后将无法登录。'
+        + '请先注册第二把 Passkey，或在明确知情时使用 force。',
+      );
+    }
+    return store.revokeCredential({ credentialId, reason });
+  }
+
+  /**
    * 开始认证（登录）。
    */
   async function beginAuthentication({ principalId = 'user-root', origin, userAgent = '' } = {}) {
@@ -437,6 +617,8 @@ export function createWebAuthnService({ store, policy = {}, now = () => Date.now
     requireUserVerification: cfg.requireUserVerification,
 
     beginRootEnrollment, completeRootEnrollment,
+    beginAdditionalCredential, completeAdditionalCredential,
+    renameCredential, revokeCredential,
     beginAuthentication, completeAuthentication,
     validateSession, logout,
 
@@ -451,6 +633,22 @@ export function createWebAuthnService({ store, policy = {}, now = () => Date.now
         enrolledAt: state.enrolledAt,
         credentialCount: creds.length,
         policyVersion: state.policyVersion,
+        // 凭据冗余健康度：>=2 才算有恢复冗余
+        hasRedundancy: creds.length >= 2,
+        redundancyWarning: creds.length === 0
+          ? '没有任何可用凭据，无法登录'
+          : (creds.length === 1
+            ? '只有一把 Passkey：丢失后将无法登录，建议注册第二把'
+            : null),
+        credentials: creds.map((c) => ({
+          credentialIdPrefix: String(c.credentialId).slice(0, 12),
+          label: c.label,
+          createdAt: c.createdAt,
+          lastUsedAt: c.lastUsedAt,
+          status: c.status,
+          deviceType: c.deviceType,
+          backedUp: c.backedUp,
+        })),
       };
     },
   });

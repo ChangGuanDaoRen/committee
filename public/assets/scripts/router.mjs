@@ -11,6 +11,7 @@ export const ROUTES = Object.freeze([
   { path: '/knowledge', label: 'Knowledge & Archive', view: 'knowledge' },
   { path: '/migration', label: 'Migration Center', view: 'migration' },
   { path: '/security', label: 'Security Center', view: 'security' },
+  { path: '/operations', label: 'Operations Center', view: 'operations' },
   { path: '/system', label: 'System & Integrity', view: 'system' },
 ]);
 

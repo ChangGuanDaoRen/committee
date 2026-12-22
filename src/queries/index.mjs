@@ -19,7 +19,8 @@ import { authError, AUTH_ERROR } from '../authorization/errors.mjs';
  * @param {function} deps.assertContext 本实例绑定的上下文校验
  * @param {function} [deps.now]
  */
-export function createQueryFacade({ store, runStore, journal, assertContext, now = () => Date.now() }) {
+export function createQueryFacade({
+  integrityAuditor = null, store, runStore, journal, assertContext, now = () => Date.now() }) {
   /**
    * 通用授权检查：验证身份 + 评估组织策略。
    *
@@ -407,9 +408,83 @@ export function createQueryFacade({ store, runStore, journal, assertContext, now
         createdAt: a.createdAt,
       }));
     },
+    /**
+     * 列出与调用者可读 Run 相关的 Outbox 命令。
+     *
+     * 归属过滤与 listRuns 一致：看不到 Run 就看不到它的派发状态。
+     */
+    listOutbox: (actorContext, { committeeId }) => {
+      const runs = runtime.listRuns(actorContext, { committeeId });
+      const ids = new Set(runs.map((r) => r.runId));
+      return (typeof runStore.listOutbox === 'function' ? runStore.listOutbox() : [])
+        .filter((o) => ids.has(o.runId))
+        .map((o) => ({
+          commandId: o.commandId,
+          runId: o.runId,
+          adapterId: o.adapterId,
+          state: o.state,
+          attempts: o.attempts,
+          lastError: o.lastError,
+          containerId: o.containerId,
+          dispatchedAt: o.dispatchedAt,
+          acknowledgedAt: o.acknowledgedAt,
+          leaseUntilMs: o.leaseUntilMs,
+        }));
+    },
   });
 
   // ---- Execution（Tool Journal 独立门禁）----
+
+  /**
+   * Recovery 诊断（POC-09）。
+   *
+   * 只返回「与调用者可读 Run 相关」的诊断信息：
+   * 未完成 Run、过期 Lease、孤儿 Outbox、outcome_unknown。
+   *
+   * 不返回底层 Store 对象，不返回其他主体的 Run。
+   */
+  function recovery(actorContext, { committeeId }) {
+    // 复用 listRuns 的授权与归属过滤
+    const runs = runtime.listRuns(actorContext, { committeeId });
+    const visibleRunIds = new Set(runs.map((r) => r.runId));
+
+    const allOutbox = typeof runStore.listOutbox === 'function'
+      ? runStore.listOutbox() : [];
+    const myOutbox = allOutbox.filter((o) => visibleRunIds.has(o.runId));
+
+    const expired = typeof runStore.listExpiredLeases === 'function'
+      ? runStore.listExpiredLeases().filter((o) => visibleRunIds.has(o.runId))
+      : [];
+
+    // 孤儿 = Outbox 指向的 Run 在投影里不存在
+    const allRunIds = new Set(
+      (typeof runStore.listRuns === 'function' ? runStore.listRuns() : [])
+        .map((r) => r.runId),
+    );
+    const orphans = myOutbox.filter((o) => !allRunIds.has(o.runId));
+
+    return {
+      runs,
+      expired,
+      orphans,
+      outcomeUnknown: runs.filter((r) => r.status === 'outcome_unknown'),
+    };
+  }
+
+  /**
+   * 完整性审计（POC-09）。
+   *
+   * 需要显式授权：审计会暴露跨域结构信息，不能对任意调用者开放。
+   */
+  function integrityAudit() {
+    if (typeof integrityAuditor !== 'function') {
+      throw authError(
+        AUTH_ERROR.POLICY_DENIED,
+        '本实例未配置完整性审计器',
+      );
+    }
+    return integrityAuditor();
+  }
 
   const execution = Object.freeze({
     /** 列出 Tool Invocation：需要独立的 audit.tool-invocation.read，且只看自己的。 */
@@ -545,5 +620,7 @@ export function createQueryFacade({ store, runStore, journal, assertContext, now
     runtime,
     execution,
     dashboard,
+    recovery,
+    integrityAudit,
   });
 }

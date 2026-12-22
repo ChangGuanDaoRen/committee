@@ -621,6 +621,10 @@ export function openCommittee({
   // Server 与外部消费者只能通过这里读数据；不暴露 store / runStore / journal。
   const queryFacade = createQueryFacade({
     store, runStore, journal, assertContext: boundAssertContext, now,
+    // 完整性审计器：只读，不修复
+    integrityAuditor: () => runIntegrityAudit({
+      store, runStore, journal, knowledgeStore, contentStore, authStore,
+    }),
   });
 
   /**
@@ -1047,6 +1051,11 @@ export function openCommittee({
     // POC-08：动态安全状态
     security: Object.freeze({
       getPosture: getSecurityPosture,
+      /** 探测 Sandbox/Docker 环境（Operations Center 用）。 */
+      sandboxEnvironment: async () => {
+        const { inspectSandboxEnvironment } = await import('./runtime/sandbox/sandbox-inspector.mjs');
+        return inspectSandboxEnvironment();
+      },
       scanApiBoundary: () => scanApiBoundary({
         srcDir: import.meta.dirname ?? path.join(process.cwd(), 'src'),
       }),
@@ -1070,6 +1079,8 @@ export function openCommittee({
       execution: queryFacade.execution,
       dashboard: queryFacade.dashboard,
       readableCommittees: queryFacade.readableCommittees,
+      recovery: queryFacade.recovery,
+      integrityAudit: queryFacade.integrityAudit,
     }),
     bootstrap,
     // journal / approvals 是运行期基础设施，只读能力通过 queries 暴露；

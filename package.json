@@ -53,7 +53,10 @@
     "restore:staging": "node scripts/backup-cli.mjs restore-staging",
     "docker:verify": "node scripts/docker-verify.mjs",
     "test:docker-worker": "node --test tests/docker/",
-    "test:outbox": "node --test tests/runtime/outbox-dispatcher-recovery.test.mjs"
+    "test:outbox": "node --test tests/runtime/outbox-dispatcher-recovery.test.mjs",
+    "poc09": "node scripts/poc-09-demo.mjs",
+    "ops:status": "node scripts/ops-status.mjs",
+    "recovery:scan": "node scripts/recovery-scan.mjs"
   },
   "dependencies": {
     "@simplewebauthn/server": "14.2.1"

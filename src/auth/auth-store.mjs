@@ -351,6 +351,18 @@ export function openAuthStore({ file, busyTimeoutMs = 5000, now = () => Date.now
     db.run('UPDATE auth_credential SET counter = ?, last_used_at = ? WHERE credential_id = ?', newCounter, nowIso(), credentialId);
   }
 
+  /** 修改凭据设备标签（只改标签，不动公钥/计数器）。 */
+  function renameCredential({ credentialId, label }) {
+    const result = db.run(
+      'UPDATE auth_credential SET label = ? WHERE credential_id = ?',
+      String(label ?? '').slice(0, 60), credentialId,
+    );
+    if (Number(result?.changes ?? 0) !== 1) {
+      throw authDomainError(AUTH_DOMAIN_ERROR.CREDENTIAL_NOT_FOUND, '凭据不存在');
+    }
+    return true;
+  }
+
   function revokeCredential({ credentialId, reason = '' }) {
     const result = db.run(`UPDATE auth_credential SET status = 'revoked', revoked_at = ?, revoked_reason = ?
        WHERE credential_id = ? AND status = 'active'`, nowIso(), reason, credentialId);
@@ -572,7 +584,7 @@ export function openAuthStore({ file, busyTimeoutMs = 5000, now = () => Date.now
     policyVersion: AUTH_POLICY_VERSION,
 
     createChallenge, consumeChallenge, purgeExpiredChallenges,
-    addCredential, getCredential, listCredentials, updateCounter, revokeCredential,
+    addCredential, getCredential, listCredentials, updateCounter, revokeCredential, renameCredential,
     createSession, validateSession, revokeSession, listSessions,
     recordFailure, checkRateLimit, clearRateLimit,
     getRootEnrollmentState, markRootEnrolled,

@@ -300,6 +300,125 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.8.0' }
     };
   }
 
+  // ---- Operations Center（POC-09）----
+
+  /**
+   * Runtime Operations：Run / Outbox / Worker 状态。
+   *
+   * 只读。取消与重试走独立端点，且不直接操作 Docker。
+   */
+  function runtimeOperations(ctx) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    // 复用受控查询（Run 只看自己的，且需要 runtime.run.read 授权）
+    const runs = committee.queries.runtime.listRuns(actor, { committeeId });
+    // Outbox 状态也通过受控查询获取（与 Run 同一归属过滤）
+    const myOutbox = committee.queries.runtime.listOutbox
+      ? committee.queries.runtime.listOutbox(actor, { committeeId })
+      : [];
+
+    return {
+      runs: runs.map((r) => ({
+        runId: r.runId,
+        status: r.status,
+        adapterId: r.adapterId,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+      })),
+      outbox: myOutbox.map((o) => ({
+        commandId: o.commandId,
+        runId: o.runId,
+        state: o.state,
+        attempts: o.attempts,
+        lastError: o.lastError,
+        containerId: o.containerId,
+        dispatchedAt: o.dispatchedAt,
+        acknowledgedAt: o.acknowledgedAt,
+        leaseUntilMs: o.leaseUntilMs,
+      })),
+      counts: {
+        total: runs.length,
+        active: runs.filter((r) => !['completed', 'failed', 'cancelled', 'outcome_unknown']
+          .includes(r.status)).length,
+        outcomeUnknown: runs.filter((r) => r.status === 'outcome_unknown').length,
+        pendingOutbox: myOutbox.filter((o) => o.state === 'pending').length,
+        unknownOutbox: myOutbox.filter((o) => o.state === 'outcome_unknown').length,
+      },
+    };
+  }
+
+  /**
+   * Sandbox Operations：Docker 与容器状态。
+   *
+   * 不返回 Docker 原始命令接口，只返回聚合状态。
+   */
+  async function sandboxOperations(ctx) {
+    actorOf(ctx);
+    const env = await committee.security.sandboxEnvironment?.() ?? null;
+    return {
+      docker: env
+        ? {
+          available: env.dockerAvailable,
+          engineVersion: env.dockerEngineVersion,
+          errorKind: env.dockerErrorKind,
+          osIsolationAvailable: env.osIsolationAvailable,
+          verdict: env.verdict,
+        }
+        : { available: false, note: '未探测' },
+      // 明确：本阶段 Worker 容器化代码已实现，但本机无 Docker 无法实跑
+      workerContainerized: 'implemented_not_verified',
+      note: 'Worker 容器化已实现（Docker Worker Adapter）；本机无 Docker Engine 时 fail-closed',
+    };
+  }
+
+  /**
+   * Recovery Operations：未完成 Run、过期 Lease、孤儿容器、完整性问题。
+   *
+   * 只读诊断。重试走独立端点且只允许明确安全的命令。
+   */
+  function recoveryOperations(ctx) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    // 只通过受控查询；生产模式下 queries 仍可用（只是数据为空）
+    const diagnostics = committee.queries.recovery
+      ? committee.queries.recovery(actor, { committeeId })
+      : null;
+    if (!diagnostics) {
+      return { available: false, reason: '本实例不提供 Recovery 诊断查询' };
+    }
+    const { runs, expired, orphans } = diagnostics;
+
+    return {
+      available: true,
+      activeRuns: runs.filter((r) => !['completed', 'failed', 'cancelled', 'outcome_unknown']
+        .includes(r.status)).map((r) => ({ runId: r.runId, status: r.status })),
+      expiredLeases: expired.map((o) => ({
+        commandId: o.commandId, runId: o.runId, leaseUntilMs: o.leaseUntilMs,
+      })),
+      orphanOutbox: orphans.map((o) => ({
+        commandId: o.commandId, runId: o.runId, state: o.state,
+      })),
+      outcomeUnknown: runs.filter((r) => r.status === 'outcome_unknown')
+        .map((r) => ({ runId: r.runId })),
+      counts: {
+        activeRuns: runs.filter((r) => !['completed', 'failed', 'cancelled', 'outcome_unknown']
+          .includes(r.status)).length,
+        expiredLeases: expired.length,
+        orphanOutbox: orphans.length,
+        outcomeUnknown: runs.filter((r) => r.status === 'outcome_unknown').length,
+      },
+    };
+  }
+
+  /** 完整性审计（只读，不修复）。 */
+  function integrityAudit(ctx) {
+    actorOf(ctx);
+    if (typeof committee.queries.integrityAudit !== 'function') {
+      return { available: false, reason: '本实例不提供完整性审计查询' };
+    }
+    return committee.queries.integrityAudit();
+  }
+
   /** 备份状态（需要登录）。 */
   function backupStatus(ctx) {
     actorOf(ctx);
@@ -321,6 +440,7 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.8.0' }
     createKnowledgeItem, addKnowledgeVersion, archiveKnowledgeItem,
     migrationSources, migrationStatus,
     rootStatus, securityPosture, sqliteEncryption, authDiagnostics, backupStatus,
+    runtimeOperations, sandboxOperations, recoveryOperations, integrityAudit,
     requireSession, actorOf, requireCommitteeId,
   });
 }

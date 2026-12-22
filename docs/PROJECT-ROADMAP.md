@@ -27,7 +27,8 @@
 | POC-05 | 治理内核：Meeting / Proposal / Vote / Decision / Minutes | **已完成** |
 | POC-06 | 本地控制台、知识档案与旧项目 dry-run 迁移 | **已完成** |
 | POC-07 | 安全边界加固、Sandbox、加密、Posture | **已完成** |
-| POC-08 | 持久化密钥、Passkey、统一备份、审批门禁、Security Center | **已实现，待验收** |
+| POC-08 | 持久化密钥、Passkey、统一备份、审批门禁、Security Center | **已完成** |
+| POC-09 | 原子 Outbox、Docker Worker、Apply Restore、完整性审计、Operations | **已实现，待验收** |
 
 ## 三、逐阶段说明
 
@@ -292,7 +293,7 @@ Governance 激活门禁、统一备份管理器、Security Center UI。
 这些依赖真实 Root 初始化或跨 Store 一致性设计，在 Root 未初始化、
 Docker 不可用的前提下强行实现会产出无法验证的代码。
 
-### POC-08 —— 已实现，待验收
+### POC-08 —— 已完成
 
 目标：把 Committee 从「具备可验证安全边界的单机系统」推进为
 「具有持久化身份、可验证隔离、可靠密钥、统一备份与安全状态控制台」。
@@ -321,15 +322,44 @@ Docker 不可用的前提下强行实现会产出无法验证的代码。
 **未交付**（如实）：Apply Restore 自动执行、真实 Docker 验证、
 Worker 容器化、凭据丢失恢复路径、TLS。
 
-### POC-09 —— 待批准
+### POC-09 —— 已实现，待验收
 
-候选范围（依 POC-08 真实结果制定）：
+目标：把 Committee 从「具备安全基础设施的单机原型」推进到
+「能在严格隔离边界内可靠运行任务，并在异常后恢复状态」。
 
-- Worker 容器化（把独立进程真正放进容器，才能验证 Worker 级隔离）。
-- 凭据丢失恢复路径（需你设计并批准）。
-- Apply Restore 的安全执行器（目录切换 + 回滚）。
-- 跨 Store 引用完整性校验。
-- TLS 与 Secure Cookie。
+已实现：
+
+- **P0 缺陷修复**：RunRequested 与 Outbox 原子提交（消除僵尸 Run）、
+  `buildDockerArgs` 自行校验挂载（修复 fail-open）。
+- **P1 运行可靠性**：Outbox 状态机（DB v2 + 迁移）、原子认领 + Lease、
+  Dispatcher、RunRecoveryManager（五种决策，**不确定不重试**）。
+- **P2 容器化**：DockerWorkerAdapter（满足 Adapter 合同）、
+  ContainerLauncher、WorkspaceManager、BuildContext 白名单、ImageManifest。
+- **P4 Apply Restore**：版本化目录 + 原子切换、九步流程、
+  每步失败可回滚、拒绝系统目录。
+- **P5 完整性审计**：五域引用校验，**只报告不修复**。
+- **P6 多 Passkey**：注册第 2/3 把、标签管理、撤销保护、
+  **无万能重置入口**。
+- **P7 Operations Center**：Runtime / Sandbox / Recovery / Integrity 视图
+  + 4 个受控 API。
+- **P8 CI**：三 Job（Windows Platform / Linux Unit / Linux Docker）。
+
+本机实测：`security_ready_for_review`、`ROOT NOT ENROLLED`、
+`DOCKER_INTEGRATION_NOT_RUN`（17 项 Docker 测试 skip）、
+`sqlite_encryption_unavailable`。
+
+**未交付**（如实）：真实 Docker 验证、进程级数据目录锁、
+Worker 容器真实隔离证明、跨设备密钥恢复、TLS。
+
+### POC-10 —— 待批准
+
+候选范围（依 POC-09 真实结果制定）：
+
+- 进程级数据目录锁（PID + Instance ID + Lease，防多实例写入）。
+- 真实 Docker 环境下的 17 项隔离验证。
+- Worker 容器化的真实端到端证明（Bridge 在容器内通信）。
+- 跨设备密钥恢复（需你设计并批准）。
+- TLS 与 Secure Cookie（若需要远程访问）。
 - 多用户 / 角色区分。
 
 ## 四、必须由你决定的事项
