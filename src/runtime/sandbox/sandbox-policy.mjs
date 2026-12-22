@@ -122,7 +122,30 @@ export function validateSandboxRequest(request) {
 }
 
 /** 生成 Docker 启动参数（供 Docker Provider 使用，也便于测试断言）。 */
-export function buildDockerArgs({ image, mounts = [], limits = {}, command = [], env = [] }) {
+export function buildDockerArgs({
+  image, mounts = [], limits = {}, command = [], env = [],
+  writableRunRoot = null,
+}) {
+  // ---- 安全前置：必须自己校验，不能假设调用方已经校验过 ----
+  // POC-09 修复的真实 fail-open：POC-07 的 buildDockerArgs 直接遍历 mounts
+  // 拼参数，不做任何检查。任何调用方只要绕过 validateSandboxRequest，
+  // 就能把 /var/run/docker.sock 挂进容器——等于把宿主机 root 交出去。
+  const validated = validateSandboxRequest({
+    networkMode: 'none',
+    mounts,
+    resourceLimits: limits,
+    writableRunRoot,
+  });
+  if (!validated.ok) {
+    const first = validated.problems[0];
+    const err = sandboxError(
+      first.code ?? SANDBOX_ERROR.POLICY_VIOLATION,
+      first.message ?? 'Sandbox 参数不合规',
+      { problems: validated.problems },
+    );
+    throw err;
+  }
+
   const merged = { ...DEFAULT_RESOURCE_LIMITS, ...limits };
   const args = [
     'run', '--rm',

@@ -8,7 +8,7 @@
 // 本文件只定义 runtime.db 的结构与版本。不引用 org 或 journal 的任何表。
 
 /** 数据库结构版本。变更必须提升并写迁移。 */
-export const RUN_DB_SCHEMA_VERSION = 1;
+export const RUN_DB_SCHEMA_VERSION = 2;
 
 /** Run 事件结构版本。 */
 export const RUN_EVENT_SCHEMA_VERSION = 1;
@@ -39,12 +39,29 @@ export const RUN_EVENT_TYPES = Object.freeze([
 export const RUN_EVENT_TYPE_SET = new Set(RUN_EVENT_TYPES);
 
 /** Outbox 状态。 */
+/**
+ * Outbox 状态机（POC-09）。
+ *
+ * pending    → 待派发
+ * claimed    → Dispatcher 已认领（带 Lease）
+ * dispatching→ 正在启动 Worker/容器
+ * delivered  → Worker 已确认启动
+ * acknowledged → 已有终态事件落库
+ * retryable  → 明确可安全重试
+ * blocked    → 明确不能派发（配置/前置失败）
+ * outcome_unknown → 派发结果不确定，禁止自动重试
+ * dead_letter→ 人工介入
+ */
 export const OUTBOX_STATES = Object.freeze([
   'pending',
+  'claimed',
   'dispatching',
   'delivered',
+  'acknowledged',
+  'retryable',
   'blocked',
   'outcome_unknown',
+  'dead_letter',
 ]);
 
 export const OUTBOX_STATE_SET = new Set(OUTBOX_STATES);
@@ -133,10 +150,20 @@ export function runSchemaStatements() {
        attempts INTEGER NOT NULL DEFAULT 0,
        last_error TEXT,
        created_at TEXT NOT NULL,
-       updated_at TEXT NOT NULL
+       updated_at TEXT NOT NULL,
+       request_fingerprint TEXT,
+       lease_until_ms INTEGER,
+       claimed_by TEXT,
+       claimed_at TEXT,
+       container_id TEXT,
+       worker_pid TEXT,
+       dispatched_at TEXT,
+       acknowledged_at TEXT
      )`,
 
     `CREATE INDEX IF NOT EXISTS idx_run_outbox_state ON run_outbox (state)`,
+    `CREATE INDEX IF NOT EXISTS idx_run_outbox_run ON run_outbox (run_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_run_outbox_lease ON run_outbox (state, lease_until_ms)`,
 
     // Artifact 元数据（内容在文件系统，这里只记引用与哈希）
     `CREATE TABLE IF NOT EXISTS run_artifact (

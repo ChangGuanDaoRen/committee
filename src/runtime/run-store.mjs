@@ -45,6 +45,9 @@ function sha256(text) {
 
 function nowIso() { return new Date().toISOString(); }
 
+/** 当前毫秒时间戳（Lease 计算用）。 */
+function nowMs() { return Date.now(); }
+
 /**
  * 打开 Runtime Run Store。
  *
@@ -67,6 +70,30 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
       `数据库版本 ${existingVersion} 高于本程序支持的 ${RUN_DB_SCHEMA_VERSION}，拒绝打开`,
       { code: RUN_ERROR.DB_SCHEMA_TOO_NEW, details: { existingVersion, supported: RUN_DB_SCHEMA_VERSION } },
     );
+  }
+
+  // ---- v1 → v2 迁移：补 Outbox 派发元数据列 ----
+  // 老库（POC-04~08）的 run_outbox 只有基础列。CREATE TABLE IF NOT EXISTS
+  // 不会补列，所以必须显式检查并 ALTER TABLE。
+  if (existingVersion >= 1 && existingVersion < 2) {
+    const existingCols = new Set(
+      db.all('PRAGMA table_info(run_outbox)').map((r) => r.name),
+    );
+    const needed = [
+      ['request_fingerprint', 'TEXT'],
+      ['lease_until_ms', 'INTEGER'],
+      ['claimed_by', 'TEXT'],
+      ['claimed_at', 'TEXT'],
+      ['container_id', 'TEXT'],
+      ['worker_pid', 'TEXT'],
+      ['dispatched_at', 'TEXT'],
+      ['acknowledged_at', 'TEXT'],
+    ];
+    for (const [name, type] of needed) {
+      if (!existingCols.has(name)) {
+        db.exec(`ALTER TABLE run_outbox ADD COLUMN ${name} ${type}`);
+      }
+    }
   }
 
   // ---- 初始化（幂等）----
@@ -112,7 +139,20 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
     if (!Array.isArray(inputs) || inputs.length === 0) {
       throw new RunStoreError('appendEvents 需要非空数组', { code: RUN_ERROR.INVALID_INPUT });
     }
-    return db.transaction(() => {
+    return db.transaction(() => appendEventsInTransaction(inputs, { expectedStreamSequence }));
+  }
+
+  /**
+   * 在**调用方已开启的事务**内追加事件。
+   *
+   * 这是原子 Outbox 的基础：RunRequested 事件与 Outbox 行必须在同一事务里
+   * 提交或回滚。拆成两次事务会留下「Run 已存在但 Outbox 缺失」的窗口——
+   * 那种 Run 永远不会被派发，也永远不会到终态，成为僵尸。
+   *
+   * 注意：本函数不自开事务，必须在 db.transaction() 内调用。
+   */
+  function appendEventsInTransaction(inputs, { expectedStreamSequence = null } = {}) {
+    {
       const actual = currentStreamSequence();
       if (expectedStreamSequence !== null && expectedStreamSequence !== actual) {
         throw new RunStoreError(
@@ -193,7 +233,7 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
       }
 
       return { applied, streamSequence: streamSeq };
-    });
+    }
   }
 
   function appendEvent(input, options) {
@@ -216,16 +256,170 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
     return row ? rowToRun(row) : null;
   }
 
-  function listRuns({ principalId = null, status = null } = {}) {
+  function listRuns({ principalId = null, status = null, limit = null } = {}) {
     const where = [];
     const params = [];
     if (principalId !== null) { where.push('principal_id = ?'); params.push(principalId); }
     if (status !== null) { where.push('status = ?'); params.push(status); }
-    const sql = `SELECT * FROM run_projection ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC`;
+    let sql = `SELECT * FROM run_projection ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC`;
+    if (limit !== null && Number.isInteger(limit) && limit > 0) {
+      sql += ' LIMIT ?';
+      params.push(limit);
+    }
     return db.all(sql, ...params).map(rowToRun);
   }
 
+  /**
+   * 读取某个 Run 的全部事件（按 run_sequence 升序）。
+   *
+   * Recovery 需要它来判断「是否派发过」「是否已确认」「是否已记 outcome_unknown」。
+   */
+  function listRunEvents(runId) {
+    return db.all(
+      'SELECT * FROM run_event WHERE run_id = ? ORDER BY run_sequence ASC',
+      runId,
+    ).map(rowToEvent);
+  }
+
   // ---- Outbox ----
+
+  /**
+   * 原子提交：Run 事件 + Outbox 命令在同一事务。
+   *
+   * 这是 POC-09 的核心修复。POC-08 的 startRun 先 appendEvents（自带事务提交），
+   * 再 putOutbox（另一事务），中间崩溃就留下「有 Run 无 Outbox」的僵尸 Run：
+   * 永远不派发、永远不到终态、Recovery 也无从判断它该不该跑。
+   *
+   * 语义：
+   * - 事件写失败 → 整体回滚，Outbox 不存在
+   * - Outbox 写失败 → 整体回滚，事件不存在
+   * - 两者同时成功 → 返回 { events, outbox }
+   */
+  function appendEventsWithOutbox(
+    inputs,
+    outboxInput,
+    { expectedStreamSequence = null } = {},
+  ) {
+    if (!Array.isArray(inputs) || inputs.length === 0) {
+      throw new RunStoreError('appendEventsWithOutbox 需要非空事件数组', {
+        code: RUN_ERROR.INVALID_INPUT,
+      });
+    }
+    if (!outboxInput || typeof outboxInput.commandId !== 'string' || outboxInput.commandId === '') {
+      throw new RunStoreError('appendEventsWithOutbox 需要 commandId', {
+        code: RUN_ERROR.INVALID_INPUT,
+      });
+    }
+    const state = outboxInput.state ?? 'pending';
+    if (!OUTBOX_STATE_SET.has(state)) {
+      throw new RunStoreError(`非法 Outbox 状态：${state}`, { code: RUN_ERROR.OUTBOX_INVALID_STATE });
+    }
+
+    return db.transaction(() => {
+      const events = appendEventsInTransaction(inputs, { expectedStreamSequence });
+      putOutboxInTransaction({
+        commandId: outboxInput.commandId,
+        runId: outboxInput.runId,
+        adapterId: outboxInput.adapterId,
+        payload: outboxInput.payload ?? {},
+        state,
+        requestFingerprint: outboxInput.requestFingerprint ?? null,
+        leaseMs: outboxInput.leaseMs ?? null,
+      });
+      return { events, outbox: getOutbox(outboxInput.commandId) };
+    });
+  }
+
+  /** 在调用方事务内写 Outbox 行。 */
+  function putOutboxInTransaction({
+    commandId, runId, adapterId, payload, state = 'pending',
+    requestFingerprint = null,
+  }) {
+    if (!OUTBOX_STATE_SET.has(state)) {
+      throw new RunStoreError(`非法 Outbox 状态：${state}`, { code: RUN_ERROR.OUTBOX_INVALID_STATE });
+    }
+    const at = nowIso();
+    db.run(
+      `INSERT INTO run_outbox
+       (command_id, run_id, adapter_id, payload_json, state, attempts,
+        created_at, updated_at, request_fingerprint)
+       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+      commandId, runId, adapterId, canonicalJson(payload), state, at, at, requestFingerprint,
+    );
+  }
+
+  /**
+   * 原子认领一条待派发命令（Dispatcher 用）。
+   *
+   * 用条件 UPDATE + changes 检查实现「只有一方能认领」，
+   * 不需要应用层锁，也不需要依赖读后写。
+   *
+   * @returns {object|null} 认领成功返回 Outbox 行；失败返回 null
+   */
+  function claimOutbox({ commandId, leaseMs = 60000, claimedBy = null } = {}) {
+    const at = nowIso();
+    const leaseUntilMs = nowMs() + leaseMs;
+    const result = db.run(
+      `UPDATE run_outbox
+       SET state = 'claimed', attempts = attempts + 1, updated_at = ?,
+           lease_until_ms = ?, claimed_by = ?, claimed_at = ?
+       WHERE command_id = ? AND state IN ('pending', 'retryable')`,
+      at, leaseUntilMs, claimedBy, at, commandId,
+    );
+    if (Number(result?.changes ?? 0) !== 1) return null;
+    return getOutbox(commandId);
+  }
+
+  /** 认领下一条可派发命令（按创建时间 FIFO）。 */
+  function claimNextOutbox({ leaseMs = 60000, claimedBy = null } = {}) {
+    const candidate = db.get(
+      `SELECT command_id FROM run_outbox
+       WHERE state IN ('pending', 'retryable')
+       ORDER BY created_at ASC, command_id ASC
+       LIMIT 1`,
+    );
+    if (!candidate) return null;
+    return claimOutbox({ commandId: candidate.command_id, leaseMs, claimedBy });
+  }
+
+  /** 更新派发状态（含容器/Worker 身份与错误）。 */
+  function updateOutboxDispatch(commandId, {
+    state, error = null, bumpAttempts = false,
+    containerId = undefined, workerPid = undefined,
+    dispatchedAt = undefined, acknowledgedAt = undefined,
+    leaseUntilMs = undefined,
+  } = {}) {
+    if (!OUTBOX_STATE_SET.has(state)) {
+      throw new RunStoreError(`非法 Outbox 状态：${state}`, { code: RUN_ERROR.OUTBOX_INVALID_STATE });
+    }
+    const at = nowIso();
+    db.run(
+      `UPDATE run_outbox
+       SET state = ?, last_error = ?, attempts = attempts + ?, updated_at = ?,
+           container_id = COALESCE(?, container_id),
+           worker_pid = COALESCE(?, worker_pid),
+           dispatched_at = COALESCE(?, dispatched_at),
+           acknowledged_at = COALESCE(?, acknowledged_at),
+           lease_until_ms = COALESCE(?, lease_until_ms)
+       WHERE command_id = ?`,
+      state, error, bumpAttempts ? 1 : 0, at,
+      containerId ?? null, workerPid ?? null,
+      dispatchedAt ?? null, acknowledgedAt ?? null, leaseUntilMs ?? null,
+      commandId,
+    );
+    return getOutbox(commandId);
+  }
+
+  /** 列出 Lease 已过期的认领中命令（Recovery 用）。 */
+  function listExpiredLeases({ atMs = nowMs() } = {}) {
+    return db.all(
+      `SELECT * FROM run_outbox
+       WHERE state = 'claimed' AND lease_until_ms IS NOT NULL AND lease_until_ms < ?
+       ORDER BY lease_until_ms ASC`,
+      atMs,
+    ).map(rowToOutbox);
+  }
+
   function putOutbox({ commandId, runId, adapterId, payload, state = 'pending' }) {
     if (!OUTBOX_STATE_SET.has(state)) {
       throw new RunStoreError(`非法 Outbox 状态：${state}`, { code: RUN_ERROR.OUTBOX_INVALID_STATE });
@@ -348,7 +542,13 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
     readRunEvents,
     getRun,
     listRuns,
+    listRunEvents,
     putOutbox,
+    appendEventsWithOutbox,
+    claimOutbox,
+    claimNextOutbox,
+    updateOutboxDispatch,
+    listExpiredLeases,
     updateOutboxState,
     getOutbox,
     listOutbox,
@@ -433,6 +633,15 @@ function rowToOutbox(row) {
     lastError: row.last_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    requestFingerprint: row.request_fingerprint ?? null,
+    leaseUntilMs: row.lease_until_ms === null || row.lease_until_ms === undefined
+      ? null : Number(row.lease_until_ms),
+    claimedBy: row.claimed_by ?? null,
+    claimedAt: row.claimed_at ?? null,
+    containerId: row.container_id ?? null,
+    workerPid: row.worker_pid ?? null,
+    dispatchedAt: row.dispatched_at ?? null,
+    acknowledgedAt: row.acknowledged_at ?? null,
   };
 }
 

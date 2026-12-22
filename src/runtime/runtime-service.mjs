@@ -188,37 +188,35 @@ export function createRuntimeService({
       text,
     };
 
-    runStore.appendEvents(
-      [{
-        runId,
-        eventType: 'RunRequested',
-        adapterId: resolved.record.adapterId,
-        payload: requestPayload,
-        idempotencyKey: `requested:${runRequestId}`,
-      }],
-      { expectedStreamSequence: runStore.currentStreamSequence() },
-    );
-
-    // Outbox 与 RunRequested 必须同事务：这里用同一事务补写（appendEvents 已提交，
-    // 所以用独立事务写 Outbox，但失败必须回滚整个 Run 状态 → 标记 blocked）
+    // ---- RunRequested 与 Outbox 必须在**同一事务**提交 ----
+    // POC-08 缺陷：先 appendEvents（自带事务已提交），再 putOutbox（另一事务）。
+    // 中间崩溃会留下「有 Run 无 Outbox」的僵尸 Run——永不派发、永不到终态、
+    // Recovery 也无从判断它该不该跑。POC-09 改为原子提交：
+    // 事件写失败或 Outbox 写失败都整体回滚，不会留下半截状态。
     try {
-      runStore.putOutbox({
-        commandId,
-        runId,
-        adapterId: resolved.record.adapterId,
-        payload: { runId, text, requestFingerprint: fingerprint },
-        state: 'pending',
-      });
+      runStore.appendEventsWithOutbox(
+        [{
+          runId,
+          eventType: 'RunRequested',
+          adapterId: resolved.record.adapterId,
+          payload: requestPayload,
+          idempotencyKey: `requested:${runRequestId}`,
+        }],
+        {
+          commandId,
+          runId,
+          adapterId: resolved.record.adapterId,
+          payload: { runId, text, requestFingerprint: fingerprint },
+          state: 'pending',
+          requestFingerprint: fingerprint,
+        },
+        { expectedStreamSequence: runStore.currentStreamSequence() },
+      );
     } catch (error) {
-      // Outbox 写失败：Run 不能继续派发，明确进入 blocked 而不是静默跳过
-      appendRunEvent({
-        runId,
-        eventType: 'RunFailed',
-        adapterId: resolved.record.adapterId,
-        payload: { errorCode: 'RUNTIME_OUTBOX_WRITE_FAILED', detail: String(error?.message ?? error).slice(0, 200) },
-      });
-      throw new RuntimeError('Outbox 写入失败，Run 已标记失败', {
-        code: RUNTIME_ERROR.OUTCOME_UNKNOWN, details: { runId }, cause: error,
+      // 整体回滚：Run 事件与 Outbox 都不存在，不存在僵尸状态。
+      // 不写 RunFailed（因为 Run 本身没有落库，写事件会再创建它）。
+      throw new RuntimeError('Run 与 Outbox 原子提交失败，未创建 Run', {
+        code: RUNTIME_ERROR.START_FAILED, details: { runId, commandId }, cause: error,
       });
     }
 
