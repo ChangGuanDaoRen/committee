@@ -97,6 +97,10 @@ jobs:
           npm run test:auth
           npm run test:backup
           npm run test:outbox
+          npm run test:obsidian
+          npm run test:knowledge-source
+          npm run test:knowledge-tools
+          npm run test:instance
           npm run test:docker-worker
 
       - name: Demos
@@ -104,6 +108,7 @@ jobs:
           npm run poc01
           npm run poc08
           npm run poc09
+          npm run poc10
 
   # ----------------------------------------------------------------- Docker
   linux-docker:

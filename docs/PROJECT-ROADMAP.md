@@ -28,7 +28,8 @@
 | POC-06 | 本地控制台、知识档案与旧项目 dry-run 迁移 | **已完成** |
 | POC-07 | 安全边界加固、Sandbox、加密、Posture | **已完成** |
 | POC-08 | 持久化密钥、Passkey、统一备份、审批门禁、Security Center | **已完成** |
-| POC-09 | 原子 Outbox、Docker Worker、Apply Restore、完整性审计、Operations | **已实现，待验收** |
+| POC-09 | 原子 Outbox、Docker Worker、Apply Restore、完整性审计、Operations | **已完成** |
+| POC-10 | Obsidian 官方 CLI、多 Vault 知识来源、Agent 知识工具、单实例锁 | **已实现，待验收** |
 
 ## 三、逐阶段说明
 
@@ -322,7 +323,7 @@ Docker 不可用的前提下强行实现会产出无法验证的代码。
 **未交付**（如实）：Apply Restore 自动执行、真实 Docker 验证、
 Worker 容器化、凭据丢失恢复路径、TLS。
 
-### POC-09 —— 已实现，待验收
+### POC-09 —— 已完成
 
 目标：把 Committee 从「具备安全基础设施的单机原型」推进到
 「能在严格隔离边界内可靠运行任务，并在异常后恢复状态」。
@@ -351,45 +352,41 @@ Worker 容器化、凭据丢失恢复路径、TLS。
 **未交付**（如实）：真实 Docker 验证、进程级数据目录锁、
 Worker 容器真实隔离证明、跨设备密钥恢复、TLS。
 
-### POC-10 —— 待批准
+### POC-10 —— 已实现，待验收
 
-候选范围（依 POC-09 真实结果制定）：
+目标：把 Obsidian 官方 CLI 正式接入 Committee，成为 Agent 管理个人知识库、
+委员会知识、项目文档与研究笔记的标准接口；并补足 POC-09 未完成的单实例锁。
 
-- 进程级数据目录锁（PID + Instance ID + Lease，防多实例写入）。
-- 真实 Docker 环境下的 17 项隔离验证。
-- Worker 容器化的真实端到端证明（Bridge 在容器内通信）。
-- 跨设备密钥恢复（需你设计并批准）。
-- TLS 与 Secure Cookie（若需要远程访问）。
-- 多用户 / 角色区分。
+已实现：
 
-## 四、必须由你决定的事项
+- **Obsidian CLI Adapter**：命令白名单（只读 26 / 受控写 8 / 禁止 62）、
+  参数与路径校验、输出解析（JSON/TSV/CSV/文本，空结果识别）、
+  能力探测（依据实际 help 输出）、多 Vault 精确选择。
+- **统一知识管理层**：Source Registry（obsidian_vault / external_repository）、
+  Project Registry、来源能力如实声明、目录白名单。
+- **Agent 知识工具（17 个）**：全部经 Tool Gateway（组织门禁 + 技术门禁 +
+  审批 + Permit + Journal）；无删除/移动/重命名/历史恢复/插件/主题/
+  `eval`/任意 `command id`。
+- **修改提案 + CAS**：baseContentHash 绑定、审批、应用前重读比对、
+  写入后再次校验；冲突转 `stale` 且绝不覆盖用户改动。
+- **单实例数据目录锁**：mkdir 原子竞争、心跳、五状态、遗留锁检测、
+  人工恢复（精确 Instance ID；PID 存活需 `--force`）；`openCommittee` 默认开锁。
+- **控制台**：Knowledge Sources 视图（来源 / CLI 状态 / 项目 / 提案 / 实例锁 / 就绪度）。
+- **11 个就绪度维度**：真实探测，`production_readiness` 保持 `not_ready`。
 
-| 事项 | 为什么不能由我定 | 不决定的后果 |
-|---|---|---|
-| 根治理主体的身份与凭据方式 | 涉及你的身份、凭据保管与信任边界 | 无法进入 POC-03 之后的根相关验证 |
-| 根保留事项清单 | 属于制度设计，需你确认权力边界 | 授权门禁无法定义「什么必须回到根」 |
-| 创始委员会与创始成员 | 涉及真实组织成立，属于你的决定 | 只能继续用合成测试数据 |
-| 会议正式制度（法定人数、表决规则） | 属于制度，不能由我默认设定 | 会议只能停留在 test_only 原型 |
-| 项目许可证 | 法律与对外复用边界 | 不能对外声明可复用 |
-| 旧项目冻结点 | 影响你当前的生产使用 | 双系统长期并存，事实可能分叉 |
-| 是否允许隔离运行外部项目做 PoC | 涉及 Docker/依赖/端口副作用 | 部分技术假设只能停留在文档级 |
+本机实测：Obsidian CLI `1.16.2` / `ready` / 101 命令 / 1 Vault；
+`knowledge_write_not_verified`（真实 Vault 写入未验证）；
+`ROOT NOT ENROLLED`；`NO FORMAL GOVERNANCE RULE ACTIVATED`；
+`PRODUCTION IMPORT LOCKED`；`sqlite_encryption_unavailable`；
+`DOCKER_INTEGRATION_NOT_RUN`（本阶段不使用 Docker）。
 
-POC-02 已定的制度选择：**D-8 采用级联撤销**（active RoleAssignment ⇒ active Membership）。
-其余设计期待决项（成员有效期、职务继承、代理任命、改名事件、职务定义撤销）已在实施报告中列为「推迟」，不影响当前能力。
+### POC-11 —— 待批准
 
-## 五、当前明确未做的事
+候选范围（依 POC-10 真实结果制定）：
 
-- 没有真实 Root，没有根凭据。
-- 没有真实委员会、真实委员、真实任命。
-- 没有会议、表决、决议。
-- 没有 Runtime、模型调用、MCP、工具执行。
-- 没有前端。
-- 没有迁移任何真实数据。
-- 没有引入外部系统作为运行依赖。
-
-## 六、阶段推进规则
-
-1. 每阶段开始前需要你确认范围。
-2. 每阶段结束提交：实现了什么、测了什么、没做什么、有什么风险。
-3. 阶段之间不自动推进；POC-01 结束后停在此处等你审阅。
-4. 研究文档保留原样，不在实施阶段改写研究结论。
+- 真实 Vault 写入链路验证（需要用户明确授权的测试 Vault）
+- 批量只读查询优化（减少 CLI 进程调用）
+- 知识关系图谱（基于 CLI 的 links/backlinks，不重建解析引擎）
+- 跨设备 Vault 配置迁移（不含凭据）
+- 进程级锁在崩溃恢复流程中的自动化编排（仍需人工确认）
+- 多用户 / 角色区分

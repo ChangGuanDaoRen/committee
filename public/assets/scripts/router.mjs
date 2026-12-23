@@ -9,6 +9,7 @@ export const ROUTES = Object.freeze([
   { path: '/governance', label: 'Governance', view: 'governance' },
   { path: '/runtime', label: 'Runtime & Execution', view: 'runtime' },
   { path: '/knowledge', label: 'Knowledge & Archive', view: 'knowledge' },
+  { path: '/knowledge-sources', label: 'Knowledge Sources', view: 'knowledge-sources' },
   { path: '/migration', label: 'Migration Center', view: 'migration' },
   { path: '/security', label: 'Security Center', view: 'security' },
   { path: '/operations', label: 'Operations Center', view: 'operations' },

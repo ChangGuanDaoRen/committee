@@ -1,6 +1,6 @@
 {
   "name": "committee",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "private": true,
   "description": "Committee：以用户为最高治理主体、以中央委员会和多级委员会为组织结构的智能组织系统",
   "type": "module",
@@ -56,7 +56,20 @@
     "test:outbox": "node --test tests/runtime/outbox-dispatcher-recovery.test.mjs",
     "poc09": "node scripts/poc-09-demo.mjs",
     "ops:status": "node scripts/ops-status.mjs",
-    "recovery:scan": "node scripts/recovery-scan.mjs"
+    "recovery:scan": "node scripts/recovery-scan.mjs",
+    "poc10": "node scripts/poc-10-demo.mjs",
+    "obsidian:status": "node scripts/obsidian-status.mjs",
+    "obsidian:vaults": "node scripts/obsidian-status.mjs --vaults",
+    "obsidian:capabilities": "node scripts/obsidian-status.mjs --capabilities",
+    "knowledge:sources": "node scripts/knowledge-query.mjs sources",
+    "knowledge:search": "node scripts/knowledge-query.mjs search",
+    "instance:status": "node scripts/instance-lock.mjs status",
+    "instance:inspect": "node scripts/instance-lock.mjs inspect",
+    "instance:recover": "node scripts/instance-lock.mjs recover",
+    "test:obsidian": "node --test tests/knowledge/obsidian-cli.test.mjs",
+    "test:knowledge-source": "node --test tests/knowledge/knowledge-source-service.test.mjs",
+    "test:knowledge-tools": "node --test tests/knowledge/knowledge-tools.test.mjs",
+    "test:instance": "node --test tests/lock/"
   },
   "dependencies": {
     "@simplewebauthn/server": "14.2.1"

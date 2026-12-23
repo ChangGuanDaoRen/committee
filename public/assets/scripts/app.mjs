@@ -14,6 +14,7 @@ const VIEW_MODULES = {
   governance: () => import('./views/governance.mjs'),
   runtime: () => import('./views/runtime.mjs'),
   knowledge: () => import('./views/knowledge.mjs'),
+  'knowledge-sources': () => import('./views/knowledge-sources.mjs'),
   migration: () => import('./views/migration.mjs'),
   system: () => import('./views/system.mjs'),
 };

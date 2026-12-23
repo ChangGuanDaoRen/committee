@@ -419,6 +419,178 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.8.0' }
     return committee.queries.integrityAudit();
   }
 
+  // ---- POC-10：知识来源与实例状态（全部经受控门面）----
+
+  /**
+   * 列出知识来源。
+   *
+   * 只返回 Committee 内部标识与能力声明，不含任何本机路径。
+   */
+  function knowledgeSources(ctx) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return {
+      sources: committee.knowledgeSources.listSources(actor, { committeeId }),
+      projects: committee.knowledgeSources.listProjects(actor, { committeeId }),
+    };
+  }
+
+  /** 单个来源状态（CLI 是否可用、Vault 是否可解析）。 */
+  async function knowledgeSourceStatus(ctx, sourceId) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return committee.knowledgeSources.getSourceStatus(actor, { committeeId, sourceId });
+  }
+
+  /** Obsidian CLI 全局状态（只读探测；不启动应用、不改配置）。 */
+  async function obsidianStatus(ctx) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    const sources = committee.knowledgeSources.listSources(actor, { committeeId });
+    const vaults = await committee.knowledgeSources.listVaults(actor, { committeeId });
+    return {
+      cliAvailable: vaults.available,
+      vaultCount: vaults.vaults.length,
+      registeredSourceCount: sources.length,
+      note: vaults.available
+        ? '通过 Obsidian 官方 CLI 探测；不返回本机路径。'
+        : 'Obsidian CLI 不可用：知识来源功能不可用（不退化到文件系统读写）。',
+    };
+  }
+
+  /** Obsidian Vault 列表（名称与「是否有路径」的布尔值，不含路径）。 */
+  async function obsidianVaults(ctx) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return committee.knowledgeSources.listVaults(actor, { committeeId });
+  }
+
+  /** 知识搜索（按来源）。 */
+  async function knowledgeSearch(ctx, params) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    const sourceId = params.get('sourceId');
+    const query = params.get('query');
+    if (!sourceId) throw new HttpError(400, HTTP_ERROR.BAD_REQUEST, '必须提供 sourceId');
+    if (!query) throw new HttpError(400, HTTP_ERROR.BAD_REQUEST, '必须提供 query');
+    return committee.knowledgeSources.searchDocuments(actor, {
+      committeeId,
+      sourceId,
+      query,
+      folder: params.get('folder') ?? null,
+      limit: params.get('limit') ? Number(params.get('limit')) : 30,
+    });
+  }
+
+  /** 文档列表（按来源）。 */
+  async function knowledgeDocuments(ctx, params) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    const sourceId = params.get('sourceId');
+    if (!sourceId) throw new HttpError(400, HTTP_ERROR.BAD_REQUEST, '必须提供 sourceId');
+    return {
+      documents: committee.knowledgeSources.listDocuments(actor, {
+        committeeId,
+        sourceId,
+        folder: params.get('folder') ?? null,
+        ext: params.get('ext') ?? 'md',
+      }),
+    };
+  }
+
+  /** 读取一个文档。 */
+  async function knowledgeDocument(ctx, sourceId, relativePath) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return committee.knowledgeSources.getDocument(actor, {
+      committeeId, sourceId, path: relativePath,
+    });
+  }
+
+  /** 文档反向链接。 */
+  async function knowledgeDocumentBacklinks(ctx, sourceId, relativePath) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return committee.knowledgeSources.getBacklinks(actor, {
+      committeeId, sourceId, path: relativePath,
+    });
+  }
+
+  /** 项目列表与详情。 */
+  function knowledgeProjects(ctx) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return { projects: committee.knowledgeSources.listProjects(actor, { committeeId }) };
+  }
+
+  function knowledgeProject(ctx, projectId) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return committee.knowledgeSources.getProject(actor, { committeeId, projectId });
+  }
+
+  /** 提案列表与详情。 */
+  function knowledgeProposals(ctx, params) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return {
+      proposals: committee.knowledgeSources.listProposals(actor, {
+        committeeId,
+        sourceId: params.get('sourceId') ?? null,
+        status: params.get('status') ?? null,
+        limit: params.get('limit') ? Number(params.get('limit')) : 20,
+      }),
+    };
+  }
+
+  function knowledgeProposal(ctx, proposalId) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return committee.knowledgeSources.getProposal(actor, { committeeId, proposalId });
+  }
+
+  /**
+   * 应用提案（高风险）。
+   *
+   * 需要：已批准 + CAS 通过。UI 只显示结果，不提供"跳过校验"的选项。
+   */
+  function applyKnowledgeProposal(ctx, proposalId) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return committee.knowledgeSources.applyProposal(actor, { committeeId, proposalId });
+  }
+
+  /** 本机实例状态（锁、PID、是否需人工恢复），不含路径。 */
+  function instanceStatus(ctx) {
+    actorOf(ctx);
+    const observed = committee.instance.inspect();
+    return {
+      enabled: committee.instance.enabled,
+      instanceId: committee.instance.instanceId,
+      dataDirIdentity: committee.instance.dataDirIdentity,
+      acquiredAt: committee.instance.acquiredAt,
+      lock: {
+        state: observed.state,
+        held: observed.held,
+        pid: observed.pid ?? null,
+        pidAlive: observed.pidAlive ?? null,
+        pidReuseRisk: observed.pidReuseRisk ?? false,
+        heartbeatAt: observed.heartbeatAt ?? null,
+        heartbeatAgeMs: observed.heartbeatAgeMs ?? null,
+        leaseMs: observed.leaseMs ?? committee.instance.leaseMs,
+        needsManualRecovery: observed.needsManualRecovery ?? false,
+        confirmInstanceId: observed.confirmInstanceId ?? null,
+        reason: observed.reason ?? null,
+      },
+    };
+  }
+
+  /** 就绪度维度（真实探测）。 */
+  async function readiness(ctx) {
+    actorOf(ctx);
+    return committee.readiness();
+  }
+
   /** 备份状态（需要登录）。 */
   function backupStatus(ctx) {
     actorOf(ctx);
@@ -440,6 +612,10 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.8.0' }
     createKnowledgeItem, addKnowledgeVersion, archiveKnowledgeItem,
     migrationSources, migrationStatus,
     rootStatus, securityPosture, sqliteEncryption, authDiagnostics, backupStatus,
+    knowledgeSources, knowledgeSourceStatus, obsidianStatus, obsidianVaults,
+    knowledgeSearch, knowledgeDocuments, knowledgeDocument, knowledgeDocumentBacklinks,
+    knowledgeProjects, knowledgeProject, knowledgeProposals, knowledgeProposal,
+    applyKnowledgeProposal, instanceStatus, readiness,
     runtimeOperations, sandboxOperations, recoveryOperations, integrityAudit,
     requireSession, actorOf, requireCommitteeId,
   });

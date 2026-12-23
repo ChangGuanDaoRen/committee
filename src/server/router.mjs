@@ -287,6 +287,94 @@ export function createRouter({
         return sendJson(res, 200, result, securityHeaders({ isApi: true }));
       }
 
+      // ---- POC-10：知识来源 / Obsidian CLI / 提案 / 实例 ----
+      if (path === '/api/v1/knowledge/sources' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.knowledgeSources(ctx), securityHeaders({ isApi: true }));
+      }
+      const ksStatusMatch = path.match(/^\/api\/v1\/knowledge\/sources\/([^/]+)$/);
+      if (ksStatusMatch && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200,
+          await api.knowledgeSourceStatus(ctx, decodeURIComponent(ksStatusMatch[1])),
+          securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/knowledge/obsidian/status' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, await api.obsidianStatus(ctx), securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/knowledge/obsidian/vaults' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, await api.obsidianVaults(ctx), securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/knowledge/documents' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, await api.knowledgeDocuments(ctx, url.searchParams),
+          securityHeaders({ isApi: true }));
+      }
+      // 文档路径以查询参数传递（路径含 /，不适合放在 URL path 段里）
+      if (path === '/api/v1/knowledge/document' && method === 'GET') {
+        api.requireSession(ctx);
+        const sourceId = url.searchParams.get('sourceId');
+        const rel = url.searchParams.get('path');
+        if (!sourceId || !rel) {
+          throw new HttpError(400, HTTP_ERROR.BAD_REQUEST, '必须提供 sourceId 与 path');
+        }
+        return sendJson(res, 200, await api.knowledgeDocument(ctx, sourceId, rel),
+          securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/knowledge/document/backlinks' && method === 'GET') {
+        api.requireSession(ctx);
+        const sourceId = url.searchParams.get('sourceId');
+        const rel = url.searchParams.get('path');
+        if (!sourceId || !rel) {
+          throw new HttpError(400, HTTP_ERROR.BAD_REQUEST, '必须提供 sourceId 与 path');
+        }
+        return sendJson(res, 200, await api.knowledgeDocumentBacklinks(ctx, sourceId, rel),
+          securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/knowledge/search' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, await api.knowledgeSearch(ctx, url.searchParams),
+          securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/knowledge/projects' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.knowledgeProjects(ctx), securityHeaders({ isApi: true }));
+      }
+      const kpMatch = path.match(/^\/api\/v1\/knowledge\/projects\/([^/]+)$/);
+      if (kpMatch && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.knowledgeProject(ctx, decodeURIComponent(kpMatch[1])),
+          securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/knowledge/proposals' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.knowledgeProposals(ctx, url.searchParams),
+          securityHeaders({ isApi: true }));
+      }
+      const kprMatch = path.match(/^\/api\/v1\/knowledge\/proposals\/([^/]+)$/);
+      if (kprMatch && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.knowledgeProposal(ctx, decodeURIComponent(kprMatch[1])),
+          securityHeaders({ isApi: true }));
+      }
+      const kprApplyMatch = path.match(/^\/api\/v1\/knowledge\/proposals\/([^/]+)\/apply$/);
+      if (kprApplyMatch && method === 'POST') {
+        api.requireSession(ctx);
+        return sendJson(res, 200,
+          await api.applyKnowledgeProposal(ctx, decodeURIComponent(kprApplyMatch[1])),
+          securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/operations/instance' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.instanceStatus(ctx), securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/readiness' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, await api.readiness(ctx), securityHeaders({ isApi: true }));
+      }
+
       // Migration
       if (path === '/api/v1/migration/sources' && method === 'GET') {
         return sendJson(res, 200, api.migrationSources(), securityHeaders({ isApi: true }));
