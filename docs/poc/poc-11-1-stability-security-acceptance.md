@@ -91,3 +91,31 @@ readiness 仍为 `partially_verified`（1 项未验证），`native_windows_sand
 （子集关系：XS/MP/WS 已包含在 Non-Docker Regression 内。）
 
 真实 Vault Live Smoke：**Not Run**。Docker：Out of Scope。
+
+## 8. 本机 Vault 登记与验证（2026-12-23）
+
+用户手工建库（Vault 名 `vault`；宿主路径只记本机事实库，不入库）后由本系统验证并登记；全程人工触发，
+没有扫描磁盘、没有自动注册、没有猜主 Vault。
+
+| 检查项 | 实测 |
+|---|---|
+| Vault 名称 / 注册数 | `vault` / 1 |
+| Obsidian 注册 | `obsidian vaults` 仅 1 个 vault，`cli: true` |
+| 精确名解析 | `vault` 成功；`Vault` → `OBSIDIAN_VAULT_UNKNOWN`（大小写敏感） |
+| 目录 | `00-Inbox`、`03-Projects`、`98-Agent-Drafts`、`99-Archive`（`folders` 计 5 含根） |
+| 笔记数 | 0 个 `.md` |
+| 来源登记 | `vault-main` / `read_only` / 读 搜 反链 Y，建 追加 改 N |
+| 查询链路 | `status` → Vault 可解析 YES、CLI ready、`1.16.2`；`list` → 0 篇 |
+| 图谱 | `nodeCount 0` / `sourceCount 0` / `completeness.complete true` |
+
+同轮修复：`scripts/knowledge-graph-cli.mjs` 建图时未传 completeness，截断/读取失败会被显示成
+「完整」，且 `completeness` 打印为 `[object Object]`。已统计截断来源、失败来源、失败文档并按
+JSON 打印（提交 `0771f2a`）。
+
+边界：
+
+- 只验证了**读**链路；真实写入仍为 `live_write_not_verified`。
+- `data/knowledge-sources.json` 被 `.gitignore` 忽略（本机配置不入库），其他 agent 靠本文档与
+  `docs/operations/poc-10-operations-runbook.md` 第 2.1 节得知登记状态。
+- Root `NOT ENROLLED`，因此「给主体签发带显式 `sourceIds` 的 Mandate」未执行。
+- 控制台 `ui:demo` / `ui:locked` 不读取本机来源配置，看不到该 Vault（现状，非故障）。
