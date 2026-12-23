@@ -382,6 +382,10 @@ export function createRouter({
         return sendJson(res, 200, await api.knowledgeGraphProject(ctx, projectId),
           securityHeaders({ isApi: true }));
       }
+      if (path === '/api/v1/knowledge/work/reconcile' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.workReconcile(ctx), securityHeaders({ isApi: true }));
+      }
       if (path === '/api/v1/knowledge/work' && method === 'GET') {
         api.requireSession(ctx);
         return sendJson(res, 200, api.workList(ctx, url.searchParams), securityHeaders({ isApi: true }));

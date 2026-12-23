@@ -27,21 +27,20 @@ export const WINDOWS_SANDBOX_READINESS = Object.freeze({
 });
 
 /** 已在 POC-11 实测记录中验证的判据（人工核对后写死；不由探测推断）。 */
+/** 已在 POC-11/11.1 实测记录中验证的判据（人工核对后写死；不由探测推断）。 */
 export const VERIFIED_CRITERIA = Object.freeze({
-  sensitiveFileReadDenied: true,
-  workspaceWriteOnlyAfterGrant: true,
-  networkDeniedByDefault: true,
+  sensitiveFileReadDenied: true,        // 合成 ssh / dpapi / browser / cloud 目录全部 DENIED
+  workspaceWriteOnlyAfterGrant: true,   // 未授权 DENIED；显式授予容器 SID 后 ALLOWED
+  networkDeniedByDefault: true,         // connect → WSAEACCES 10013
+  subprocessEscapeBlocked: true,        // 子进程读取同一敏感文件 → DENIED（继承容器令牌）
+  jobObjectResourceLimits: true,        // 分配 128MB → ERROR_COMMITMENT_LIMIT 1455
+  registryAccessDenied: true,           // HKCU 值查询被拒（键可打开但读不到值）
+  processTreeCleanupOnExit: true,       // 退出后无残留 ping 进程（KILL_ON_JOB_CLOSE）
 });
 
 /** 尚未验证的判据：只要还有 unknown，就不能标记为 verified。 */
 export const UNVERIFIED_CRITERIA = Object.freeze([
-  'subprocessEscapeBlocked',
-  'jobObjectResourceLimits',
-  'registryAccessDenied',
-  'dpapiKeyFileDenied',
-  'browserProfileDenied',
   'handleInheritanceRestricted',
-  'processTreeCleanupOnExit',
 ]);
 
 function toolchainProbe() {
@@ -96,12 +95,12 @@ export function probeWindowsSandbox({ platform = process.platform } = {}) {
     toolchain,
     headers,
     pocSourcePresent: fs.existsSync(pocSource),
-    // 真实测试做过一部分，但仍有未验证判据 → 只能说 partially_verified
+    // 真实测试覆盖大部分判据，但仍有 1 项未验证 → 只能说 partially_verified
     readiness: WINDOWS_SANDBOX_READINESS.PARTIALLY_VERIFIED,
     gateway: 'appcontainer',
     verifiedCriteria: { ...VERIFIED_CRITERIA },
     unverifiedCriteria: [...UNVERIFIED_CRITERIA],
-    note: 'AppContainer 文件/网络判据已实测；子进程逃逸、Job 资源限制、注册表/DPAPI 等仍未验证',
+    note: 'AppContainer 文件/网络/子进程/Job/注册表/进程树已实测；句柄继承清单仍未验证',
   });
 }
 

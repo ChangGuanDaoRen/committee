@@ -598,6 +598,13 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.8.0' }
     };
   }
 
+  /** 跨 Store 对账（只读）：不一致清单与可推进建议。 */
+  function workReconcile(ctx) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return committee.workPackages.reconcileScan(actor, { committeeId });
+  }
+
   /** WorkPackage 详情（含上下文清单与链接）。 */
   function workGet(ctx, workId) {
     const actor = actorOf(ctx);
@@ -678,7 +685,7 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.8.0' }
     knowledgeProjects, knowledgeProject, knowledgeProposals, knowledgeProposal,
     applyKnowledgeProposal, instanceStatus, readiness,
     knowledgeMetrics, knowledgeGraphOverview, knowledgeGraphProject,
-    workList, workGet, windowsSandboxStatus,
+    workList, workGet, workReconcile, windowsSandboxStatus,
     runtimeOperations, sandboxOperations, recoveryOperations, integrityAudit,
     requireSession, actorOf, requireCommitteeId,
   });

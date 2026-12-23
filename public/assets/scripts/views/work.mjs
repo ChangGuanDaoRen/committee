@@ -59,6 +59,34 @@ export async function render(container) {
         ]))),
     ]));
 
+    // ---- 跨 Store 对账 ----
+    let reconcile = null;
+    try { reconcile = await api.get(`/api/v1/knowledge/work/reconcile${q}`); } catch { /* 忽略 */ }
+    if (reconcile) {
+      nodes.push(el('div', { className: 'card' }, [
+        el('h3', { textContent: '跨 Store 对账（只读）' }),
+        kvList([
+          ['工单数', String(reconcile.workCount ?? 0)],
+          ['发现项', String(reconcile.findingCount ?? 0)],
+          ['错误', String(reconcile.errorCount ?? 0)],
+          ['需人工复核', String(reconcile.requiresManualReview ?? 0)],
+          ['结论', reconcile.ok ? '一致' : '存在不一致'],
+        ]),
+        (reconcile.findings ?? []).length === 0
+          ? el('p', { textContent: '未发现不一致。' })
+          : el('div', { className: 'check-list' }, (reconcile.findings ?? []).slice(0, 20).map((f) => el('div', {
+            className: 'check-item',
+          }, [
+            el('div', { className: 'check-head' }, [
+              badge(f.severity, f.severity === 'error' ? 'fail' : (f.severity === 'warn' ? 'warn' : 'dim')),
+              el('code', { textContent: f.code }),
+            ]),
+            el('p', { className: 'check-reason', textContent: f.message }),
+          ]))),
+        el('p', { className: 'hint', textContent: '对账只报告并给出建议，不自动改工单状态；推进需显式调用 submitForReview。' }),
+      ]));
+    }
+
     // ---- Graph ----
     let overview = null;
     try { overview = await api.get(`/api/v1/knowledge/graph/overview${q}`); } catch { /* 无来源/无权限 */ }

@@ -2,7 +2,7 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**POC-01 ~ POC-10 已实现（POC-10 等待验收）；POC-11 知识运营闭环与 Windows 原生隔离预研已实现，等待验收（CLI 调度/缓存、Knowledge Graph、Portable Profile、Knowledge WorkPackage、多主体来源隔离、AppContainer 预研 PoC、12 维就绪度）。** Root 未注册；正式治理规则未激活；未执行任何真实数据导入；本机 Obsidian CLI 可用（1.16.2）但真实 Vault 写入未验证（`live_write_not_verified`）；Windows 原生隔离 `partially_verified`（3 项实测 / 7 项未验证）；本机无 Docker；SQLite 数据库本身未加密。POC-11 全部使用合成 Vault / 合成 CLI / Fake Runtime。
+当前状态：**POC-01 ~ POC-10 已实现（POC-10 等待验收）；POC-11 与 POC-11.1（稳定性/安全审计/端到端加固：显式来源授权、跨 Store 对账、图谱 partial、Profile 恶意输入防护、AppContainer 7 项实测）已实现，等待验收（CLI 调度/缓存、Knowledge Graph、Portable Profile、Knowledge WorkPackage、多主体来源隔离、AppContainer 预研 PoC、12 维就绪度）。** Root 未注册；正式治理规则未激活；未执行任何真实数据导入；本机 Obsidian CLI 可用（1.16.2）但真实 Vault 写入未验证（`live_write_not_verified`）；Windows 原生隔离 `partially_verified`（3 项实测 / 7 项未验证）；本机无 Docker；SQLite 数据库本身未加密。POC-11 全部使用合成 Vault / 合成 CLI / Fake Runtime。
 
 ---
 
@@ -93,6 +93,9 @@ POC-09（已完成）
      多 Passkey 冗余、Operations Center、三 Job CI
 POC-10（已实现，待验收）
 POC-11（已实现，待验收）
+POC-11.1（已实现，待验收）
+  └─ 显式 sourceIds 授权、WorkPackage 跨 Store 对账 + 完整性审计、
+     Graph partial 完整性、Profile 恶意输入防护、CI npm ci 修复
   └─ CLI 调度/缓存/合并、Knowledge Graph、Portable Profile、
      Knowledge WorkPackage（上下文清单 + Run/Artifact/提案链接）、
      多主体 sourceIds/projectIds 隔离、Windows AppContainer 预研 PoC（partially_verified）
@@ -138,10 +141,12 @@ POC-11（已实现，待验收）
 | [`docs/poc/poc-09-containerized-runtime-and-recovery.md`](docs/poc/poc-09-containerized-runtime-and-recovery.md) | POC-09 实施报告 |
 | [`docs/poc/poc-10-obsidian-cli-and-knowledge-management.md`](docs/poc/poc-10-obsidian-cli-and-knowledge-management.md) | POC-10 实施报告 |
 | [`docs/poc/poc-11-knowledge-operations-and-native-sandbox.md`](docs/poc/poc-11-knowledge-operations-and-native-sandbox.md) | POC-11 实施报告 |
+| [`docs/poc/poc-11-1-stability-security-acceptance.md`](docs/poc/poc-11-1-stability-security-acceptance.md) | POC-11.1 实施报告 |
+| [`docs/operations/poc-11-1-acceptance-runbook.md`](docs/operations/poc-11-1-acceptance-runbook.md) | POC-11.1 验收手册 |
 | [`docs/operations/poc-11-operations-runbook.md`](docs/operations/poc-11-operations-runbook.md) | POC-11 运维手册 |
 | [`docs/operations/poc-10-operations-runbook.md`](docs/operations/poc-10-operations-runbook.md) | POC-10 运维手册 |
 | [`docs/operations/poc-09-operations-runbook.md`](docs/operations/poc-09-operations-runbook.md) | 运维手册 |
-| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-065） |
+| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-075） |
 
 ## 六、当前正在做什么
 
@@ -334,6 +339,7 @@ npm run poc10
 | POC-09 | 原子 Outbox、Docker Worker、Apply Restore、完整性审计、Operations | 已完成 |
 | POC-10 | Obsidian 官方 CLI、多 Vault 知识来源、Agent 知识工具、单实例锁 | 已实现，待验收 |
 | POC-11 | CLI 调度、图谱、Profile、WorkPackage、多主体隔离、Windows 预研 | 已实现，待验收 |
+| POC-11.1 | 显式来源授权、跨 Store 对账、partial 图谱、Profile 加固、CI 修复 | 已实现，待验收 |
 
 每一阶段开始前都需要你确认，不自动推进。
 

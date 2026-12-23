@@ -1,6 +1,6 @@
 {
   "name": "committee",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "private": true,
   "description": "Committee：以用户为最高治理主体、以中央委员会和多级委员会为组织结构的智能组织系统",
   "type": "module",
@@ -86,7 +86,9 @@
     "test:profile": "node --test tests/knowledge/portable-profile.test.mjs",
     "test:work": "node --test tests/knowledge/work-package.test.mjs",
     "test:multi-principal": "node --test tests/knowledge/multi-principal-isolation.test.mjs",
-    "test:scheduler": "node --test tests/knowledge/obsidian-scheduler.test.mjs tests/knowledge/obsidian-batch.test.mjs"
+    "test:scheduler": "node --test tests/knowledge/obsidian-scheduler.test.mjs tests/knowledge/obsidian-batch.test.mjs",
+    "poc11:1": "node scripts/poc-11-1-demo.mjs",
+    "test:cross-store": "node --test tests/knowledge/work-cross-store.test.mjs"
   },
   "dependencies": {
     "@simplewebauthn/server": "14.2.1"
