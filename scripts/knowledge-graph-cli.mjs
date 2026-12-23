@@ -59,6 +59,9 @@ async function main() {
   try {
     const sources = [];
     const projects = {};
+    const truncatedSources = [];
+    const failedSources = [];
+    let failedDocuments = 0;
     for (const p of registry.listProjects()) {
       projects[p.projectId] = {
         projectId: p.projectId,
@@ -71,25 +74,36 @@ async function main() {
       const entry = { sourceId: src.sourceId, documents: [], links: [] };
       try {
         const docs = await service.listDocuments({ sourceId: src.sourceId });
+        // 超过上限即截断：必须标 partial，不能把截断结果当作完整图谱
+        if (docs.length > 200) truncatedSources.push(src.sourceId);
         for (const d of docs.slice(0, 200)) {
           try {
             const meta = await service.getDocumentGraphMeta({ sourceId: src.sourceId, path: d.path });
             entry.documents.push({ path: meta.path, title: meta.title, tags: meta.tags, aliases: meta.aliases, contentHash: meta.contentHash });
             const links = await service.getOutgoingLinks({ sourceId: src.sourceId, path: d.path });
             entry.links.push({ from: d.path, targets: links.results });
-          } catch { /* 单个文档失败跳过 */ }
+          } catch { failedDocuments += 1; /* 单个文档失败跳过，但计入 partial */ }
         }
-      } catch (e) { console.error(`跳过来源 ${src.sourceId}: ${e.code ?? e.message}`); }
+      } catch (e) {
+        failedSources.push(src.sourceId);
+        console.error(`跳过来源 ${src.sourceId}: ${e.code ?? e.message}`);
+      }
       sources.push(entry);
     }
 
-    const graph = buildKnowledgeGraph({ sources, projects });
+    const complete = truncatedSources.length === 0 && failedSources.length === 0 && failedDocuments === 0;
+    const graph = buildKnowledgeGraph({
+      sources, projects,
+      completeness: { complete, truncatedSources, failedSources, failedDocuments },
+    });
 
     if (command === 'overview') {
       const o = graph.overview();
       if (jsonOut) { console.log(JSON.stringify(o, null, 2)); return; }
       console.log('Knowledge Graph 概览\n');
-      for (const [k, v] of Object.entries(o)) line(k, String(v));
+      for (const [k, v] of Object.entries(o)) {
+        line(k, (v && typeof v === 'object') ? JSON.stringify(v) : String(v));
+      }
       return;
     }
     if (command === 'project') {

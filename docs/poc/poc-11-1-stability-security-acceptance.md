@@ -54,6 +54,7 @@
 - 超过每来源 200 节点上限、来源读取失败、文档读取失败都会把图谱标为 **partial**，
   不再把截断结果当成完整图谱。
 - 测试 GP18–GP20（含 210 文档的真实截断场景）。
+- `knowledge:graph` CLI 同样输出 `completeness`（对象按 JSON 打印，不再显示 `[object Object]`）。
 
 ## 5. Portable Profile 恶意输入防护
 
