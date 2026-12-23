@@ -141,7 +141,8 @@ try {
     toolIds: [],
     resourceScope: {
       resourceTypes: ['committee'], resourceIds: [], dataDomains: [],
-      sourceIds: ['obsidian-main', 'obsidian-research'],
+      // POC-11.1：来源必须显式授权；这里把外部仓库引用也列入演示范围
+      sourceIds: ['obsidian-main', 'obsidian-research', 'ext-committee-repo'],
     },
     constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(nowDemo).toISOString(),
