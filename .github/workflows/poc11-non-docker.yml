@@ -1,6 +1,7 @@
 # POC-11 非 Docker CI（只用 Node，不调用 Docker）
 #
 # 与既有 Docker workflow 互不影响：本文件不引用 docker，也不修改 Docker 相关文件。
+# POC-11.1 修复：两个 Job 之前缺少 npm ci，导致加载依赖时报 ERR_MODULE_NOT_FOUND。
 name: POC-11 non-docker CI
 
 on:
@@ -20,12 +21,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
       - name: Non-docker tests
         run: npm run test:non-docker
+
+      - name: Platform tests (real Windows DPAPI)
+        run: npm run test:platform
+
+      - name: Windows sandbox status
+        run: npm run sandbox:windows:status
+
       - name: Demos
         run: |
           npm run poc10
           npm run poc11
+          npm run poc11:1
+
       - name: Whitespace check
         run: git diff --check
 
@@ -37,15 +52,29 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
       - name: Non-docker tests
         run: npm run test:non-docker
+
+      - name: Windows sandbox status (not applicable on Linux)
+        run: npm run sandbox:windows:status
+
       - name: Demos
         run: |
+          npm run poc10
           npm run poc11
+          npm run poc11:1
+
+      - name: Whitespace check
+        run: git diff --check
 
   docker-status-out-of-scope:
     name: Docker (out of scope, not run)
     runs-on: ubuntu-latest
     steps:
       - name: Note
-        run: echo "Docker integration is out of scope for POC-11 (DOCKER_INTEGRATION_NOT_RUN)."
+        run: echo "Docker integration is out of scope (DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE)."

@@ -247,7 +247,10 @@ async function setupCommittee(t) {
       'runtime.run.artifact.read', 'runtime.run.events.read', 'runtime.run.inspect',
     ],
     toolIds: [],
-    resourceScope: { resourceTypes: ['committee', 'runtime_adapter', 'runtime_run'], resourceIds: [], dataDomains: [] },
+    resourceScope: {
+      resourceTypes: ['committee', 'runtime_adapter', 'runtime_run'], resourceIds: [], dataDomains: [],
+      sourceIds: ['obsidian-main'],
+    },
     constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(now).toISOString(),
     expiresAt: new Date(now + 3600000).toISOString(),

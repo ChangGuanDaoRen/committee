@@ -430,3 +430,90 @@ test('MP15：委派限定在父授权来源内可以成功（且子授权只能�
     committeeId: env.committeeId, sourceId: 'vault-b', path: '03-Projects/项目B.md',
   }));
 });
+
+// ===========================================================================
+// POC-11.1：显式 Source Scope 强制（旧 Mandate 不再自动继承知识访问）
+// ===========================================================================
+
+test('MP16：没有 sourceIds 的旧 Mandate 不能读知识来源（即使 action 覆盖）', async (t) => {
+  const env = await setup(t);
+  // 给 eve 一个「通用」知识 Mandate：action 有、sourceIds 为空（旧语义下等于不限）
+  env.c.commands.registerPrincipal(env.root, { principalId: 'eve', kind: 'agent', displayName: 'Eve' });
+  const eveM = env.c.commands.grantMembership(env.root, {
+    principalId: 'eve', committeeId: env.committeeId,
+  }).payload.membershipId;
+  env.c.commands.issueMandate(env.root, {
+    granteePrincipalId: 'eve', committeeId: env.committeeId, membershipId: eveM,
+    actions: ['knowledge.source.read', 'knowledge.document.read', 'knowledge.document.create'],
+    toolIds: [],
+    resourceScope: { resourceTypes: ['committee'], resourceIds: [], dataDomains: [] },
+    constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
+    validFrom: new Date(env.clockNow).toISOString(),
+    expiresAt: new Date(env.clockNow + 3600000).toISOString(),
+  });
+  const eve = await env.c.authenticator.authenticate({ principalId: 'eve' });
+
+  // 读任何来源都拒绝
+  await assertDenied(() => env.c.knowledgeSources.listDocuments(eve, {
+    committeeId: env.committeeId, sourceId: 'vault-a',
+  }));
+  await assertDenied(() => env.c.knowledgeSources.getDocument(eve, {
+    committeeId: env.committeeId, sourceId: 'vault-a', path: '03-Projects/项目A.md',
+  }));
+  await assertDenied(() => env.c.knowledgeSources.createDocument(eve, {
+    committeeId: env.committeeId, sourceId: 'vault-a',
+    path: '98-Agent-Drafts/eve.md', content: 'x',
+  }));
+  // 图谱也不可用（不能因为 action 有就建图）
+  await assertDenied(() => env.c.knowledgeGraph.overview(eve, { committeeId: env.committeeId }));
+  // listSources 也被拒绝（没有显式来源授权就看不到任何来源；不泄露注册表）
+  await assertDenied(() => env.c.knowledgeSources.listSources(eve, { committeeId: env.committeeId }));
+});
+
+test('MP17：listSources 只返回显式授权来源', async (t) => {
+  const env = await setup(t);
+  const list = env.c.knowledgeSources.listSources(env.alice, { committeeId: env.committeeId });
+  assert.deepEqual(list.map((s) => s.sourceId), ['vault-a']);
+  const listCarol = env.c.knowledgeSources.listSources(env.carol, { committeeId: env.committeeId });
+  assert.deepEqual(listCarol.map((s) => s.sourceId).sort(), ['vault-a', 'vault-b']);
+});
+
+test('MP18：WorkPackage 不能登记超出 Mandate 来源范围的 allowedSourceIds', async (t) => {
+  const env = await setup(t);
+  // alice 只有 vault-a → 工单声明 vault-b 应被拒
+  assert.throws(() => env.c.workPackages.create(env.alice, {
+    committeeId: env.committeeId, projectId: 'proj-a', title: 'x',
+    allowedSourceIds: ['vault-a', 'vault-b'],
+  }));
+  // 只声明 vault-a 可以
+  const w = env.c.workPackages.create(env.alice, {
+    committeeId: env.committeeId, projectId: 'proj-a', title: 'ok',
+    allowedSourceIds: ['vault-a'],
+  });
+  assert.equal(w.status, 'draft');
+});
+
+test('MP19：主管来源作用域为空的权限不能通过「项目范围」替代', async (t) => {
+  const env = await setup(t);
+  env.c.commands.registerPrincipal(env.root, { principalId: 'frank', kind: 'agent', displayName: 'Frank' });
+  const frankM = env.c.commands.grantMembership(env.root, {
+    principalId: 'frank', committeeId: env.committeeId,
+  }).payload.membershipId;
+  env.c.commands.issueMandate(env.root, {
+    granteePrincipalId: 'frank', committeeId: env.committeeId, membershipId: frankM,
+    actions: ['knowledge.document.read'],
+    toolIds: [],
+    // 只有 projectIds，没有 sourceIds
+    resourceScope: {
+      resourceTypes: ['committee'], resourceIds: [], dataDomains: [],
+      projectIds: ['proj-a'],
+    },
+    constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
+    validFrom: new Date(env.clockNow).toISOString(),
+    expiresAt: new Date(env.clockNow + 3600000).toISOString(),
+  });
+  const frank = await env.c.authenticator.authenticate({ principalId: 'frank' });
+  await assertDenied(() => env.c.knowledgeSources.getDocument(frank, {
+    committeeId: env.committeeId, sourceId: 'vault-a', path: '03-Projects/项目A.md',
+  }));
+});

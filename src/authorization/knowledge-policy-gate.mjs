@@ -18,6 +18,33 @@ import { checkScopeAccess } from '../knowledge/knowledge-access-policy.mjs';
 import { knowledgeError, KNOWLEDGE_ERROR } from '../knowledge/knowledge-errors.mjs';
 
 /**
+ * POC-11.1：需要**显式 Source Scope** 的知识动作。
+ *
+ * 为什么不能沿用「空 sourceIds = 不限」：
+ * 一个有 knowledge.document.read 的历史 Mandate（为别的目的签发、没有 sourceIds 约束）
+ * 会被知识工具继承成「可读所有已注册 Vault」。这是权限继承漏洞。
+ *
+ * 因此这些动作要求命中的 Mandate 里**至少有一条**显式声明非空 sourceIds，
+ * 且覆盖请求的 sourceId；没有显式来源授权 → 拒绝。
+ *
+ * 注意：knowledge.item.*（Committee 自己的知识项，绑定 committee/owner/role）
+ * 不受此限制——它们不是外部 Vault 来源。
+ */
+export const SOURCE_SCOPED_ACTIONS = Object.freeze(new Set([
+  'knowledge.source.read',
+  'knowledge.document.read',
+  'knowledge.document.create',
+  'knowledge.document.append',
+  'knowledge.change.propose',
+  'knowledge.change.apply',
+  'knowledge.audit.read',
+]));
+
+export function requiresExplicitSourceScope(action) {
+  return SOURCE_SCOPED_ACTIONS.has(action);
+}
+
+/**
  * 创建 Knowledge Policy Gate。
  *
  * @param {object} deps
@@ -102,34 +129,51 @@ export function createKnowledgePolicyGate({ orgStore, assertContext, now = () =>
       }
     }
 
-    // POC-11：来源级 / 项目级作用域（resourceScope.sourceIds / projectIds）
+    // POC-11.1：来源级 / 项目级作用域（resourceScope.sourceIds / projectIds）
     //
-    // 语义：Mandate 声明了非空 sourceIds → 只能操作列出的来源；
-    // 空/未声明 → 不限制（与 resourceIds 的既有约定一致）。
-    // 只要**有一条**命中的 Mandate 覆盖该来源即可（多条授权取并集）。
-    if ((sourceId !== null || projectId !== null) && (decision.mandateIds ?? []).length > 0) {
-      const covering = decision.mandateIds.filter((mandateId) => {
+    // 严格规则（见 ADR-067）：
+    //   - 对 SOURCE_SCOPED_ACTIONS：必须命中**至少一条**显式声明非空 sourceIds 的 Mandate，
+    //     且（若给了 sourceId）该来源在列表里。空/未声明 sourceIds 一律**不**算授权。
+    //   - projectId 若给出：命中的 Mandate 的 projectIds 必须为空（不限）或包含它；
+    //     但「有 projectId」**不能**代替 sourceIds。
+    const scoped = requiresExplicitSourceScope(action);
+    if (scoped || sourceId !== null || projectId !== null) {
+      const scopes = (decision.mandateIds ?? []).map((mandateId) => {
         const m = snapshot.mandates.find((x) => x.mandate_id === mandateId);
-        if (!m) return false;
-        // 快照里的 Mandate 是行（snake_case，作用域是 JSON 字符串）
+        if (!m) return { mandateId, sourceIds: [], projectIds: [] };
         let scope = {};
         try {
           scope = typeof m.resource_scope_json === 'string'
             ? JSON.parse(m.resource_scope_json)
             : (m.resourceScope ?? {});
         } catch { scope = {}; }
-        const allowedSources = Array.isArray(scope.sourceIds) ? scope.sourceIds : [];
-        const allowedProjects = Array.isArray(scope.projectIds) ? scope.projectIds : [];
-        if (sourceId !== null && allowedSources.length > 0 && !allowedSources.includes(sourceId)) return false;
-        if (projectId !== null && allowedProjects.length > 0 && !allowedProjects.includes(projectId)) return false;
+        return {
+          mandateId,
+          sourceIds: Array.isArray(scope.sourceIds) ? scope.sourceIds : [],
+          projectIds: Array.isArray(scope.projectIds) ? scope.projectIds : [],
+        };
+      });
+
+      const covering = scopes.filter((sc) => {
+        if (scoped) {
+          // 显式来源授权是硬要求
+          if (sc.sourceIds.length === 0) return false;
+          if (sourceId !== null && !sc.sourceIds.includes(sourceId)) return false;
+        } else if (sourceId !== null && sc.sourceIds.length > 0 && !sc.sourceIds.includes(sourceId)) {
+          return false;
+        }
+        if (projectId !== null && sc.projectIds.length > 0 && !sc.projectIds.includes(projectId)) return false;
         return true;
       });
+
       if (covering.length === 0) {
         throw authError(
           AUTH_ERROR.POLICY_DENIED,
-          sourceId !== null
-            ? `来源 ${sourceId} 不在 Mandate 授权的 sourceIds 范围内`
-            : `项目 ${projectId} 不在 Mandate 授权的 projectIds 范围内`,
+          scoped && sourceId === null
+            ? `知识动作 ${action} 需要显式来源授权（Mandate.resourceScope.sourceIds 为空不算授权）`
+            : (sourceId !== null
+              ? `来源 ${sourceId} 不在 Mandate 显式授权的 sourceIds 范围内`
+              : `项目 ${projectId} 不在 Mandate 授权的 projectIds 范围内`),
           { action, committeeId, sourceId, projectId },
         );
       }
@@ -172,10 +216,47 @@ export function createKnowledgePolicyGate({ orgStore, assertContext, now = () =>
     };
   }
 
+  /**
+   * 当前主体被显式授权的来源集合（来源级路由用）。
+   *
+   * 只返回「命中的 Mandate 里显式声明过的 sourceIds」的并集。
+   * 没有任何显式来源授权的 Mandate → 返回空数组（不是「全部」）。
+   */
+  function allowedSourceIds({
+    actorContext, action = 'knowledge.document.read', committeeId, classification = 'confidential',
+  }) {
+    const context = assertContext(actorContext);
+    const snapshot = orgStore.readSnapshot();
+    const decision = evaluateOrganizationPolicy(snapshot, {
+      actorContext: context,
+      action,
+      // classification 必须传：Mandate 声明了 dataDomains 时缺该字段会被判为无法证明匹配
+      resource: {
+        type: 'committee',
+        id: committeeId,
+        ...(classification ? { dataDomains: [classification] } : {}),
+      },
+    }, { now: now() });
+    if (decision.outcome !== 'allow') return [];
+    const ids = new Set();
+    for (const mandateId of decision.mandateIds ?? []) {
+      const m = snapshot.mandates.find((x) => x.mandate_id === mandateId);
+      if (!m) continue;
+      let scope = {};
+      try {
+        scope = typeof m.resource_scope_json === 'string'
+          ? JSON.parse(m.resource_scope_json)
+          : (m.resourceScope ?? {});
+      } catch { scope = {}; }
+      if (Array.isArray(scope.sourceIds)) for (const sid of scope.sourceIds) ids.add(sid);
+    }
+    return [...ids].sort();
+  }
+
   /** 便捷包装：授权后执行。 */
   function runAuthorized(input, fn) {
     return fn(authorize(input));
   }
 
-  return Object.freeze({ authorize, runAuthorized });
+  return Object.freeze({ authorize, runAuthorized, allowedSourceIds });
 }

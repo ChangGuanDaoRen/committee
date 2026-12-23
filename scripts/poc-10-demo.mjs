@@ -139,7 +139,10 @@ try {
       'knowledge.audit.read',
     ],
     toolIds: [],
-    resourceScope: { resourceTypes: ['committee'], resourceIds: [], dataDomains: [] },
+    resourceScope: {
+      resourceTypes: ['committee'], resourceIds: [], dataDomains: [],
+      sourceIds: ['obsidian-main', 'obsidian-research'],
+    },
     constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(nowDemo).toISOString(),
     expiresAt: new Date(nowDemo + 3600000).toISOString(),
@@ -360,7 +363,10 @@ try {
     granteePrincipalId: 'demo-agent', committeeId: seed.committeeId, membershipId: agentMembership,
     actions: ['knowledge.source.read', 'knowledge.document.read'],
     toolIds: ['knowledge.source.list'],
-    resourceScope: { resourceTypes: ['committee'], resourceIds: [], dataDomains: ['confidential'] },
+    resourceScope: {
+      resourceTypes: ['committee'], resourceIds: [], dataDomains: ['confidential'],
+      sourceIds: ['obsidian-main'],
+    },
     constraints: { maxRisk: 'low', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(AgentNow).toISOString(),
     expiresAt: new Date(AgentNow + 3600000).toISOString(),

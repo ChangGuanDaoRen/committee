@@ -681,7 +681,15 @@ export function openCommittee({
 
   const knowledgeSources = Object.freeze({
     listSources: (actorContext, input = {}) => ksCall(
-      actorContext, 'knowledge.source.read', input, () => knowledgeSourceService.listSources(),
+      actorContext, 'knowledge.source.read', input,
+      // 只列出当前主体被显式授权的来源（不返回"全部已注册"）
+      () => {
+        const allowed = new Set(knowledgeGate.allowedSourceIds({
+          actorContext, action: 'knowledge.source.read', committeeId: input.committeeId,
+          classification: input.classification ?? 'confidential',
+        }));
+        return knowledgeSourceService.listSources().filter((s) => allowed.has(s.sourceId));
+      },
     ),
     getSourceStatus: (actorContext, input = {}) => ksCall(
       actorContext, 'knowledge.source.read', input,
@@ -951,6 +959,12 @@ export function openCommittee({
   const workPackages = Object.freeze({
     create: (actorContext, input = {}) => {
       workGate(actorContext, 'knowledge.work.create', input.committeeId);
+      // POC-11.1：工单声明的每个允许来源都必须在 Mandate 的显式 sourceIds 里
+      for (const sourceId of (input.allowedSourceIds ?? [])) {
+        authorizeKnowledgeSource(actorContext, {
+          committeeId: input.committeeId, action: 'knowledge.document.read', sourceId,
+        });
+      }
       const actorRef = `principal:${actorContext.principalId}`;
       return workService.createWorkPackage({
         projectId: input.projectId,

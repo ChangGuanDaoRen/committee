@@ -53,7 +53,10 @@ async function setup(t) {
     granteePrincipalId: 'demo-a', committeeId: seed.committeeId, membershipId: m,
     actions: ['knowledge.source.read', 'knowledge.document.read', 'knowledge.audit.read'],
     toolIds: [],
-    resourceScope: { resourceTypes: ['committee'], resourceIds: [], dataDomains: [] },
+    resourceScope: {
+      resourceTypes: ['committee'], resourceIds: [], dataDomains: [],
+      sourceIds: ['obsidian-demo'],
+    },
     constraints: { maxRisk: 'low', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(now).toISOString(),
     expiresAt: new Date(now + 3600000).toISOString(),

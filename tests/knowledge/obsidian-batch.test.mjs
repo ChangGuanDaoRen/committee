@@ -145,7 +145,10 @@ async function setupCommittee(t) {
     ).membership_id,
     actions: ['knowledge.source.read', 'knowledge.document.read'],
     toolIds: [],
-    resourceScope: { resourceTypes: ['committee'], resourceIds: [], dataDomains: [] },
+    resourceScope: {
+      resourceTypes: ['committee'], resourceIds: [], dataDomains: [],
+      sourceIds: ['obsidian-demo'],
+    },
     constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(now).toISOString(),
     expiresAt: new Date(now + 3600000).toISOString(),

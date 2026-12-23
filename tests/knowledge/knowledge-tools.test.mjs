@@ -104,7 +104,11 @@ async function setup(t, {
       membershipId,
       actions,
       toolIds: tools,
-      resourceScope: { resourceTypes: ['committee'], resourceIds: [], dataDomains },
+      resourceScope: {
+        resourceTypes: ['committee'], resourceIds: [], dataDomains,
+        // POC-11.1：知识动作必须有显式来源授权（空 sourceIds 不再等于不限）
+        sourceIds: ['obsidian-demo'],
+      },
       constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
       validFrom: new Date(now + validFromOffsetMs).toISOString(),
       expiresAt: new Date(now + expiresInMs).toISOString(),
