@@ -14,6 +14,7 @@ export const READINESS_DIMENSIONS = Object.freeze([
   'identity_readiness',
   'governance_readiness',
   'external_runtime_execution_readiness',
+  'native_windows_sandbox_readiness',
   'production_readiness',
 ]);
 
@@ -36,6 +37,7 @@ export const DIMENSION_STATUS = Object.freeze({
   APP_UNAVAILABLE: 'obsidian_app_unavailable',
   LOCK_UNHEALTHY: 'instance_lock_unhealthy',
   OS_ISOLATION_UNVERIFIED: 'os_isolation_unverified',
+  SANDBOX_NOT_VERIFIED: 'native_sandbox_not_verified',
   NOT_READY: 'not_ready',
 });
 
@@ -74,6 +76,7 @@ export function computeReadinessDimensions({
   importsLocked = true,
   externalRuntimeVerified = false,
   sqliteEncrypted = false,
+  nativeSandboxReadiness = 'not_verified',
 } = {}) {
   const lockHealthy = lockState === 'held' || lockState === null;
   const dims = {
@@ -120,6 +123,13 @@ export function computeReadinessDimensions({
     governance_readiness: governanceActivated
       ? dim(DIMENSION_STATUS.OK, '正式治理规则已激活')
       : dim(DIMENSION_STATUS.NOT_ACTIVATED, '正式治理规则未激活（制度参数由用户决定）'),
+    native_windows_sandbox_readiness: dim(
+      nativeSandboxReadiness === 'verified' ? DIMENSION_STATUS.OK : DIMENSION_STATUS.SANDBOX_NOT_VERIFIED,
+      nativeSandboxReadiness === 'verified'
+        ? 'Windows 原生隔离已通过全部攻击探针'
+        : `Windows 原生隔离未验证（${nativeSandboxReadiness}）：仍有未验证判据，生产 Runtime 继续 fail-closed`,
+      { nativeSandboxReadiness },
+    ),
     external_runtime_execution_readiness: externalRuntimeVerified
       ? dim(DIMENSION_STATUS.OK, '外部执行已在 OS 级隔离下验证')
       : dim(

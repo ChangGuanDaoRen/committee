@@ -73,6 +73,7 @@ import { computeReadinessDimensions } from './knowledge/readiness.mjs';
 import { openWorkStore, WORK_STATUS } from './knowledge/work/work-store.mjs';
 import { createWorkService } from './knowledge/work/work-service.mjs';
 import { buildKnowledgeGraph } from './knowledge/graph/knowledge-graph.mjs';
+import { probeWindowsSandbox } from './runtime/sandbox/windows/windows-sandbox-status.mjs';
 import { createObsidianRequestScheduler } from './knowledge/cli/obsidian-request-scheduler.mjs';
 import { createScheduledAdapter } from './knowledge/cli/scheduled-adapter.mjs';
 import {
@@ -1119,6 +1120,9 @@ export function openCommittee({
       importsLocked: true,
       externalRuntimeVerified: false,
       sqliteEncrypted: false,
+      nativeSandboxReadiness: (() => {
+        try { return probeWindowsSandbox().readiness; } catch { return 'not_verified'; }
+      })(),
     });
   }
 
@@ -1638,6 +1642,7 @@ export function openCommittee({
       scanApiBoundary: () => scanApiBoundary({
         srcDir: import.meta.dirname ?? path.join(process.cwd(), 'src'),
       }),
+      windowsSandbox: () => probeWindowsSandbox(),
       sqliteEncryptionReport: () => buildSqliteEncryptionReport({
         dbFiles: [
           file,
