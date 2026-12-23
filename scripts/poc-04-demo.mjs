@@ -37,7 +37,10 @@ try {
   kv('注册的 Adapter', c.runtimeAdapters.list().map((a) => a.adapterId).join(', '));
 
   step(2, '生产模式对照：无认证、无 Adapter');
-  const prod = openCommittee({ file: path.join(dir, 'prod.db') });
+  // 生产实例使用**独立数据目录**：POC-10 的单实例锁禁止同一目录开两个 Writer。
+  const prodDir = path.join(dir, 'prod-home');
+  fs.mkdirSync(prodDir, { recursive: true });
+  const prod = openCommittee({ file: path.join(prodDir, 'org.db') });
   kv('生产模式', prod.mode);
   kv('生产 Adapter 数', prod.runtimeAdapters.list().length);
   kv('有 __internal', '__internal' in prod);

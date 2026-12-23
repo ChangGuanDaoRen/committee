@@ -201,7 +201,10 @@ test('X10：并发撤销同一成员，只有一个成功', async (t) => {
 
   // 用两条独立连接模拟并发
   const { openCommittee, MODES } = await import('../../src/index.mjs');
-  const second = openCommittee({  file: store.file, busyTimeoutMs: 3000 , mode: MODES.TEST_ONLY });
+  // 存储层并发仲裁用例：显式关锁（锁会禁止同目录双实例，见 tests/lock/）。
+  const second = openCommittee({
+    file: store.file, busyTimeoutMs: 3000, mode: MODES.TEST_ONLY, instanceLock: false,
+  });
   t.after(() => second.close());
 
   let ok = 0;

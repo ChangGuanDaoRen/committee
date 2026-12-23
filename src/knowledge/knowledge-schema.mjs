@@ -9,7 +9,7 @@
 // Knowledge Store 是独立的知识内容域，不能决定正式组织状态。
 
 /** 知识库结构版本。 */
-export const KNOWLEDGE_DB_SCHEMA_VERSION = 1;
+export const KNOWLEDGE_DB_SCHEMA_VERSION = 2;
 
 /** 知识事件结构版本。 */
 export const KNOWLEDGE_EVENT_SCHEMA_VERSION = 1;
@@ -181,6 +181,34 @@ export function knowledgeSchemaStatements() {
 
     `CREATE INDEX IF NOT EXISTS idx_knowledge_ref_item ON knowledge_projection_reference (item_id)`,
     `CREATE INDEX IF NOT EXISTS idx_knowledge_ref_source ON knowledge_projection_reference (source_type, source_id)`,
+
+    // ---- POC-10：外部知识源修改提案（Obsidian CLI）----
+    //
+    // 不复用 knowledge_projection_*：提案不是知识项版本，
+    // 它是「对 Vault 里某个真实文件的修改请求」，生命周期是
+    // 待审 → 已批 → 已应用，并且必须绑定 baseContentHash 做 CAS。
+    `CREATE TABLE IF NOT EXISTS knowledge_change_proposal (
+       proposal_id TEXT NOT NULL PRIMARY KEY,
+       source_id TEXT NOT NULL,
+       relative_path TEXT NOT NULL,
+       base_content_hash TEXT NOT NULL,
+       proposed_content_hash TEXT NOT NULL,
+       proposed_content TEXT NOT NULL,
+       content_size INTEGER NOT NULL,
+       reason TEXT NOT NULL DEFAULT '',
+       actor_ref TEXT NOT NULL,
+       run_id TEXT,
+       status TEXT NOT NULL,
+       created_at TEXT NOT NULL,
+       approved_at TEXT,
+       approved_by TEXT,
+       applied_at TEXT,
+       applied_hash TEXT,
+       last_error TEXT
+     )`,
+
+    `CREATE INDEX IF NOT EXISTS idx_knowledge_proposal_source ON knowledge_change_proposal (source_id, relative_path)`,
+    `CREATE INDEX IF NOT EXISTS idx_knowledge_proposal_status ON knowledge_change_proposal (status)`,
   ];
 }
 

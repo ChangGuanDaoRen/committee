@@ -64,6 +64,12 @@ import { openDefaultKeyProvider } from './security/crypto/key-provider.mjs';
 import { openEncryptedContentStore } from './security/crypto/encrypted-content-store.mjs';
 import { buildSqliteEncryptionReport } from './security/posture/sqlite-encryption-assessment.mjs';
 import { runIntegrityAudit } from './backup/integrity-auditor.mjs';
+import { createProcessDataDirLock, INSTANCE_LOCK_STATE } from './runtime/lock/process-data-dir-lock.mjs';
+import { createSourceRegistry, SOURCE_REGISTRY_VERSION } from './knowledge/sources/source-registry.mjs';
+import { createKnowledgeSourceService } from './knowledge/sources/knowledge-source-service.mjs';
+import { createObsidianCliAdapter } from './knowledge/providers/obsidian-cli/obsidian-cli-adapter.mjs';
+import { registerKnowledgeTools } from './gateway/knowledge-tools.mjs';
+import { computeReadinessDimensions } from './knowledge/readiness.mjs';
 
 export const MODES = Object.freeze({
   PRODUCTION_LOCKED: 'production_locked',
@@ -94,6 +100,14 @@ export function openCommittee({
   backupDir: backupDirOption = null,
   authPolicy = null,
   userApprovedGovernanceActivation = false,
+  // POC-10
+  // instanceLock：null = 生产模式默认开启、test_only 默认关闭；
+  // true/false 显式覆盖。测试需要多实例同目录时显式关掉。
+  instanceLock = null,
+  // knowledgeSources：{ sources, projects }（不落盘、不自动发现）
+  knowledgeSources: knowledgeSourcesOption = null,
+  // obsidianCli：false 关闭；对象则作为 Adapter 依赖注入（测试用）
+  obsidianCli: obsidianCliOption = null,
 } = {}) {
   if (typeof file !== 'string' || file === '') {
     throw new OrgDomainError(ORG_ERROR.INVALID_INPUT, 'file 必填');
@@ -127,6 +141,21 @@ export function openCommittee({
       AUTH_ERROR.AUTHENTICATOR_PRODUCTION_LOCKED,
       '生产模式禁止加载测试认证器',
     );
+  }
+
+  // ---- POC-10：单 Writer 数据目录锁 ----
+  // 必须在打开任何 Store 之前拿到锁：否则两个实例会同时写同一个数据目录。
+  // 获取失败一律抛错（fail-closed），不自动接管不确定的锁。
+  const resolvedDataDir = path.dirname(path.resolve(file));
+  // 默认开启：验收要求「一个数据目录只能有一个活动 Writer」，不分模式。
+  // 只有显式 instanceLock: false 才关闭（仅用于确实需要多连接同目录的测试）。
+  const lockEnabled = instanceLock !== false;
+  let dataDirLock = null;
+  let lockInfo = null;
+  if (lockEnabled) {
+    dataDirLock = createProcessDataDirLock({ dataDir: resolvedDataDir, appVersion: '0.10.0' });
+    lockInfo = dataDirLock.acquire();
+    dataDirLock.startHeartbeat();
   }
 
   const store = openOrgStore({ file, busyTimeoutMs });
@@ -555,6 +584,166 @@ export function openCommittee({
     orgStore: store, assertContext: boundAssertContext, now,
   });
 
+  // ---- POC-10：知识来源（Obsidian 官方 CLI）----
+  // 只认显式配置：不扫描磁盘、不自动注册 Vault、不猜主 Vault。
+  const sourceRegistry = createSourceRegistry(knowledgeSourcesOption ?? { sources: [], projects: [] });
+  const obsidianCli = obsidianCliOption === false
+    ? null
+    : createObsidianCliAdapter(obsidianCliOption ?? {});
+  const knowledgeSourceService = createKnowledgeSourceService({
+    sourceRegistry, adapter: obsidianCli, knowledgeStore, now,
+  });
+
+  /**
+   * 受控知识来源门面（POC-10）。
+   *
+   * 每个方法先过 Knowledge Policy Gate（身份 + Mandate + 数据域），
+   * 再交给 knowledgeSourceService；服务层负责来源能力、目录白名单与 CAS。
+   * 不暴露 adapter / sourceRegistry / knowledgeStore 本体。
+   */
+  function authorizeKnowledgeSource(actorContext, { committeeId, action, classification }) {
+    if (!committeeId) {
+      throw authError(AUTH_ERROR.POLICY_DENIED, '知识来源操作必须显式指定 committeeId');
+    }
+    return knowledgeGate.authorize({
+      actorContext, action, committeeId,
+      classification: classification ?? 'confidential',
+    });
+  }
+
+  /** 统一包装：先授权，再调服务。 */
+  function ksCall(actorContext, action, input, fn) {
+    authorizeKnowledgeSource(actorContext, {
+      committeeId: input.committeeId, action,
+    });
+    return fn(input);
+  }
+
+  const knowledgeSources = Object.freeze({
+    listSources: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.source.read', input, () => knowledgeSourceService.listSources(),
+    ),
+    getSourceStatus: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.source.read', input,
+      (i) => knowledgeSourceService.getSourceStatus(i.sourceId),
+    ),
+    listVaults: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.source.read', input, () => knowledgeSourceService.listVaults(),
+    ),
+    listDocuments: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.read', input,
+      (i) => knowledgeSourceService.listDocuments({
+        sourceId: i.sourceId, folder: i.folder ?? null, ext: i.ext ?? 'md',
+      }),
+    ),
+    getDocument: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.read', input,
+      (i) => knowledgeSourceService.getDocument({ sourceId: i.sourceId, path: i.path }),
+    ),
+    searchDocuments: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.read', input,
+      (i) => knowledgeSourceService.searchDocuments({
+        sourceId: i.sourceId, query: i.query, folder: i.folder ?? null, limit: i.limit ?? 30,
+      }),
+    ),
+    getBacklinks: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.read', input,
+      (i) => knowledgeSourceService.getBacklinks({ sourceId: i.sourceId, path: i.path }),
+    ),
+    getOutgoingLinks: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.read', input,
+      (i) => knowledgeSourceService.getOutgoingLinks({ sourceId: i.sourceId, path: i.path }),
+    ),
+    getUnresolvedLinks: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.read', input,
+      (i) => knowledgeSourceService.getUnresolvedLinks({ sourceId: i.sourceId }),
+    ),
+    getOrphanDocuments: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.read', input,
+      (i) => knowledgeSourceService.getOrphanDocuments({ sourceId: i.sourceId }),
+    ),
+    listProjects: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.source.read', input, () => knowledgeSourceService.listProjects(),
+    ),
+    getProject: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.source.read', input,
+      (i) => knowledgeSourceService.getProject(i.projectId),
+    ),
+    searchProjectDocuments: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.read', input,
+      (i) => knowledgeSourceService.searchProjectDocuments({
+        projectId: i.projectId, query: i.query, limit: i.limit ?? 30,
+      }),
+    ),
+    createDocument: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.create', input,
+      (i) => knowledgeSourceService.createDocument({
+        sourceId: i.sourceId, path: i.path, content: i.content,
+      }),
+    ),
+    appendDocument: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.append', input,
+      (i) => knowledgeSourceService.appendDocument({
+        sourceId: i.sourceId, path: i.path, content: i.content,
+      }),
+    ),
+    proposeDocumentUpdate: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.change.propose', input,
+      (i) => knowledgeSourceService.proposeDocumentUpdate({
+        sourceId: i.sourceId, path: i.path, content: i.content,
+        reason: i.reason ?? '', actorRef: i.actorRef ?? `principal:${actorContext.principalId}`,
+        runId: i.runId ?? null,
+      }),
+    ),
+    listProposals: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.audit.read', input,
+      (i) => knowledgeSourceService.listProposals({
+        sourceId: i.sourceId ?? null, status: i.status ?? null, limit: i.limit ?? 20,
+      }),
+    ),
+    getProposal: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.audit.read', input,
+      (i) => knowledgeSourceService.getProposal(i.proposalId),
+    ),
+    approveProposal: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.change.apply', input,
+      (i) => knowledgeSourceService.approveProposal({
+        proposalId: i.proposalId, approvedBy: i.approvedBy ?? `principal:${actorContext.principalId}`,
+      }),
+    ),
+    applyProposal: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.change.apply', input,
+      (i) => knowledgeSourceService.applyProposal({ proposalId: i.proposalId }),
+    ),
+  });
+
+  // 注册 Agent 知识工具（工具 ID 已在技术门禁白名单内）。
+  // Agent 只能看到这些工具，看不到 Obsidian CLI，也不能自拼命令。
+  registerKnowledgeTools({
+    registry,
+    knowledgeSources: {
+      listSources: (ctx, input = {}) => knowledgeSources.listSources(ctx, {
+        committeeId: input.committeeId ?? fallbackCommitteeOf(ctx),
+      }),
+      getSourceStatus: (ctx, input) => knowledgeSources.getSourceStatus(ctx, input),
+      listVaults: (ctx, input) => knowledgeSources.listVaults(ctx, input),
+      listDocuments: (ctx, input) => knowledgeSources.listDocuments(ctx, input),
+      getDocument: (ctx, input) => knowledgeSources.getDocument(ctx, input),
+      searchDocuments: (ctx, input) => knowledgeSources.searchDocuments(ctx, input),
+      getBacklinks: (ctx, input) => knowledgeSources.getBacklinks(ctx, input),
+      getOutgoingLinks: (ctx, input) => knowledgeSources.getOutgoingLinks(ctx, input),
+      getUnresolvedLinks: (ctx, input) => knowledgeSources.getUnresolvedLinks(ctx, input),
+      listProjects: (ctx, input) => knowledgeSources.listProjects(ctx, input),
+      getProject: (ctx, input) => knowledgeSources.getProject(ctx, input),
+      searchProjectDocuments: (ctx, input) => knowledgeSources.searchProjectDocuments(ctx, input),
+      createDocument: (ctx, input) => knowledgeSources.createDocument(ctx, input),
+      appendDocument: (ctx, input) => knowledgeSources.appendDocument(ctx, input),
+      proposeDocumentUpdate: (ctx, input) => knowledgeSources.proposeDocumentUpdate(ctx, input),
+      applyProposal: (ctx, input) => knowledgeSources.applyProposal(ctx, input),
+      listProposals: (ctx, input) => knowledgeSources.listProposals(ctx, input),
+    },
+  });
+
   // ---- Auth（POC-08）----
   // 独立 auth.db：WebAuthn 凭据、会话、challenge、登录审计。
   // **本阶段不执行任何真实 Enrollment**：只提供流程与验证。
@@ -565,6 +754,42 @@ export function openCommittee({
   const webAuthn = createWebAuthnService({
     store: authStore, policy: effectiveAuthPolicy, now,
   });
+
+  /**
+   * POC-10：11 个就绪度维度。
+   *
+   * 全部由真实探测计算：CLI 能力、已注册来源、锁状态、Root、治理激活。
+   * 任何阻塞维度都会让 production_readiness 保持 not_ready。
+   */
+  async function computeReadiness() {
+    let cliState = null;
+    if (obsidianCli) {
+      try {
+        cliState = (await obsidianCli.getStatus()).state;
+      } catch (error) {
+        cliState = String(error?.code ?? 'obsidian_cli_unavailable');
+      }
+    }
+    const sources = sourceRegistry.list();
+    let rootEnrolled = false;
+    try { rootEnrolled = webAuthn.getRootStatus().status === 'enrolled'; } catch { /* 未注册 */ }
+    const activeRules = ruleRegistry.list().filter((r) => r.status === 'active').length;
+    const lockState = dataDirLock ? (dataDirLock.held ? INSTANCE_LOCK_STATE.HELD : 'released') : 'disabled';
+
+    return computeReadinessDimensions({
+      cliState,
+      registeredSourceCount: sources.length,
+      readOnlySourceCount: sources.filter((x) => x.accessMode === 'read_only').length,
+      writableSourceCount: sources.filter((x) => x.accessMode === 'agent_write').length,
+      writeVerified: false, // 真实 Vault 写入未验证：不给默认 true
+      lockState,
+      rootEnrolled,
+      governanceActivated: activeRules > 0,
+      importsLocked: true,
+      externalRuntimeVerified: false,
+      sqliteEncrypted: false,
+    });
+  }
 
   // ---- Key Provider（POC-08，持久化 DPAPI）----
   // openCommittee 保持同步（既有调用点全部依赖同步语义）。
@@ -934,6 +1159,7 @@ export function openCommittee({
       authDbSchemaVersion: authStore.dbSchemaVersion,
       authPolicyVersion: authStore.policyVersion,
       backupManifestVersion: BACKUP_MANIFEST_VERSION,
+      sourceRegistryVersion: SOURCE_REGISTRY_VERSION,
     }),
     authenticator: effectiveAuthenticator,
     approvalProvider: effectiveApprovalProvider,
@@ -1083,6 +1309,30 @@ export function openCommittee({
       integrityAudit: queryFacade.integrityAudit,
     }),
     bootstrap,
+    // POC-10：受控外部知识来源（每个方法都过 Knowledge Policy Gate）
+    knowledgeSources,
+    // POC-10：单实例数据目录锁（只暴露状态，不暴露路径）
+    instance: Object.freeze({
+      enabled: dataDirLock !== null,
+      dataDirIdentity: dataDirLock ? dataDirLock.dataDirIdentity : null,
+      leaseMs: dataDirLock ? dataDirLock.leaseMs : null,
+      held: dataDirLock ? dataDirLock.held : false,
+      instanceId: dataDirLock ? dataDirLock.instanceId : null,
+      acquiredAt: lockInfo ? lockInfo.acquiredAt : null,
+      inspect: () => (dataDirLock ? dataDirLock.inspect() : {
+        state: 'disabled', held: false, dataDirIdentity: null,
+      }),
+      heartbeat: () => {
+        if (!dataDirLock) throw new OrgDomainError(ORG_ERROR.INVALID_INPUT, '实例锁未启用');
+        return dataDirLock.heartbeat();
+      },
+      recover: (options) => {
+        if (!dataDirLock) throw new OrgDomainError(ORG_ERROR.INVALID_INPUT, '实例锁未启用');
+        return dataDirLock.recover(options);
+      },
+    }),
+    // POC-10：11 个就绪度维度（真实探测）
+    readiness: () => computeReadiness(),
     // journal / approvals 是运行期基础设施，只读能力通过 queries 暴露；
     // 不把可写对象直接交给调用方。
     close() {
@@ -1099,6 +1349,8 @@ export function openCommittee({
       try { runStore.close(); } catch { /* 已关闭 */ }
       try { journal.close(); } catch { /* 已关闭 */ }
       try { store.close(); } catch { /* 已关闭 */ }
+      // 锁最后释放：先确保所有写入已停止，避免「锁已放、写未完」的窗口。
+      try { if (dataDirLock) { dataDirLock.stopHeartbeat(); dataDirLock.release(); } } catch { /* 已释放 */ }
     },
     // 测试/内部能力**只在显式 test_only 模式存在**。
     // 生产模式该属性不存在（不是返回 undefined 的可用对象）。

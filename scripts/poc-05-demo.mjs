@@ -303,7 +303,10 @@ try {
 
   // ---- [14] Production Lock ----
   group(14, 'Production Lock');
-  const prod = openCommittee({ file: path.join(dir, 'prod.db') });
+  // 生产实例使用**独立数据目录**：POC-10 的单实例锁禁止同一目录开两个 Writer。
+  const prodDir = path.join(dir, 'prod-home');
+  fs.mkdirSync(prodDir, { recursive: true });
+  const prod = openCommittee({ file: path.join(prodDir, 'org.db') });
   kv('生产模式', prod.mode);
   kv('有 __internal', '__internal' in prod);
   kv('候选规则数（生产不装）', prod.meta.governanceRuleCount);

@@ -123,7 +123,12 @@ test('B10：并发批量写入不破坏版本顺序', async (t) => {
   const { store } = makeOrg(t, 'committee-b10-');
   const file = store.file;
   const { openCommittee, MODES } = await import('../../src/index.mjs');
-  const others = Array.from({ length: 3 }, () => openCommittee({  file, busyTimeoutMs: 8000 , mode: MODES.TEST_ONLY }));
+  // 本用例验证的是**存储层** SQLite 并发仲裁（多连接写同库不破坏版本顺序），
+  // 因此必须显式关闭 POC-10 的单实例锁——锁的作用正是禁止这种打开方式，
+  // 锁本身的竞争行为由 tests/lock/ 单独验证。这不是放宽断言。
+  const others = Array.from({ length: 3 }, () => openCommittee({
+    file, busyTimeoutMs: 8000, mode: MODES.TEST_ONLY, instanceLock: false,
+  }));
   t.after(() => others.forEach((o) => o.close()));
 
   const services = [store, ...others.map((o) => o.__internal.store)];

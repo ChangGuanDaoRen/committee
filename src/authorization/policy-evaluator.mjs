@@ -169,13 +169,25 @@ export function evaluateOrganizationPolicy(snapshot, request, { now = Date.now()
         failures.push([mandate.mandateId, AUTH_ERROR.MANDATE_ACTION_NOT_COVERED]);
         continue;
       }
-      // 5.2 工具覆盖（工具动作必须显式列出 toolId）
+      // 5.2 工具覆盖
+      //
+      // 工具域动作：必须显式列出 toolId（空 toolIds 等于一个工具都不许）。
+      //
+      // POC-10 补强：非工具域动作若**经由工具入口**发起（例如知识工具，
+      // 其 action 是 knowledge.* 而不是 tool.*），授权里一旦声明了 toolIds，
+      // 同样必须覆盖该 toolId。否则「授权一个 action」会变成「授权该 action
+      // 下的所有工具」，与 Mandate 的最小授权语义冲突。
+      // toolIds 为空时对非工具域不加约束（保持既有组织/治理动作的行为）。
       const domain = actionDomain(action);
       if (domain === 'tool') {
         if (!toolId || !mandate.toolIds.includes(toolId)) {
           failures.push([mandate.mandateId, AUTH_ERROR.MANDATE_TOOL_NOT_COVERED]);
           continue;
         }
+      } else if (toolId && Array.isArray(mandate.toolIds) && mandate.toolIds.length > 0
+        && !mandate.toolIds.includes(toolId)) {
+        failures.push([mandate.mandateId, AUTH_ERROR.MANDATE_TOOL_NOT_COVERED]);
+        continue;
       }
       // 5.3 资源覆盖
       //

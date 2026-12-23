@@ -38,7 +38,10 @@ try {
   kv('执行日志库（独立事实域）', path.basename(journalFile));
 
   step(2, '生产模式对照：无真实认证提供方时必须锁定');
-  const prod = openCommittee({ file: path.join(dir, 'prod.db') });
+  // 生产实例使用**独立数据目录**：POC-10 的单实例锁禁止同一目录开两个 Writer。
+  const prodDir = path.join(dir, 'prod-home');
+  fs.mkdirSync(prodDir, { recursive: true });
+  const prod = openCommittee({ file: path.join(prodDir, 'org.db') });
   try {
     await prod.authenticator.authenticate({ principalId: 'anyone' });
     kv('结果', '意外成功（不应发生）');

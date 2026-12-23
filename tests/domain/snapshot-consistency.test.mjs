@@ -177,7 +177,10 @@ test('SC7：快照一致性与并发冲突下不变量保持', async (t) => {
   base.__internal.org.registerPrincipal({ principalId: 'p-1', kind: 'agent', displayName: '主体一', actorRef: 't' });
   const c = base.__internal.org.createCommittee({ name: '委员会', actorRef: 't' }).payload.committeeId;
 
-  const peers = Array.from({ length: 4 }, () => openCommittee({  file, busyTimeoutMs: 8000 , mode: MODES.TEST_ONLY }));
+  // 存储层并发仲裁用例：显式关锁（锁会禁止同目录双实例，见 tests/lock/）。
+  const peers = Array.from({ length: 4 }, () => openCommittee({
+    file, busyTimeoutMs: 8000, mode: MODES.TEST_ONLY, instanceLock: false,
+  }));
   t.after(() => peers.forEach((p) => p.close()));
 
   // 所有连接都先读同一快照，再一起尝试授予成员

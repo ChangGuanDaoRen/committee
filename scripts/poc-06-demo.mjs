@@ -28,6 +28,7 @@ function cleanup(target, retries = 10) {
 }
 
 let app = null;
+let srv = null;
 let c = null;
 try {
   console.log(`临时目录：${dir}`);
@@ -90,7 +91,7 @@ try {
   // ---- [6] 本地控制台 ----
   group(6, 'Local Control Panel');
   app = createApp({ committee: c, mode: 'test_only', demoPersonas: DEMO_PERSONAS });
-  const srv = await app.start();
+  srv = await app.start();
   kv('监听地址', srv.url);
   kv('绑定 host', srv.host);
   step(1, '验证未登录访问被拒');
@@ -236,7 +237,10 @@ try {
 
   // ---- [12] Production Lock ----
   group(12, 'Production Lock');
-  const prod = (await import('../src/index.mjs')).openCommittee({ file: path.join(dir, 'prod.db') });
+  // 生产实例使用独立数据目录：POC-10 的单实例锁禁止同一目录开两个 Writer。
+  const prodDir = path.join(dir, 'prod-home');
+  fs.mkdirSync(prodDir, { recursive: true });
+  const prod = (await import('../src/index.mjs')).openCommittee({ file: path.join(prodDir, 'org.db') });
   kv('生产模式', prod.mode);
   kv('有 __internal', '__internal' in prod);
   kv('候选规则数', prod.meta.governanceRuleCount);
@@ -260,6 +264,8 @@ try {
   console.error(`\n演示失败：${error.code ?? error.name}: ${error.message}`);
   process.exitCode = 1;
 } finally {
+  // 失败路径也必须停掉监听：只关 app 不关 server 会让进程挂住不退出。
+  try { if (srv) await srv.stop(); } catch { /* 已关闭 */ }
   try { if (app) await app.stop(); } catch { /* 已关闭 */ }
   try { c?.close(); } catch { /* 已关闭 */ }
   const removed = cleanup(dir);

@@ -10,7 +10,7 @@
 
 import { authError, AUTH_ERROR } from './errors.mjs';
 
-export const ACTION_CATALOG_VERSION = 'poc-07-action-catalog-v1';
+export const ACTION_CATALOG_VERSION = 'poc-10-action-catalog-v2';
 
 /** 组织管理动作。 */
 const ORGANIZATION_ACTIONS = Object.freeze([
@@ -87,6 +87,17 @@ const KNOWLEDGE_ACTIONS = Object.freeze([
   'knowledge.reference.link',
   'knowledge.official.link',
   'knowledge.trace.read',
+
+  // POC-10：外部知识来源（Obsidian CLI Vault）。
+  // 与 knowledge.item.* 分开：item 是 Committee 自己的知识库对象，
+  // source/document 是外部 Vault 中的文档，权限与数据域语义不同。
+  'knowledge.source.read',
+  'knowledge.document.read',
+  'knowledge.document.create',
+  'knowledge.document.append',
+  'knowledge.change.propose',
+  'knowledge.change.apply',
+  'knowledge.audit.read',
 ]);
 
 /**

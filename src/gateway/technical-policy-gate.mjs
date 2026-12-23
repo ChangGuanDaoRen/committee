@@ -6,10 +6,30 @@
 
 import { authError, AUTH_ERROR } from '../authorization/errors.mjs';
 
-export const TECHNICAL_POLICY_VERSION = 'poc-03-technical-policy-v1';
+export const TECHNICAL_POLICY_VERSION = 'poc-10-technical-policy-v2';
 
-/** 本阶段允许的工具 ID 白名单（与注册表双重校验）。 */
-const ALLOWED_TOOL_IDS = new Set(['demo.read', 'demo.write', 'demo.process']);
+/**
+ * 允许的工具 ID 白名单（与注册表双重校验）。
+ *
+ * POC-10 新增知识工具：它们不是「模拟工具」，而是**受控外部数据源访问**。
+ * 允许它们的前提是：
+ *   - Obsidian CLI Adapter 自身做命令白名单与路径校验；
+ *   - 知识管理层做来源/目录/能力授权；
+ *   - 写操作仍走审批 + CAS。
+ * 这不等于放开任意 Shell 或任意文件系统执行。
+ */
+const ALLOWED_TOOL_IDS = new Set([
+  'demo.read', 'demo.write', 'demo.process',
+  // 只读知识工具
+  'knowledge.source.list', 'knowledge.source.status', 'knowledge.vault.list',
+  'knowledge.search', 'knowledge.read', 'knowledge.list',
+  'knowledge.project.list', 'knowledge.project.get', 'knowledge.project.search',
+  'knowledge.links.backlinks', 'knowledge.links.outgoing', 'knowledge.links.unresolved',
+  'knowledge.audit.list',
+  // 受控写工具
+  'knowledge.document.create', 'knowledge.document.append',
+  'knowledge.document.propose_update', 'knowledge.document.apply_update',
+]);
 
 /** 风险等级到「是否需要审批」的固定规则。 */
 export const APPROVAL_RULE = Object.freeze({
@@ -84,7 +104,7 @@ export function evaluateTechnicalPolicy({
       }
     }
 
-    // 6) 本阶段禁止网络与真实副作用：注册表里的模拟工具已保证，这里再断言一次
+    // 6) 工具必须有可执行实现；不存在「声明了但没实现」的放行路径
     if (tool.handler === undefined) {
       return deny([AUTH_ERROR.POLICY_DENIED], { note: '工具缺少可执行实现' });
     }

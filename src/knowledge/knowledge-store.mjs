@@ -263,6 +263,90 @@ export function openKnowledgeStore({ file, busyTimeoutMs = 5000 } = {}) {
     };
   }
 
+  // ---- POC-10：修改提案（外部知识源）----
+  //
+  // 提案不是知识项版本：它绑定「某个 Vault 文件在某个 Hash 时刻的内容」，
+  // 应用前必须重新读取并比对 Hash（CAS），不一致一律拒绝。
+
+  const PROPOSAL_STATUS = Object.freeze([
+    'pending', 'approved', 'applied', 'stale', 'failed', 'withdrawn',
+  ]);
+
+  function createProposal(input) {
+    const {
+      proposalId, sourceId, relativePath, baseContentHash, proposedContentHash,
+      proposedContent, contentSize, reason = '', actorRef, runId = null, createdAt,
+    } = input ?? {};
+    void PROPOSAL_STATUS;
+    for (const [field, value] of Object.entries({
+      proposalId, sourceId, relativePath, baseContentHash, proposedContentHash, proposedContent, actorRef,
+    })) {
+      if (typeof value !== 'string' || value === '') {
+        throw knowledgeError(KNOWLEDGE_ERROR.INVALID_INPUT, `提案字段 ${field} 必须是非空字符串`, { field });
+      }
+    }
+    db.run(
+      `INSERT INTO knowledge_change_proposal (
+         proposal_id, source_id, relative_path, base_content_hash, proposed_content_hash,
+         proposed_content, content_size, reason, actor_ref, run_id, status, created_at
+       ) VALUES (?,?,?,?,?,?,?,?,?,?, 'pending', ?)`,
+      proposalId, sourceId, relativePath, baseContentHash, proposedContentHash,
+      proposedContent, Number(contentSize), String(reason), actorRef, runId,
+      createdAt ?? nowIso(),
+    );
+    return getProposal(proposalId);
+  }
+
+  function getProposal(proposalId) {
+    const row = db.get('SELECT * FROM knowledge_change_proposal WHERE proposal_id = ?', proposalId);
+    return row ? rowToProposal(row) : null;
+  }
+
+  function listProposals({ status = null, sourceId = null, limit = 50 } = {}) {
+    const where = [];
+    const params = [];
+    if (status !== null) { where.push('status = ?'); params.push(status); }
+    if (sourceId !== null) { where.push('source_id = ?'); params.push(sourceId); }
+    const sql = `SELECT * FROM knowledge_change_proposal
+                 ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+                 ORDER BY created_at DESC LIMIT ?`;
+    return db.all(sql, ...params, Math.max(1, Math.min(200, Number(limit) || 50)))
+      .map(rowToProposal);
+  }
+
+  /** 标记批准。只有 pending 可被批准；重复批准返回 null。 */
+  function markProposalApproved(proposalId, { approvedBy, at = null } = {}) {
+    const result = db.run(
+      `UPDATE knowledge_change_proposal SET status = 'approved', approved_at = ?, approved_by = ?
+       WHERE proposal_id = ? AND status = 'pending'`,
+      at ?? nowIso(), String(approvedBy ?? ''), proposalId,
+    );
+    return Number(result?.changes ?? 0) === 1 ? getProposal(proposalId) : null;
+  }
+
+  /** 标记已应用（只有 approved 可被应用）。 */
+  function markProposalApplied(proposalId, { appliedHash, at = null } = {}) {
+    const result = db.run(
+      `UPDATE knowledge_change_proposal SET status = 'applied', applied_at = ?, applied_hash = ?, last_error = NULL
+       WHERE proposal_id = ? AND status = 'approved'`,
+      at ?? nowIso(), String(appliedHash ?? ''), proposalId,
+    );
+    return Number(result?.changes ?? 0) === 1 ? getProposal(proposalId) : null;
+  }
+
+  /** 标记失效 / 失败（用于 Hash 冲突与写入失败）。 */
+  function markProposalProblem(proposalId, { status = 'failed', error = '' } = {}) {
+    if (!['stale', 'failed', 'withdrawn'].includes(status)) {
+      throw knowledgeError(KNOWLEDGE_ERROR.INVALID_INPUT, `不支持的提案状态：${status}`);
+    }
+    const result = db.run(
+      `UPDATE knowledge_change_proposal SET status = ?, last_error = ?
+       WHERE proposal_id = ? AND status IN ('pending','approved')`,
+      status, String(error).slice(0, 500), proposalId,
+    );
+    return Number(result?.changes ?? 0) === 1 ? getProposal(proposalId) : null;
+  }
+
   async function backupTo(target) {
     return db.backupTo(target);
   }
@@ -283,6 +367,13 @@ export function openKnowledgeStore({ file, busyTimeoutMs = 5000 } = {}) {
     listVersions,
     listReferences,
     currentRevision,
+    // POC-10 提案
+    createProposal,
+    getProposal,
+    listProposals,
+    markProposalApproved,
+    markProposalApplied,
+    markProposalProblem,
     rebuildProjection,
     verifyProjectionConsistency,
     checkIntegrity,
@@ -309,6 +400,28 @@ function rowToEvent(row) {
     requestHash: row.request_hash,
     idempotencyKey: row.idempotency_key,
     actorRef: row.actor_ref,
+  };
+}
+
+function rowToProposal(row) {
+  return {
+    proposalId: row.proposal_id,
+    sourceId: row.source_id,
+    relativePath: row.relative_path,
+    baseContentHash: row.base_content_hash,
+    proposedContentHash: row.proposed_content_hash,
+    proposedContent: row.proposed_content,
+    contentSize: Number(row.content_size),
+    reason: row.reason,
+    actorRef: row.actor_ref,
+    runId: row.run_id,
+    status: row.status,
+    createdAt: row.created_at,
+    approvedAt: row.approved_at,
+    approvedBy: row.approved_by,
+    appliedAt: row.applied_at,
+    appliedHash: row.applied_hash,
+    lastError: row.last_error,
   };
 }
 
