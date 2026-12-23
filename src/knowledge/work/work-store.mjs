@@ -1,0 +1,348 @@
+// Knowledge WorkPackage 存储（POC-11）。
+//
+// 独立 SQLite（workpackage.db）：与 org / runtime / knowledge / auth 分离。
+// 事件表只追加（触发器保护）；work_package 是投影。
+//
+// 存什么：workId / 项目 / 标题 / 目标 / 状态 / 允许来源 / manifest 引用 /
+//         run-artifact-proposal 关联 / 审计事件。
+// 不存什么：Vault 正文、绝对路径、凭据。
+
+import crypto from 'node:crypto';
+import { openDatabase } from '../../persistence/database-adapter.mjs';
+import { canonicalJson } from '../../persistence/canonical-json.mjs';
+
+export const WORK_DB_SCHEMA_VERSION = 1;
+
+export const WORK_STATUS = Object.freeze({
+  DRAFT: 'draft',
+  READY: 'ready',
+  RUNNING: 'running',
+  REVIEW_REQUIRED: 'review_required',
+  COMPLETED: 'completed',
+  BLOCKED: 'blocked',
+  CANCELLED: 'cancelled',
+  FAILED: 'failed',
+});
+
+/** 允许的状态转移（严格表；不在表里的一律拒绝）。 */
+export const WORK_TRANSITIONS = Object.freeze({
+  draft: Object.freeze(['ready', 'cancelled']),
+  ready: Object.freeze(['running', 'cancelled', 'failed']),
+  running: Object.freeze(['review_required', 'blocked', 'failed', 'cancelled']),
+  review_required: Object.freeze(['completed', 'running', 'cancelled']),
+  blocked: Object.freeze(['ready', 'failed', 'cancelled']),
+  failed: Object.freeze(['cancelled']),
+  completed: Object.freeze([]),
+  cancelled: Object.freeze([]),
+});
+
+export const WORK_ERROR = Object.freeze({
+  INVALID_INPUT: 'WORK_INVALID_INPUT',
+  NOT_FOUND: 'WORK_NOT_FOUND',
+  INVALID_TRANSITION: 'WORK_INVALID_TRANSITION',
+  MANIFEST_REQUIRED: 'WORK_MANIFEST_REQUIRED',
+  MANIFEST_FROZEN: 'WORK_MANIFEST_FROZEN',
+  RUN_LINK_REQUIRED: 'WORK_RUN_LINK_REQUIRED',
+  RUN_NOT_TERMINAL: 'WORK_RUN_NOT_TERMINAL',
+  RUN_OUTCOME_UNKNOWN: 'WORK_RUN_OUTCOME_UNKNOWN',
+  OUTPUT_REQUIRED: 'WORK_OUTPUT_REQUIRED',
+  DB_SCHEMA_TOO_NEW: 'WORK_DB_SCHEMA_TOO_NEW',
+});
+
+export class WorkError extends Error {
+  constructor(code, message, details = null) {
+    super(message);
+    this.name = 'WorkError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export function workError(code, message, details = null) {
+  return new WorkError(code, message, details);
+}
+
+function sha256(text) {
+  return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
+
+function nowIso() { return new Date().toISOString(); }
+
+/** 建表（幂等）。 */
+function schemaStatements() {
+  return [
+    `CREATE TABLE IF NOT EXISTS work_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS work_event (
+       event_id TEXT PRIMARY KEY,
+       schema_version INTEGER NOT NULL,
+       occurred_at TEXT NOT NULL,
+       event_type TEXT NOT NULL,
+       payload_json TEXT NOT NULL,
+       actor_ref TEXT NOT NULL
+     )`,
+    `CREATE TABLE IF NOT EXISTS work_package (
+       work_id TEXT PRIMARY KEY,
+       project_id TEXT NOT NULL,
+       committee_id TEXT NOT NULL,
+       title TEXT NOT NULL,
+       objective TEXT NOT NULL,
+       status TEXT NOT NULL,
+       created_by TEXT NOT NULL,
+       allowed_source_ids_json TEXT NOT NULL,
+       context_manifest_id TEXT,
+       created_at TEXT NOT NULL,
+       updated_at TEXT NOT NULL,
+       outcome_note TEXT
+     )`,
+    `CREATE TABLE IF NOT EXISTS work_context_manifest (
+       manifest_id TEXT PRIMARY KEY,
+       work_id TEXT NOT NULL,
+       manifest_hash TEXT NOT NULL,
+       payload_json TEXT NOT NULL,
+       created_at TEXT NOT NULL
+     )`,
+    `CREATE TABLE IF NOT EXISTS work_link (
+       link_id TEXT PRIMARY KEY,
+       work_id TEXT NOT NULL,
+       link_type TEXT NOT NULL,
+       ref_id TEXT NOT NULL,
+       created_at TEXT NOT NULL,
+       meta_json TEXT NOT NULL DEFAULT '{}',
+       UNIQUE (work_id, link_type, ref_id)
+     )`,
+    `CREATE TABLE IF NOT EXISTS work_event_no_update BEFORE UPDATE ON work_event`,
+    `CREATE INDEX IF NOT EXISTS idx_work_package_project ON work_package (project_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_work_package_status ON work_package (status)`,
+    `CREATE INDEX IF NOT EXISTS idx_work_link_work ON work_link (work_id)`,
+  ];
+}
+
+function appendOnlyTriggers() {
+  return [
+    `CREATE TRIGGER IF NOT EXISTS work_event_no_update BEFORE UPDATE ON work_event
+       BEGIN SELECT RAISE(ABORT, 'work_event is append-only'); END`,
+    `CREATE TRIGGER IF NOT EXISTS work_event_no_delete BEFORE DELETE ON work_event
+       BEGIN SELECT RAISE(ABORT, 'work_event is append-only'); END`,
+  ];
+}
+
+/** 去掉上面误写的占位语句（保留列表干净）。 */
+function filterStatements(list) {
+  return list.filter((sql) => !sql.includes('work_event_no_update BEFORE'));
+}
+
+export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
+  if (typeof file !== 'string' || file === '') {
+    throw workError(WORK_ERROR.INVALID_INPUT, 'Work Store 路径不能为空');
+  }
+  const db = openDatabase(file, { busyTimeoutMs });
+  const row = db.get('PRAGMA user_version');
+  const existing = Number(row?.user_version ?? 0);
+  if (existing > WORK_DB_SCHEMA_VERSION) {
+    db.close();
+    throw workError(WORK_ERROR.DB_SCHEMA_TOO_NEW, `Work 库版本 ${existing} 高于支持的 ${WORK_DB_SCHEMA_VERSION}`);
+  }
+  db.transaction(() => {
+    for (const sql of filterStatements(schemaStatements())) db.exec(sql);
+    for (const sql of appendOnlyTriggers()) db.exec(sql);
+    db.run(`INSERT INTO work_meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO NOTHING`,
+      String(WORK_DB_SCHEMA_VERSION));
+    db.run(`PRAGMA user_version = ${WORK_DB_SCHEMA_VERSION}`);
+  });
+
+  function appendEvent({ eventType, payload, actorRef = 'system', eventId = null, occurredAt = null }) {
+    const id = eventId ?? `wev-${crypto.randomBytes(10).toString('hex')}`;
+    const at = occurredAt ?? nowIso();
+    db.run(
+      `INSERT INTO work_event (event_id, schema_version, occurred_at, event_type, payload_json, actor_ref)
+       VALUES (?,?,?,?,?,?)`,
+      id, WORK_DB_SCHEMA_VERSION, at, eventType, canonicalJson(payload ?? {}), String(actorRef),
+    );
+    return { eventId: id, at };
+  }
+
+  function listEvents() {
+    return db.all('SELECT * FROM work_event ORDER BY occurred_at ASC, rowid ASC').map((r) => ({
+      eventId: r.event_id, occurredAt: r.occurred_at, eventType: r.event_type,
+      payload: JSON.parse(r.payload_json), actorRef: r.actor_ref,
+    }));
+  }
+
+  function insertWork(w) {
+    db.run(
+      `INSERT INTO work_package (work_id, project_id, committee_id, title, objective, status,
+         created_by, allowed_source_ids_json, context_manifest_id, created_at, updated_at, outcome_note)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)`,
+      w.workId, w.projectId, w.committeeId, w.title, w.objective, w.status,
+      w.createdBy, canonicalJson(w.allowedSourceIds ?? []), w.contextManifestId ?? null,
+      w.createdAt, w.updatedAt,
+    );
+    return getWork(w.workId);
+  }
+
+  function getWork(workId) {
+    const r = db.get('SELECT * FROM work_package WHERE work_id = ?', workId);
+    return r ? rowToWork(r) : null;
+  }
+
+  function listWorks({ committeeId = null, projectId = null, status = null } = {}) {
+    const where = []; const params = [];
+    if (committeeId !== null) { where.push('committee_id = ?'); params.push(committeeId); }
+    if (projectId !== null) { where.push('project_id = ?'); params.push(projectId); }
+    if (status !== null) { where.push('status = ?'); params.push(status); }
+    const sql = `SELECT * FROM work_package ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+                 ORDER BY created_at ASC`;
+    return db.all(sql, ...params).map(rowToWork);
+  }
+
+  function updateWorkStatus(workId, from, to, { outcomeNote = null } = {}) {
+    const res = db.run(
+      `UPDATE work_package SET status = ?, updated_at = ?, outcome_note = COALESCE(?, outcome_note)
+       WHERE work_id = ? AND status = ?`,
+      to, nowIso(), outcomeNote, workId, from,
+    );
+    return Number(res?.changes ?? 0) === 1;
+  }
+
+  function setManifestId(workId, manifestId) {
+    db.run('UPDATE work_package SET context_manifest_id = ?, updated_at = ? WHERE work_id = ?',
+      manifestId, nowIso(), workId);
+  }
+
+  function insertManifest({ manifestId, workId, manifestHash, payload, createdAt }) {
+    db.run(
+      `INSERT INTO work_context_manifest (manifest_id, work_id, manifest_hash, payload_json, created_at)
+       VALUES (?,?,?,?,?)`,
+      manifestId, workId, manifestHash, canonicalJson(payload), createdAt,
+    );
+    return getManifest(manifestId);
+  }
+
+  function getManifest(manifestId) {
+    const r = db.get('SELECT * FROM work_context_manifest WHERE manifest_id = ?', manifestId);
+    return r ? {
+      manifestId: r.manifest_id, workId: r.work_id, manifestHash: r.manifest_hash,
+      payload: JSON.parse(r.payload_json), createdAt: r.created_at,
+    } : null;
+  }
+
+  function listManifests(workId) {
+    return db.all('SELECT manifest_id, work_id, manifest_hash, created_at FROM work_context_manifest WHERE work_id = ? ORDER BY created_at ASC', workId)
+      .map((r) => ({ manifestId: r.manifest_id, workId: r.work_id, manifestHash: r.manifest_hash, createdAt: r.created_at }));
+  }
+
+  function addLink({ workId, linkType, refId, meta = {} }) {
+    const linkId = `wlnk-${crypto.randomBytes(6).toString('hex')}`;
+    const res = db.run(
+      `INSERT INTO work_link (link_id, work_id, link_type, ref_id, created_at, meta_json)
+       VALUES (?,?,?,?,?,?)
+       ON CONFLICT(work_id, link_type, ref_id) DO NOTHING`,
+      linkId, workId, linkType, refId, nowIso(), canonicalJson(meta),
+    );
+    return { added: Number(res?.changes ?? 0) === 1, linkId };
+  }
+
+  function listLinks(workId, linkType = null) {
+    const sql = linkType
+      ? 'SELECT * FROM work_link WHERE work_id = ? AND link_type = ? ORDER BY created_at ASC'
+      : 'SELECT * FROM work_link WHERE work_id = ? ORDER BY created_at ASC';
+    const rows = linkType ? db.all(sql, workId, linkType) : db.all(sql, workId);
+    return rows.map((r) => ({
+      linkId: r.link_id, workId: r.work_id, linkType: r.link_type, refId: r.ref_id,
+      createdAt: r.created_at, meta: JSON.parse(r.meta_json),
+    }));
+  }
+
+  function rebuildProjection() {
+    return db.transaction(() => {
+      db.exec('DELETE FROM work_package');
+      db.exec('DELETE FROM work_context_manifest');
+      db.exec('DELETE FROM work_link');
+      for (const e of listEvents()) applyEvent(e);
+      return { applied: listEvents().length };
+    });
+  }
+
+  function applyEvent(e) {
+    const p = e.payload ?? {};
+    switch (e.eventType) {
+      case 'WorkPackageCreated':
+        db.run(
+          `INSERT OR IGNORE INTO work_package (work_id, project_id, committee_id, title, objective, status,
+             created_by, allowed_source_ids_json, context_manifest_id, created_at, updated_at, outcome_note)
+           VALUES (?,?,?,?,?,?,?,?,NULL,?,?,NULL)`,
+          p.workId, p.projectId, p.committeeId, p.title, p.objective, p.status ?? WORK_STATUS.DRAFT,
+          p.createdBy, canonicalJson(p.allowedSourceIds ?? []), e.occurredAt, e.occurredAt,
+        );
+        return;
+      case 'WorkPackageStatusChanged':
+        db.run(
+          `UPDATE work_package SET status = ?, updated_at = ?, outcome_note = COALESCE(?, outcome_note)
+           WHERE work_id = ?`,
+          p.to, e.occurredAt, p.outcomeNote ?? null, p.workId,
+        );
+        return;
+      case 'WorkContextManifestSet':
+        db.run(
+          `INSERT OR IGNORE INTO work_context_manifest (manifest_id, work_id, manifest_hash, payload_json, created_at)
+           VALUES (?,?,?,?,?)`,
+          p.manifestId, p.workId, p.manifestHash, canonicalJson(p), e.occurredAt,
+        );
+        db.run('UPDATE work_package SET context_manifest_id = ?, updated_at = ? WHERE work_id = ?',
+          p.manifestId, e.occurredAt, p.workId);
+        return;
+      case 'WorkLinkAdded':
+        db.run(
+          `INSERT OR IGNORE INTO work_link (link_id, work_id, link_type, ref_id, created_at, meta_json)
+           VALUES (?,?,?,?,?,?)`,
+          p.linkId, p.workId, p.linkType, p.refId, e.occurredAt, canonicalJson(p.meta ?? {}),
+        );
+        return;
+      default:
+        return;
+    }
+  }
+
+  function checkIntegrity() {
+    const integrity = db.integrityCheck();
+    return { ok: integrity.ok, integrity };
+  }
+
+  async function backupTo(target) {
+    return db.backupTo(target);
+  }
+
+  function close() { db.close(); }
+
+  return Object.freeze({
+    file,
+    dbSchemaVersion: WORK_DB_SCHEMA_VERSION,
+    appendEvent, listEvents, applyEvent,
+    insertWork, getWork, listWorks, updateWorkStatus, setManifestId,
+    insertManifest, getManifest, listManifests,
+    addLink, listLinks,
+    rebuildProjection, checkIntegrity, backupTo, close,
+    __rawDatabaseForTests: db,
+  });
+}
+
+function rowToWork(r) {
+  return {
+    workId: r.work_id,
+    projectId: r.project_id,
+    committeeId: r.committee_id,
+    title: r.title,
+    objective: r.objective,
+    status: r.status,
+    createdBy: r.created_by,
+    allowedSourceIds: JSON.parse(r.allowed_source_ids_json),
+    contextManifestId: r.context_manifest_id,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    outcomeNote: r.outcome_note,
+  };
+}
+
+export function manifestHashOf(payload) {
+  return sha256(canonicalJson(payload));
+}

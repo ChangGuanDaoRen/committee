@@ -10,7 +10,7 @@
 
 import { authError, AUTH_ERROR } from './errors.mjs';
 
-export const ACTION_CATALOG_VERSION = 'poc-10-action-catalog-v2';
+export const ACTION_CATALOG_VERSION = 'poc-11-action-catalog-v3';
 
 /** 组织管理动作。 */
 const ORGANIZATION_ACTIONS = Object.freeze([
@@ -98,6 +98,11 @@ const KNOWLEDGE_ACTIONS = Object.freeze([
   'knowledge.change.propose',
   'knowledge.change.apply',
   'knowledge.audit.read',
+
+  // POC-11：知识工作包（项目任务 + 上下文 + 产出 + 提案的追溯壳）
+  'knowledge.work.read',
+  'knowledge.work.create',
+  'knowledge.work.manage',
 ]);
 
 /**

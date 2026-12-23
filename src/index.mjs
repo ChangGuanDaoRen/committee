@@ -70,6 +70,8 @@ import { createKnowledgeSourceService } from './knowledge/sources/knowledge-sour
 import { createObsidianCliAdapter } from './knowledge/providers/obsidian-cli/obsidian-cli-adapter.mjs';
 import { registerKnowledgeTools } from './gateway/knowledge-tools.mjs';
 import { computeReadinessDimensions } from './knowledge/readiness.mjs';
+import { openWorkStore, WORK_STATUS } from './knowledge/work/work-store.mjs';
+import { createWorkService } from './knowledge/work/work-service.mjs';
 import { buildKnowledgeGraph } from './knowledge/graph/knowledge-graph.mjs';
 import { createObsidianRequestScheduler } from './knowledge/cli/obsidian-request-scheduler.mjs';
 import { createScheduledAdapter } from './knowledge/cli/scheduled-adapter.mjs';
@@ -118,6 +120,8 @@ export function openCommittee({
   obsidianCli: obsidianCliOption = null,
   // POC-11：测试专用 Key Provider（只允许 test_only；生产一律拒绝）
   testKeyProvider = null,
+  // POC-11：WorkPackage 数据库路径（默认 <dataDir>/work/work-package.db）
+  workFile: workFileOption = null,
 } = {}) {
   if (typeof file !== 'string' || file === '') {
     throw new OrgDomainError(ORG_ERROR.INVALID_INPUT, 'file 必填');
@@ -615,6 +619,16 @@ export function openCommittee({
     orgStore: store, assertContext: boundAssertContext, now,
   });
 
+  // ---- POC-11：Knowledge WorkPackage（独立 work-package.db）----
+  const workDbFile = workFileOption ?? path.join(path.dirname(file), 'work', 'work-package.db');
+  fs.mkdirSync(path.dirname(workDbFile), { recursive: true });
+  const workStore = openWorkStore({ file: workDbFile, busyTimeoutMs });
+  const workService = createWorkService({
+    store: workStore,
+    getRunStatus: (runId) => runStore.getRun(runId),
+    now,
+  });
+
   // ---- POC-10：知识来源（Obsidian 官方 CLI）----
   // 只认显式配置：不扫描磁盘、不自动注册 Vault、不猜主 Vault。
   const sourceRegistry = createSourceRegistry(knowledgeSourcesOption ?? { sources: [], projects: [] });
@@ -923,6 +937,117 @@ export function openCommittee({
     return Promise.resolve(promise).finally(() => { graphCache.clear(); });
   }
 
+  // ---- POC-11：WorkPackage 受控门面 ----
+  //
+  // 权限仍来自 Mandate（knowledge.work.*），项目归属不是执行授权。
+  function workGate(actorContext, action, committeeId) {
+    if (!committeeId) {
+      throw authError(AUTH_ERROR.POLICY_DENIED, 'WorkPackage 操作必须显式指定 committeeId');
+    }
+    return knowledgeGate.authorize({ actorContext, action, committeeId, classification: 'confidential' });
+  }
+
+  const workPackages = Object.freeze({
+    create: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.create', input.committeeId);
+      const actorRef = `principal:${actorContext.principalId}`;
+      return workService.createWorkPackage({
+        projectId: input.projectId,
+        committeeId: input.committeeId,
+        title: input.title,
+        objective: input.objective ?? '',
+        allowedSourceIds: input.allowedSourceIds ?? [],
+        createdBy: actorRef,
+        workId: input.workId ?? null,
+      });
+    },
+    get: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.read', input.committeeId);
+      return workService.getWorkPackage(input.workId);
+    },
+    list: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.read', input.committeeId);
+      return workService.listWorkPackages({
+        committeeId: input.committeeId,
+        projectId: input.projectId ?? null,
+        status: input.status ?? null,
+      });
+    },
+    setContext: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.setContextManifest({
+        workId: input.workId,
+        sources: input.sources ?? [],
+        queries: input.queries ?? [],
+        actorRef: `principal:${actorContext.principalId}`,
+      });
+    },
+    getContext: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.read', input.committeeId);
+      return workService.getContextManifest(input.workId);
+    },
+    prepare: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.prepare({ workId: input.workId, actorRef: `principal:${actorContext.principalId}` });
+    },
+    linkRun: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.linkRun({
+        workId: input.workId, runId: input.runId, actorRef: `principal:${actorContext.principalId}`,
+      });
+    },
+    linkArtifact: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.linkArtifact({
+        workId: input.workId, artifactId: input.artifactId,
+        actorRef: `principal:${actorContext.principalId}`, meta: input.meta ?? {},
+      });
+    },
+    linkProposal: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.linkProposal({
+        workId: input.workId, proposalId: input.proposalId,
+        actorRef: `principal:${actorContext.principalId}`, meta: input.meta ?? {},
+      });
+    },
+    links: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.read', input.committeeId);
+      return workService.getLinks(input.workId, input.linkType ?? null);
+    },
+    submitForReview: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.submitForReview({
+        workId: input.workId, actorRef: `principal:${actorContext.principalId}`,
+      });
+    },
+    reopen: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.reopen({ workId: input.workId, actorRef: `principal:${actorContext.principalId}` });
+    },
+    complete: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.complete({ workId: input.workId, actorRef: `principal:${actorContext.principalId}` });
+    },
+    cancel: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.cancel({
+        workId: input.workId, reason: input.reason ?? '', actorRef: `principal:${actorContext.principalId}`,
+      });
+    },
+    markBlocked: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.markBlocked({
+        workId: input.workId, reason: input.reason ?? '', actorRef: `principal:${actorContext.principalId}`,
+      });
+    },
+    markFailed: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.markFailed({
+        workId: input.workId, reason: input.reason ?? '', actorRef: `principal:${actorContext.principalId}`,
+      });
+    },
+  });
+
   // 注册 Agent 知识工具（工具 ID 已在技术门禁白名单内）。
   // Agent 只能看到这些工具，看不到 Obsidian CLI，也不能自拼命令。
   registerKnowledgeTools({
@@ -1049,7 +1174,8 @@ export function openCommittee({
         return {
           manager: createBackupManager({
             stores: {
-              org: store, journal, runtime: runStore, knowledge: knowledgeStore, auth: authStore,
+              org: store, journal, runtime: runStore, knowledge: knowledgeStore,
+              auth: authStore, work: workStore,
             },
             blobRoots: [
               { name: 'knowledge_blobs', rootDir: path.join(knowledgeContentRoot, 'content') },
@@ -1540,6 +1666,8 @@ export function openCommittee({
     knowledgeSources,
     // POC-11：知识图谱（按主体可见来源构建；不持久化正文）
     knowledgeGraph,
+    // POC-11：知识工作包
+    workPackages,
     // POC-10：单实例数据目录锁（只暴露状态，不暴露路径）
     instance: Object.freeze({
       enabled: dataDirLock !== null,
@@ -1573,6 +1701,7 @@ export function openCommittee({
         }
       } catch { /* 已关闭 */ }
       try { authStore.close(); } catch { /* 已关闭 */ }
+      try { workStore.close(); } catch { /* 已关闭 */ }
       try { knowledgeStore.close(); } catch { /* 已关闭 */ }
       try { adapterRegistry.close(); } catch { /* 已关闭 */ }
       try { runStore.close(); } catch { /* 已关闭 */ }
@@ -1612,6 +1741,8 @@ export function openCommittee({
         store, runStore, journal, knowledgeStore, contentStore, authStore, ...opts,
       }),
       knowledgeStore,
+      workStore,
+      workService,
       knowledgeService,
       knowledgeGate,
       contentStore,
