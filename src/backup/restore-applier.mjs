@@ -48,31 +48,72 @@ function restoreError(code, message, details = null) {
 /**
  * 校验数据目录是 Committee 自己的目录（不是系统目录/盘根）。
  */
+/** Windows 系统目录（统一小写比较）。 */
+const WINDOWS_FORBIDDEN_DIRS = Object.freeze([
+  'c:\\windows', 'c:\\program files', 'c:\\program files (x86)',
+  'c:\\programdata', 'c:\\users\\default', 'c:\\users\\public',
+]);
+
+/**
+ * POSIX 系统目录。
+ *
+ * 刻意**不**包含 `/var` 与 `/tmp`：macOS 的 os.tmpdir() 就在 `/var/folders/` 下，
+ * 把整个 /var 拒掉会让合法的临时数据目录无法用于恢复演练。
+ */
+const POSIX_FORBIDDEN_DIRS = Object.freeze([
+  '/etc', '/usr', '/bin', '/sbin', '/boot', '/dev', '/proc', '/sys',
+  '/root', '/lib', '/lib64', '/System', '/Library',
+]);
+
+/**
+ * 判断某个路径是否属于「禁止执行恢复」的位置。
+ *
+ * 这是**纯路径逻辑**，平台由参数显式给出（默认当前平台），
+ * 因此 Windows 路径规则可以在 Linux 上被单测覆盖，而不必假装
+ * `C:\\Windows` 是 Linux 的真实系统目录。
+ *
+ * @param {string} dataDir
+ * @param {object} [options]
+ * @param {string} [options.platform] 'win32' | 'linux' | 'darwin' | ...
+ * @returns {boolean}
+ */
+export function isForbiddenDataDir(dataDir, { platform = process.platform } = {}) {
+  if (typeof dataDir !== 'string' || dataDir.trim() === '') return true;
+  const isWindows = platform === 'win32';
+  const impl = isWindows ? path.win32 : path.posix;
+  let resolved;
+  try {
+    resolved = impl.resolve(dataDir);
+  } catch {
+    return true;
+  }
+  // 文件系统根（'/'、'C:\\'）
+  if (resolved === impl.parse(resolved).root) return true;
+  if (isWindows && /^[A-Za-z]:[\\/]?$/.test(resolved)) return true;
+
+  const normalized = isWindows ? resolved.toLowerCase().replace(/\//g, '\\') : resolved;
+  const list = isWindows ? WINDOWS_FORBIDDEN_DIRS : POSIX_FORBIDDEN_DIRS;
+  return list.some((prefix) => {
+    const sep = isWindows ? '\\' : '/';
+    const p = prefix.endsWith(sep) ? prefix.slice(0, -1) : prefix;
+    return normalized === p || normalized.startsWith(p + sep);
+  });
+}
+
+/**
+ * 校验数据目录是 Committee 自己的目录（不是系统目录/盘根）。
+ */
 export function assertSafeDataDir(dataDir) {
   if (typeof dataDir !== 'string' || dataDir.trim() === '') {
     throw restoreError(RESTORE_APPLY_ERROR.INVALID_INPUT, 'dataDir 必填');
   }
   const resolved = path.resolve(dataDir);
 
-  // 拒绝盘符根与文件系统根
-  if (/^[A-Za-z]:[\\/]?$/.test(resolved) || resolved === path.parse(resolved).root) {
+  if (isForbiddenDataDir(resolved)) {
     throw restoreError(
       RESTORE_APPLY_ERROR.PATH_FORBIDDEN,
-      `拒绝在文件系统根执行恢复：${resolved}`,
+      `拒绝在文件系统根或系统目录执行恢复：${resolved}`,
     );
-  }
-  // 拒绝 Windows 系统目录
-  const forbiddenPrefixes = [
-    'C:\\Windows', 'C:\\Program Files', 'C:\\Program Files (x86)',
-    'C:\\ProgramData', 'C:\\Users\\Default',
-  ];
-  for (const p of forbiddenPrefixes) {
-    if (resolved.toLowerCase().startsWith(p.toLowerCase())) {
-      throw restoreError(
-        RESTORE_APPLY_ERROR.PATH_FORBIDDEN,
-        `拒绝在系统目录执行恢复：${resolved}`,
-      );
-    }
   }
   // 必须是一个已存在目录或可创建
   if (fs.existsSync(resolved) && !fs.statSync(resolved).isDirectory()) {

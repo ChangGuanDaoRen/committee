@@ -1,6 +1,6 @@
 {
   "name": "committee",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "description": "Committee：以用户为最高治理主体、以中央委员会和多级委员会为组织结构的智能组织系统",
   "type": "module",
@@ -11,7 +11,7 @@
     ".": "./src/index.mjs"
   },
   "scripts": {
-    "test": "node --test",
+    "test": "node scripts/test-non-docker.mjs",
     "test:persistence": "node --test tests/persistence/",
     "test:domain": "node --test tests/domain/",
     "test:authorization": "node --test tests/authorization/",
@@ -69,7 +69,10 @@
     "test:obsidian": "node --test tests/knowledge/obsidian-cli.test.mjs",
     "test:knowledge-source": "node --test tests/knowledge/knowledge-source-service.test.mjs",
     "test:knowledge-tools": "node --test tests/knowledge/knowledge-tools.test.mjs",
-    "test:instance": "node --test tests/lock/"
+    "test:instance": "node --test tests/lock/",
+    "test:all": "node --test",
+    "test:non-docker": "node scripts/test-non-docker.mjs",
+    "test:non-docker:list": "node scripts/test-non-docker.mjs --json"
   },
   "dependencies": {
     "@simplewebauthn/server": "14.2.1"

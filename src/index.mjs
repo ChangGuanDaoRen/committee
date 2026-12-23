@@ -60,7 +60,7 @@ import {
   createBackupManager, createHmacProvider, createQuiesceCoordinator, BACKUP_MANIFEST_VERSION,
 } from './backup/backup-manager.mjs';
 import { collectSecurityPosture, scanApiBoundary } from './security/posture/dynamic-posture.mjs';
-import { openDefaultKeyProvider } from './security/crypto/key-provider.mjs';
+import { openDefaultKeyProvider, createInMemoryKeyProvider } from './security/crypto/key-provider.mjs';
 import { openEncryptedContentStore } from './security/crypto/encrypted-content-store.mjs';
 import { buildSqliteEncryptionReport } from './security/posture/sqlite-encryption-assessment.mjs';
 import { runIntegrityAudit } from './backup/integrity-auditor.mjs';
@@ -101,13 +101,15 @@ export function openCommittee({
   authPolicy = null,
   userApprovedGovernanceActivation = false,
   // POC-10
-  // instanceLock：null = 生产模式默认开启、test_only 默认关闭；
-  // true/false 显式覆盖。测试需要多实例同目录时显式关掉。
+  // instanceLock：默认开启（生产与 test_only 一致）；只有显式 false 才关闭，
+  // 仅用于确实需要多连接同目录的存储层并发测试。
   instanceLock = null,
   // knowledgeSources：{ sources, projects }（不落盘、不自动发现）
   knowledgeSources: knowledgeSourcesOption = null,
   // obsidianCli：false 关闭；对象则作为 Adapter 依赖注入（测试用）
   obsidianCli: obsidianCliOption = null,
+  // POC-11：测试专用 Key Provider（只允许 test_only；生产一律拒绝）
+  testKeyProvider = null,
 } = {}) {
   if (typeof file !== 'string' || file === '') {
     throw new OrgDomainError(ORG_ERROR.INVALID_INPUT, 'file 必填');
@@ -141,6 +143,27 @@ export function openCommittee({
       AUTH_ERROR.AUTHENTICATOR_PRODUCTION_LOCKED,
       '生产模式禁止加载测试认证器',
     );
+  }
+
+  // ---- POC-11：测试专用 Key Provider 准入 ----
+  // 生产模式绝不接受外部注入的密钥提供方：否则任何人都能塞一个内存 KEK，
+  // 让「加密备份」变成看似加密、实际不受系统保护的假象。
+  if (testKeyProvider !== null) {
+    if (mode !== MODES.TEST_ONLY) {
+      throw new AuthError(
+        AUTH_ERROR.POLICY_DENIED,
+        '生产模式不接受外部注入的 testKeyProvider',
+      );
+    }
+    const caps = typeof testKeyProvider.describeCapabilities === 'function'
+      ? testKeyProvider.describeCapabilities()
+      : null;
+    if (caps?.testOnly !== true) {
+      throw new AuthError(
+        AUTH_ERROR.POLICY_DENIED,
+        'testKeyProvider 必须是 test-only 提供方（describeCapabilities().testOnly === true）',
+      );
+    }
   }
 
   // ---- POC-10：单 Writer 数据目录锁 ----
@@ -802,9 +825,30 @@ export function openCommittee({
   /** 获取（必要时初始化）Key Provider。 */
   function getKeyProvider() {
     if (keyProviderPromise === null) {
-      keyProviderPromise = openDefaultKeyProvider({
-        keyDir: resolvedKeyDir, dataDir, now,
-      });
+      if (testKeyProvider !== null) {
+        keyProviderPromise = Promise.resolve(testKeyProvider);
+      } else if (mode === MODES.TEST_ONLY && process.platform !== 'win32') {
+        // 非 Windows 平台没有 DPAPI。生产模式必须 fail-closed（locked provider），
+        // 但 test_only 需要一条明确的测试密钥路径，否则备份/恢复在 Linux CI 上
+        // 只能靠关闭加密来「通过」——那是伪装。
+        // 这里使用**明确标记 testOnly 的内存 KEK**：不落盘、不冒充系统保护。
+        keyProviderPromise = (async () => {
+          const kp = createInMemoryKeyProvider({ now });
+          await kp.createKey();
+          return Object.assign(kp, {
+            persistent: false,
+            unavailable: null,
+            testOnlyFallback: Object.freeze({
+              testOnly: true,
+              reason: `平台 ${process.platform} 无 DPAPI；test_only 使用内存 KEK（不持久化）`,
+            }),
+          });
+        })();
+      } else {
+        keyProviderPromise = openDefaultKeyProvider({
+          keyDir: resolvedKeyDir, dataDir, now,
+        });
+      }
     }
     return keyProviderPromise;
   }

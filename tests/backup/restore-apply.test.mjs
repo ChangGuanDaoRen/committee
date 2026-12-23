@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  createRestoreApplier, assertSafeDataDir, restorePreflight,
+  createRestoreApplier, assertSafeDataDir, restorePreflight, isForbiddenDataDir,
   RESTORE_APPLY_ERROR,
 } from '../../src/backup/restore-applier.mjs';
 import {
@@ -71,14 +71,45 @@ function makeStagingRestorer(base) {
 // 安全路径校验
 // ===========================================================================
 
-test('RA1：拒绝在文件系统根执行恢复', () => {
-  assert.throws(() => assertSafeDataDir('C:\\'),
+test('RA1：拒绝当前平台的文件系统根', () => {
+  // 用当前平台的根：在 Linux 上 'C:\\' 只是普通目录名，不是根，
+  // 拿它做断言会变成「跨平台语义混用」的假测试。
+  const rootOfCurrentPlatform = path.parse(process.cwd()).root;
+  assert.throws(() => assertSafeDataDir(rootOfCurrentPlatform),
     (e) => e.code === RESTORE_APPLY_ERROR.PATH_FORBIDDEN);
-  assert.throws(() => assertSafeDataDir('/'),
-    (e) => e.code === RESTORE_APPLY_ERROR.PATH_FORBIDDEN);
+
+  // 两种平台的根规则都单独验证（纯路径逻辑，显式指定 platform）
+  assert.equal(isForbiddenDataDir('C:\\', { platform: 'win32' }), true);
+  assert.equal(isForbiddenDataDir('/', { platform: 'linux' }), true);
+  assert.equal(isForbiddenDataDir('D:\\', { platform: 'win32' }), true);
 });
 
-test('RA2：拒绝 Windows 系统目录', () => {
+test('RA2：拒绝 Windows 系统目录（Win32 路径语义）', () => {
+  const winForbidden = [
+    'C:\\Windows\\System32', 'C:\\Program Files\\x', 'C:\\Program Files (x86)\\y',
+    'C:\\ProgramData\\z', 'C:\\Users\\Default\\a', 'c:\\windows\\temp',
+  ];
+  for (const p of winForbidden) {
+    assert.equal(isForbiddenDataDir(p, { platform: 'win32' }), true, `${p} 应被拒绝`);
+  }
+  // 不误伤：普通数据目录
+  for (const p of ['D:\\committee-data', 'C:\\committee\\data', 'C:\\Users\\me\\AppData\\Local\\Temp\\c']) {
+    assert.equal(isForbiddenDataDir(p, { platform: 'win32' }), false, `${p} 不应被拒绝`);
+  }
+});
+
+test('RA2b：拒绝 POSIX 系统目录，但不误伤临时目录', () => {
+  for (const p of ['/etc', '/etc/passwd', '/usr/lib', '/proc/1', '/sys/fs', '/boot', '/root/x']) {
+    assert.equal(isForbiddenDataDir(p, { platform: 'linux' }), true, `${p} 应被拒绝`);
+  }
+  for (const p of ['/tmp/committee-x', '/home/u/data', '/var/folders/xy/T/committee']) {
+    assert.equal(isForbiddenDataDir(p, { platform: 'linux' }), false, `${p} 不应被拒绝`);
+  }
+});
+
+test('RA2c：Windows 系统目录保护在当前平台真实生效（仅 Windows 执行）', {
+  skip: process.platform !== 'win32' ? '仅在 Windows 上验证真实系统目录被拒' : false,
+}, () => {
   for (const p of ['C:\\Windows\\System32', 'C:\\Program Files\\x', 'C:\\ProgramData\\y']) {
     assert.throws(() => assertSafeDataDir(p),
       (e) => e.code === RESTORE_APPLY_ERROR.PATH_FORBIDDEN, `${p} 应被拒绝`);
