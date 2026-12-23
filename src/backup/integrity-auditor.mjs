@@ -28,6 +28,7 @@ export const AUDIT_DOMAIN = Object.freeze({
   KNOWLEDGE: 'knowledge',
   AUTH: 'auth',
   GOVERNANCE: 'governance',
+  WORK: 'work',
 });
 
 function finding({ domain, level, code, message, details = null }) {
@@ -361,9 +362,71 @@ export function auditGovernance(snapshot) {
  * @param {object} [options.authStore]
  * @param {function} [options.now]
  */
+/**
+ * POC-11.1：WorkPackage 跨 Store 引用完整性（只读）。
+ *
+ * 检查：manifest 存在、run 链接指向存在的 Run、proposal 链接指向存在的提案、
+ * 工单状态与关联 Run 状态是否自相矛盾。
+ */
+export function auditWork({ workStore, runStore = null, knowledgeStore = null }) {
+  const out = [];
+  if (!workStore || typeof workStore.listWorks !== 'function') return out;
+
+  for (const w of workStore.listWorks({})) {
+    if (w.contextManifestId) {
+      const m = typeof workStore.getManifest === 'function' ? workStore.getManifest(w.contextManifestId) : null;
+      if (!m) {
+        out.push(finding({
+          domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.ERROR, code: 'WORK_MANIFEST_MISSING',
+          message: `WorkPackage ${w.workId} 引用了不存在的上下文清单`,
+          details: { workId: w.workId },
+        }));
+      }
+    }
+    const links = typeof workStore.listLinks === 'function' ? workStore.listLinks(w.workId) : [];
+    for (const link of links) {
+      if (link.linkType === 'run' && runStore && typeof runStore.getRun === 'function') {
+        const run = runStore.getRun(link.refId);
+        if (!run) {
+          out.push(finding({
+            domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.ERROR, code: 'WORK_RUN_LINK_MISSING',
+            message: `WorkPackage ${w.workId} 引用了不存在的 Run ${link.refId}`,
+            details: { workId: w.workId, runId: link.refId },
+          }));
+        } else if (run.status === 'outcome_unknown' && ['review_required', 'completed'].includes(w.status)) {
+          out.push(finding({
+            domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.ERROR, code: 'WORK_RUN_OUTCOME_UNKNOWN',
+            message: `WorkPackage ${w.workId} 处于 ${w.status}，但关联 Run ${link.refId} 为 outcome_unknown`,
+            details: { workId: w.workId, runId: link.refId },
+          }));
+        } else if (!['completed', 'failed', 'cancelled', 'outcome_unknown'].includes(run.status)
+          && ['review_required', 'completed'].includes(w.status)) {
+          out.push(finding({
+            domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.ERROR, code: 'WORK_RUN_NOT_TERMINAL',
+            message: `WorkPackage ${w.workId} 处于 ${w.status}，但关联 Run ${link.refId} 仍为 ${run.status}`,
+            details: { workId: w.workId, runId: link.refId, runStatus: run.status },
+          }));
+        }
+      }
+      if (link.linkType === 'proposal' && knowledgeStore && typeof knowledgeStore.getProposal === 'function') {
+        const proposal = knowledgeStore.getProposal(link.refId);
+        if (!proposal) {
+          out.push(finding({
+            domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.WARN, code: 'WORK_PROPOSAL_LINK_MISSING',
+            message: `WorkPackage ${w.workId} 引用了不存在的提案 ${link.refId}`,
+            details: { workId: w.workId, proposalId: link.refId },
+          }));
+        }
+      }
+    }
+  }
+  return out;
+}
+
 export function runIntegrityAudit({
   store, runStore = null, journal = null,
   knowledgeStore = null, contentStore = null, authStore = null,
+  workStore = null,
   now = () => Date.now(),
 } = {}) {
   if (!store || typeof store.readSnapshot !== 'function') {
@@ -377,6 +440,7 @@ export function runIntegrityAudit({
   if (knowledgeStore) findings.push(...auditKnowledge({ knowledgeStore, contentStore }));
   if (authStore) findings.push(...auditAuth({ authStore, snapshot }));
   findings.push(...auditGovernance(snapshot));
+  if (workStore) findings.push(...auditWork({ workStore, runStore, knowledgeStore }));
 
   const errors = findings.filter((f) => f.level === AUDIT_LEVEL.ERROR);
   const warns = findings.filter((f) => f.level === AUDIT_LEVEL.WARN);
@@ -389,6 +453,7 @@ export function runIntegrityAudit({
       knowledge: findings.filter((f) => f.domain === AUDIT_DOMAIN.KNOWLEDGE).length,
       auth: findings.filter((f) => f.domain === AUDIT_DOMAIN.AUTH).length,
       governance: findings.filter((f) => f.domain === AUDIT_DOMAIN.GOVERNANCE).length,
+      work: findings.filter((f) => f.domain === AUDIT_DOMAIN.WORK).length,
     },
     findings,
     errorCount: errors.length,

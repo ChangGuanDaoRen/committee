@@ -72,6 +72,7 @@ import { registerKnowledgeTools } from './gateway/knowledge-tools.mjs';
 import { computeReadinessDimensions } from './knowledge/readiness.mjs';
 import { openWorkStore, WORK_STATUS } from './knowledge/work/work-store.mjs';
 import { createWorkService } from './knowledge/work/work-service.mjs';
+import { createWorkReconciler } from './knowledge/work/work-reconciliation.mjs';
 import { buildKnowledgeGraph } from './knowledge/graph/knowledge-graph.mjs';
 import { probeWindowsSandbox } from './runtime/sandbox/windows/windows-sandbox-status.mjs';
 import { createObsidianRequestScheduler } from './knowledge/cli/obsidian-request-scheduler.mjs';
@@ -630,6 +631,17 @@ export function openCommittee({
     now,
   });
 
+  // POC-11.1：跨 Store 对账（只读扫描；apply 只记事件，不自动改状态）
+  const workReconciler = createWorkReconciler({
+    workStore, runStore, knowledgeStore,
+    artifactLookup: ({ workId, artifactId }) => {
+      const links = workStore.listLinks(workId, 'run');
+      return links.some((l) => (runStore.listArtifacts(l.refId) ?? [])
+        .some((a) => a.artifactId === artifactId));
+    },
+    now,
+  });
+
   // ---- POC-10：知识来源（Obsidian 官方 CLI）----
   // 只认显式配置：不扫描磁盘、不自动注册 Vault、不猜主 Vault。
   const sourceRegistry = createSourceRegistry(knowledgeSourcesOption ?? { sources: [], projects: [] });
@@ -1061,6 +1073,15 @@ export function openCommittee({
         workId: input.workId, reason: input.reason ?? '', actorRef: `principal:${actorContext.principalId}`,
       });
     },
+    // POC-11.1：跨 Store 对账（scan 只读；reconcile 只记事件，不改状态）
+    reconcileScan: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.read', input.committeeId);
+      return workReconciler.scan();
+    },
+    reconcile: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workReconciler.reconcile({ actorRef: `principal:${actorContext.principalId}` });
+    },
   });
 
   // 注册 Agent 知识工具（工具 ID 已在技术门禁白名单内）。
@@ -1219,7 +1240,7 @@ export function openCommittee({
     store, runStore, journal, assertContext: boundAssertContext, now,
     // 完整性审计器：只读，不修复
     integrityAuditor: () => runIntegrityAudit({
-      store, runStore, journal, knowledgeStore, contentStore, authStore,
+      store, runStore, journal, knowledgeStore, contentStore, authStore, workStore,
     }),
   });
 
@@ -1757,11 +1778,12 @@ export function openCommittee({
       authStore,
       authFile: authDbFile,
       integrityAudit: (opts = {}) => runIntegrityAudit({
-        store, runStore, journal, knowledgeStore, contentStore, authStore, ...opts,
+        store, runStore, journal, knowledgeStore, contentStore, authStore, workStore, ...opts,
       }),
       knowledgeStore,
       workStore,
       workService,
+      workReconciler,
       knowledgeService,
       knowledgeGate,
       contentStore,
