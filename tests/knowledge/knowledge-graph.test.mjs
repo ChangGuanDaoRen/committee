@@ -312,3 +312,62 @@ test('GP17：无权主体调用图谱被拒绝', async (t) => {
   const outsider = await c.authenticator.authenticate({ principalId: 'not-a-member' });
   await assert.rejects(() => c.knowledgeGraph.overview(outsider, { committeeId: seed.committeeId }));
 });
+
+// ===========================================================================
+// POC-11.1：partial / 完整性状态
+// ===========================================================================
+
+test('GP18：截断或读取失败必须标记 partial，不得当作完整图谱', () => {
+  const g = buildKnowledgeGraph({
+    sources: [{ sourceId: 'v1', documents: [{ path: 'a.md', contentHash: 'h' }], links: [] }],
+    completeness: { complete: false, truncatedSources: ['v1'], failedSources: [], failedDocuments: 2 },
+  });
+  const o = g.overview();
+  assert.equal(o.completeness.complete, false);
+  assert.deepEqual([...o.completeness.truncatedSources], ['v1']);
+  assert.equal(o.completeness.failedDocuments, 2);
+  assert.ok(o.completeness.note.includes('partial'));
+});
+
+test('GP19：未提供 completeness 时默认 complete', () => {
+  const g = buildKnowledgeGraph({ sources: [] });
+  assert.equal(g.overview().completeness.complete, true);
+});
+
+test('GP20：超过节点上限时真实报告 partial（不静默截断）', async (t) => {
+  const dir = tmpDir(t, 'committee-gp20-');
+  const files = {};
+  for (let i = 0; i < 210; i += 1) files[`notes/n${String(i).padStart(3, '0')}.md`] = `# n${i}`;
+  const vault = createFakeVault({ name: 'Big Vault', files });
+  const fake = createFakeObsidianCli({ vaults: [vault] });
+  const c = openCommittee({
+    file: path.join(dir, 'org.db'), mode: MODES.TEST_ONLY, instanceLock: false,
+    obsidianCli: { runner: fake.createRunner() },
+    knowledgeSources: {
+      sources: [{
+        sourceId: 'big', vaultName: 'Big Vault', displayName: '大库',
+        accessMode: 'read_only', capabilities: { read: true, search: true, backlinks: true },
+      }],
+      projects: [],
+    },
+  });
+  t.after(() => { try { c.close(); } catch { /* 已关 */ } });
+  const seed = c.bootstrap.seedSyntheticOrganization();
+  const root = await c.authenticator.authenticate({ principalId: seed.rootPrincipal });
+  const now = Date.now();
+  const mem = c.__internal.store.readSnapshot().memberships.find(
+    (m) => m.principal_id === seed.rootPrincipal && m.status === 'active',
+  );
+  c.commands.issueMandate(root, {
+    granteePrincipalId: seed.rootPrincipal, committeeId: seed.committeeId, membershipId: mem.membership_id,
+    actions: ['knowledge.document.read'],
+    toolIds: [],
+    resourceScope: { resourceTypes: ['committee'], resourceIds: [], dataDomains: [], sourceIds: ['big'] },
+    constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
+    validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
+  });
+  const overview = await c.knowledgeGraph.overview(root, { committeeId: seed.committeeId });
+  assert.equal(overview.completeness.complete, false, '超过上限必须标 partial');
+  assert.deepEqual([...overview.completeness.truncatedSources], ['big']);
+  assert.ok(overview.nodeCount <= 200);
+});

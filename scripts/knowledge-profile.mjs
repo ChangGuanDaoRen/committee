@@ -63,7 +63,9 @@ async function main() {
   if (command === 'import') {
     const input = opt('input');
     if (!input) { console.error('必须提供 --input <file>'); process.exitCode = 2; return; }
-    const profile = JSON.parse(fs.readFileSync(input, 'utf8'));
+    const profileRaw = fs.readFileSync(input, 'utf8');
+    const rawSize = Buffer.byteLength(profileRaw, 'utf8');
+    const profile = JSON.parse(profileRaw);
 
     // 本机重新发现 Vault（不信任任何旧路径）
     const adapter = createObsidianCliAdapter();
@@ -74,6 +76,9 @@ async function main() {
         knownVaults = (await adapter.listVaults()).map((v) => v.name);
       }
     } catch { /* CLI 不可用：所有 Vault 都会判 blocked */ }
+
+    const { validateProfile } = await import('../src/knowledge/profile/portable-profile.mjs');
+    validateProfile(profile, { rawSize });
 
     const dry = importProfileDryRun({ profile, knownVaults });
 
@@ -99,7 +104,22 @@ async function main() {
     const result = applyProfile({ profile, dryRun: dry, confirmSources, allowWrite });
     const out = opt('output', 'data/knowledge-sources.json');
     fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
-    fs.writeFileSync(out, `${JSON.stringify(result.config, null, 2)}\n`);
+
+    // 原子写入 + 保留备份 + 失败回滚（导入失败不得破坏原有配置）
+    const backupFile = fs.existsSync(out) ? `${out}.bak-${Date.now()}` : null;
+    if (backupFile) fs.copyFileSync(out, backupFile);
+    const tmp = `${out}.tmp-${process.pid}`;
+    try {
+      fs.writeFileSync(tmp, `${JSON.stringify(result.config, null, 2)}\n`);
+      fs.renameSync(tmp, out);
+    } catch (error) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch { /* 忽略 */ }
+      if (backupFile && fs.existsSync(backupFile)) {
+        try { fs.copyFileSync(backupFile, out); } catch { /* 尽力回滚 */ }
+      }
+      throw error;
+    }
+    if (backupFile) console.log(`旧配置已备份：${backupFile}`);
     console.log('知识 Profile 已应用\n');
     line('写入文件', out);
     line('来源数', result.summary.sourceCount);

@@ -49,7 +49,9 @@ function stripExt(name) {
  * @param {Record<string, {projectId: string, sourceIds?: string[], documentPatterns?: string[]}>} [input.projects]
  * @param {function} [input.now]
  */
-export function buildKnowledgeGraph({ sources = [], projects = {}, now = () => Date.now() } = {}) {
+export function buildKnowledgeGraph({
+  sources = [], projects = {}, completeness = null, now = () => Date.now(),
+} = {}) {
   const nodes = new Map();
   const edges = [];
   const unresolvedByNode = new Map();
@@ -272,11 +274,26 @@ export function buildKnowledgeGraph({ sources = [], projects = {}, now = () => D
   }
 
   /** 概览（只基于当前可见子图，不泄漏全库数量）。 */
+  /** 完整性状态：默认 complete；调用方截断/失败时必须显式标 partial。 */
+  function completenessStatus() {
+    if (completeness && completeness.complete === false) {
+      return Object.freeze({
+        complete: false,
+        truncatedSources: Object.freeze([...(completeness.truncatedSources ?? [])]),
+        failedSources: Object.freeze([...(completeness.failedSources ?? [])]),
+        failedDocuments: Number(completeness.failedDocuments ?? 0),
+        note: completeness.note ?? 'partial：结果被截断或有来源/文档读取失败',
+      });
+    }
+    return Object.freeze({ complete: true, truncatedSources: [], failedSources: [], failedDocuments: 0, note: null });
+  }
+
   function overview() {
     const list = visibleNodes();
     const resolved = edges.filter((e) => e.resolutionStatus === GRAPH_EDGE_STATUS.RESOLVED);
     return {
       builtAt: new Date(builtAtMs).toISOString(),
+      completeness: completenessStatus(),
       nodeCount: list.length,
       edgeCount: edges.length,
       resolvedEdgeCount: resolved.length,
@@ -312,6 +329,7 @@ export function buildKnowledgeGraph({ sources = [], projects = {}, now = () => D
     crossProject,
     mostReferenced,
     overview,
+    completeness: completenessStatus,
     graphHash,
     builtAt: new Date(builtAtMs).toISOString(),
   });

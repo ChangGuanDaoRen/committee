@@ -877,10 +877,16 @@ export function openCommittee({
     }
 
     const sources = [];
+    const truncatedSources = [];
+    const failedSources = [];
+    let failedDocuments = 0;
+
     for (const sourceId of sourceIds) {
       const entry = { sourceId, documents: [], links: [] };
       try {
         const docs = await knowledgeSourceService.listDocuments({ sourceId });
+        // 超过上限时截断，并**显式**标记 partial（不把截断结果当作 complete）
+        if (docs.length > MAX_GRAPH_DOCS) truncatedSources.push(sourceId);
         for (const d of docs.slice(0, MAX_GRAPH_DOCS)) {
           try {
             const meta = await knowledgeSourceService.getDocumentGraphMeta({ sourceId, path: d.path });
@@ -890,13 +896,20 @@ export function openCommittee({
             });
             const links = await knowledgeSourceService.getOutgoingLinks({ sourceId, path: d.path });
             entry.links.push({ from: d.path, targets: links.results });
-          } catch { /* 单个文档失败：跳过该节点 */ }
+          } catch { failedDocuments += 1; /* 单个文档失败：跳过该节点 */ }
         }
-      } catch { /* 来源失败：跳过该来源 */ }
+      } catch { failedSources.push(sourceId); /* 来源失败：跳过该来源 */ }
       sources.push(entry);
     }
 
-    const graph = buildKnowledgeGraph({ sources, projects, now });
+    const complete = truncatedSources.length === 0 && failedSources.length === 0 && failedDocuments === 0;
+    const graph = buildKnowledgeGraph({
+      sources, projects, now,
+      completeness: {
+        complete, truncatedSources, failedSources, failedDocuments,
+        note: complete ? null : 'partial：结果被截断或有来源/文档读取失败',
+      },
+    });
     graphCache.set(key, { atMs: Date.now(), graph });
     return graph;
   }

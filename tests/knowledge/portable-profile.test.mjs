@@ -181,3 +181,87 @@ test('PF15：apply 必须带 dryRun 结果（不能跳过 dry-run）', () => {
   assert.throws(() => applyProfile({ profile: p, dryRun: null, confirmSources: ['obsidian-main'] }),
     (e) => e.code === PROFILE_ERROR.CONFIRMATION_REQUIRED);
 });
+
+// ===========================================================================
+// POC-11.1：恶意输入防护
+// ===========================================================================
+
+test('PF16：超大 Profile 被拒绝（rawSize 上限）', () => {
+  const p = exportProfile({ sources: SOURCES, projects: PROJECTS });
+  assert.throws(() => validateProfile(p, { rawSize: 10 * 1024 * 1024 }),
+    (e) => e.code === PROFILE_ERROR.INVALID);
+});
+
+test('PF17：嵌套过深被拒绝', () => {
+  const deep = { kind: PROFILE_KIND, schemaVersion: 1, exportedAt: 'x', sources: [], projects: [] };
+  let cur = deep;
+  for (let i = 0; i < 20; i += 1) { cur.nested = {}; cur = cur.nested; }
+  assert.throws(() => validateProfile(deep), (e) => e.code === PROFILE_ERROR.INVALID
+    || e.code === PROFILE_ERROR.UNKNOWN_FIELD || e.code === PROFILE_ERROR.FORBIDDEN_FIELD);
+});
+
+test('PF18：重复 sourceId / projectId 被拒绝', () => {
+  const p = exportProfile({ sources: SOURCES, projects: PROJECTS });
+  const dupSource = {
+    ...p, profileHash: undefined,
+    sources: [p.sources[0], { ...p.sources[0] }],
+  };
+  delete dupSource.profileHash;
+  assert.throws(() => validateProfile(dupSource), (e) => e.code === PROFILE_ERROR.INVALID);
+
+  const dupProject = { ...p, projects: [p.projects[0], { ...p.projects[0] }] };
+  delete dupProject.profileHash;
+  assert.throws(() => validateProfile(dupProject), (e) => e.code === PROFILE_ERROR.INVALID);
+});
+
+test('PF19：原型污染字段被拒绝', () => {
+  const raw = JSON.parse('{"kind":"committee-knowledge-profile","schemaVersion":1,"exportedAt":"x","sources":[],"projects":[],"__proto__":{"polluted":true}}');
+  assert.throws(() => validateProfile(raw), (e) => e.code === PROFILE_ERROR.FORBIDDEN_FIELD);
+  // 原型本身不被污染
+  assert.equal({}.polluted, undefined);
+});
+
+test('PF20：路径穿越 pattern / 控制字符 / 超长字符串被拒绝', () => {
+  const base = { kind: PROFILE_KIND, schemaVersion: PROFILE_SCHEMA_VERSION, exportedAt: 'x', sources: [], projects: [] };
+  for (const pat of ['../etc', '/abs/path', 'a\\b']) {
+    const prof = { ...base, projects: [{ projectId: 'p1', displayName: 'P', primarySourceId: null, relatedSourceIds: [], documentPatterns: [pat] }] };
+    assert.throws(() => validateProfile(prof), (e) => e.code === PROFILE_ERROR.INVALID, `${pat} 应被拒绝`);
+  }
+  const withCtrl = {
+    ...base,
+    sources: [{ sourceId: 'a\u0001b', sourceType: 'obsidian_vault', displayName: 'S', vaultName: 'V', accessMode: 'read_only', capabilities: { read: true } }],
+  };
+  assert.throws(() => validateProfile(withCtrl), (e) => e.code === PROFILE_ERROR.INVALID);
+
+  const withLong = {
+    ...base,
+    sources: [{ sourceId: 'x'.repeat(600), sourceType: 'obsidian_vault', displayName: 'S', vaultName: 'V', accessMode: 'read_only', capabilities: { read: true } }],
+  };
+  assert.throws(() => validateProfile(withLong), (e) => e.code === PROFILE_ERROR.INVALID);
+});
+
+test('PF21：能力字段伪造（未知键 / 非布尔）被拒绝', () => {
+  const base = { kind: PROFILE_KIND, schemaVersion: PROFILE_SCHEMA_VERSION, exportedAt: 'x', projects: [] };
+  const unknownCap = {
+    ...base,
+    sources: [{ sourceId: 's1', sourceType: 'obsidian_vault', displayName: 'S', vaultName: 'V', accessMode: 'read_only', capabilities: { read: true, superAdmin: true } }],
+  };
+  assert.throws(() => validateProfile(unknownCap), (e) => e.code === PROFILE_ERROR.UNKNOWN_FIELD);
+  const nonBoolean = {
+    ...base,
+    sources: [{ sourceId: 's1', sourceType: 'obsidian_vault', displayName: 'S', vaultName: 'V', accessMode: 'read_only', capabilities: { read: 'yes' } }],
+  };
+  assert.throws(() => validateProfile(nonBoolean), (e) => e.code === PROFILE_ERROR.INVALID);
+});
+
+test('PF22：数组过量被拒绝', () => {
+  const base = { kind: PROFILE_KIND, schemaVersion: PROFILE_SCHEMA_VERSION, exportedAt: 'x', projects: [] };
+  const manySources = {
+    ...base,
+    sources: Array.from({ length: 300 }, (_, i) => ({
+      sourceId: `s${i}`, sourceType: 'obsidian_vault', displayName: 'S', vaultName: 'V',
+      accessMode: 'read_only', capabilities: { read: true },
+    })),
+  };
+  assert.throws(() => validateProfile(manySources), (e) => e.code === PROFILE_ERROR.INVALID);
+});

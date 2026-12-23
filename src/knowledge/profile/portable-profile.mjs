@@ -17,6 +17,30 @@ import crypto from 'node:crypto';
 export const PROFILE_SCHEMA_VERSION = 1;
 export const PROFILE_KIND = 'committee-knowledge-profile';
 
+/** POC-11.1：恶意输入防护上限。 */
+export const PROFILE_LIMITS = Object.freeze({
+  maxBytes: 256 * 1024,
+  maxDepth: 8,
+  maxSources: 200,
+  maxProjects: 200,
+  maxRelatedSources: 50,
+  maxDocumentPatterns: 50,
+  maxStringLength: 512,
+  maxCapabilities: 16,
+});
+
+/** 原型污染 / 危险键 */
+const DANGEROUS_KEYS = Object.freeze(['__proto__', 'constructor', 'prototype']);
+
+function measureDepth(value, depth = 0) {
+  if (depth > 64) return depth; // 早停，防止爆栈
+  if (value === null || typeof value !== 'object') return depth;
+  let max = depth;
+  const values = Array.isArray(value) ? value : Object.values(value);
+  for (const v of values) max = Math.max(max, measureDepth(v, depth + 1));
+  return max;
+}
+
 /** 导出允许的字段（白名单）。 */
 const SOURCE_FIELDS = Object.freeze([
   'sourceId', 'sourceType', 'displayName', 'vaultName', 'accessMode', 'capabilities',
@@ -77,6 +101,13 @@ function assertNoForbiddenKeys(value, pathPrefix = '') {
     return;
   }
   for (const key of Object.keys(value)) {
+    if (DANGEROUS_KEYS.includes(key)) {
+      throw profileError(
+        PROFILE_ERROR.FORBIDDEN_FIELD,
+        `Profile 含危险字段名（原型污染）：${pathPrefix}${key}`,
+        { field: key, path: `${pathPrefix}${key}` },
+      );
+    }
     if (FORBIDDEN_PROFILE_KEYS.includes(key)) {
       throw profileError(
         PROFILE_ERROR.FORBIDDEN_FIELD,
@@ -131,10 +162,19 @@ export function exportProfile({ sources = [], projects = [], now = () => new Dat
 /**
  * 校验 Profile 结构（不检查 Vault 是否存在 —— 那是 dry-run 的事）。
  */
-export function validateProfile(profile) {
+export function validateProfile(profile, { rawSize = null } = {}) {
   if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
     throw profileError(PROFILE_ERROR.INVALID, 'Profile 必须是对象');
   }
+
+  // 1) 大小与深度上限（防 DoS / 恶意结构）
+  if (rawSize !== null && rawSize > PROFILE_LIMITS.maxBytes) {
+    throw profileError(PROFILE_ERROR.INVALID, `Profile 超过大小上限 ${PROFILE_LIMITS.maxBytes} 字节`);
+  }
+  if (measureDepth(profile) > PROFILE_LIMITS.maxDepth) {
+    throw profileError(PROFILE_ERROR.INVALID, `Profile 嵌套深度超过上限 ${PROFILE_LIMITS.maxDepth}`);
+  }
+
   assertNoForbiddenKeys(profile);
   if (profile.kind !== PROFILE_KIND) {
     throw profileError(PROFILE_ERROR.INVALID, `不是 Committee 知识 Profile（kind=${profile.kind}）`);
@@ -158,6 +198,25 @@ export function validateProfile(profile) {
   if (!Array.isArray(profile.sources) || !Array.isArray(profile.projects)) {
     throw profileError(PROFILE_ERROR.INVALID, 'sources / projects 必须是数组');
   }
+  if (profile.sources.length > PROFILE_LIMITS.maxSources) {
+    throw profileError(PROFILE_ERROR.INVALID, `sources 数量超过上限 ${PROFILE_LIMITS.maxSources}`);
+  }
+  if (profile.projects.length > PROFILE_LIMITS.maxProjects) {
+    throw profileError(PROFILE_ERROR.INVALID, `projects 数量超过上限 ${PROFILE_LIMITS.maxProjects}`);
+  }
+
+  // 2) 字符串长度与非法字符
+  const checkString = (value, label) => {
+    if (typeof value !== 'string') return;
+    if (value.length > PROFILE_LIMITS.maxStringLength) {
+      throw profileError(PROFILE_ERROR.INVALID, `${label} 超过长度上限 ${PROFILE_LIMITS.maxStringLength}`);
+    }
+    if (/[\u0000-\u001f\u007f]/.test(value)) {
+      throw profileError(PROFILE_ERROR.INVALID, `${label} 含控制字符`);
+    }
+  };
+  const seenSourceIds = new Set();
+  const seenProjectIds = new Set();
   for (const [i, src] of profile.sources.entries()) {
     for (const key of Object.keys(src)) {
       if (!SOURCE_FIELDS.includes(key)) {
@@ -167,6 +226,28 @@ export function validateProfile(profile) {
     for (const req of ['sourceId', 'sourceType', 'displayName', 'accessMode']) {
       if (typeof src[req] !== 'string' || src[req] === '') {
         throw profileError(PROFILE_ERROR.INVALID, `sources[${i}].${req} 必填`);
+      }
+      checkString(src[req], `sources[${i}].${req}`);
+    }
+    if (src.vaultName !== undefined && src.vaultName !== null) checkString(src.vaultName, `sources[${i}].vaultName`);
+    if (seenSourceIds.has(src.sourceId)) {
+      throw profileError(PROFILE_ERROR.INVALID, `重复的 sourceId：${src.sourceId}`);
+    }
+    seenSourceIds.add(src.sourceId);
+    if (src.capabilities !== undefined) {
+      if (typeof src.capabilities !== 'object' || src.capabilities === null || Array.isArray(src.capabilities)) {
+        throw profileError(PROFILE_ERROR.INVALID, `sources[${i}].capabilities 必须是对象`);
+      }
+      if (Object.keys(src.capabilities).length > PROFILE_LIMITS.maxCapabilities) {
+        throw profileError(PROFILE_ERROR.INVALID, `sources[${i}].capabilities 字段过多`);
+      }
+      for (const [capKey, capVal] of Object.entries(src.capabilities)) {
+        if (!ALLOWED_CAPS.includes(capKey)) {
+          throw profileError(PROFILE_ERROR.UNKNOWN_FIELD, `sources[${i}].capabilities 含未知字段：${capKey}`);
+        }
+        if (typeof capVal !== 'boolean') {
+          throw profileError(PROFILE_ERROR.INVALID, `sources[${i}].capabilities.${capKey} 必须是布尔值`);
+        }
       }
     }
   }
@@ -178,6 +259,27 @@ export function validateProfile(profile) {
     }
     if (typeof pr.projectId !== 'string' || pr.projectId === '') {
       throw profileError(PROFILE_ERROR.INVALID, `projects[${i}].projectId 必填`);
+    }
+    checkString(pr.projectId, `projects[${i}].projectId`);
+    if (pr.displayName !== undefined) checkString(pr.displayName, `projects[${i}].displayName`);
+    if (seenProjectIds.has(pr.projectId)) {
+      throw profileError(PROFILE_ERROR.INVALID, `重复的 projectId：${pr.projectId}`);
+    }
+    seenProjectIds.add(pr.projectId);
+    if (Array.isArray(pr.relatedSourceIds) && pr.relatedSourceIds.length > PROFILE_LIMITS.maxRelatedSources) {
+      throw profileError(PROFILE_ERROR.INVALID, `projects[${i}].relatedSourceIds 过多`);
+    }
+    if (Array.isArray(pr.documentPatterns)) {
+      if (pr.documentPatterns.length > PROFILE_LIMITS.maxDocumentPatterns) {
+        throw profileError(PROFILE_ERROR.INVALID, `projects[${i}].documentPatterns 过多`);
+      }
+      for (const pat of pr.documentPatterns) {
+        checkString(pat, `projects[${i}].documentPatterns`);
+        // 路径穿越防护：pattern 只能是 Vault 内相对前缀
+        if (typeof pat === 'string' && (pat.startsWith('/') || pat.includes('..') || pat.includes('\\'))) {
+          throw profileError(PROFILE_ERROR.INVALID, `projects[${i}].documentPatterns 含非法路径前缀：${pat}`);
+        }
+      }
     }
   }
   // 校验 hash（若有）
