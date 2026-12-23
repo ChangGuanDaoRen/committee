@@ -70,6 +70,13 @@ import { createKnowledgeSourceService } from './knowledge/sources/knowledge-sour
 import { createObsidianCliAdapter } from './knowledge/providers/obsidian-cli/obsidian-cli-adapter.mjs';
 import { registerKnowledgeTools } from './gateway/knowledge-tools.mjs';
 import { computeReadinessDimensions } from './knowledge/readiness.mjs';
+import { createObsidianRequestScheduler } from './knowledge/cli/obsidian-request-scheduler.mjs';
+import { createScheduledAdapter } from './knowledge/cli/scheduled-adapter.mjs';
+import {
+  getProjectContext as batchProjectContext,
+  getDocumentsMetadata as batchDocumentsMetadata,
+  resolveLinks as batchResolveLinks,
+} from './knowledge/cli/obsidian-batch.mjs';
 
 export const MODES = Object.freeze({
   PRODUCTION_LOCKED: 'production_locked',
@@ -610,9 +617,18 @@ export function openCommittee({
   // ---- POC-10：知识来源（Obsidian 官方 CLI）----
   // 只认显式配置：不扫描磁盘、不自动注册 Vault、不猜主 Vault。
   const sourceRegistry = createSourceRegistry(knowledgeSourcesOption ?? { sources: [], projects: [] });
-  const obsidianCli = obsidianCliOption === false
+  const obsidianCliRaw = obsidianCliOption === false
     ? null
     : createObsidianCliAdapter(obsidianCliOption ?? {});
+  // POC-11：调度器只做限流/合并/短 TTL 缓存，不做权限判断。
+  // 权限仍在 Knowledge Policy Gate；缓存键是「Vault + 命令 + 参数」，
+  // 写入后立即失效该 Vault 缓存；readDocument 不缓存（CAS 必须实时）。
+  const obsidianScheduler = obsidianCliRaw
+    ? createObsidianRequestScheduler()
+    : null;
+  const obsidianCli = obsidianCliRaw
+    ? createScheduledAdapter(obsidianCliRaw, obsidianScheduler)
+    : null;
   const knowledgeSourceService = createKnowledgeSourceService({
     sourceRegistry, adapter: obsidianCli, knowledgeStore, now,
   });
@@ -738,6 +754,48 @@ export function openCommittee({
       actorContext, 'knowledge.change.apply', input,
       (i) => knowledgeSourceService.applyProposal({ proposalId: i.proposalId }),
     ),
+
+    // ---- POC-11：调度指标与批量只读查询 ----
+    getMetrics: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.source.read', input,
+      () => (obsidianScheduler ? obsidianScheduler.getMetrics() : null),
+    ),
+    projectContext: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.read', input,
+      (i) => {
+        // 只把「调用者有权读的来源」放进批量查询：先过滤再查，不先查后过滤
+        const allowed = [];
+        for (const sourceId of (i.sourceIds ?? [])) {
+          try {
+            authorizeKnowledgeSource(actorContext, {
+              committeeId: i.committeeId, action: 'knowledge.document.read',
+            });
+            knowledgeSourceService.getSourceStatus(sourceId);
+            allowed.push(sourceId);
+          } catch { /* 无权来源直接跳过，不出现在结果里 */ }
+        }
+        const project = i.projectId ? knowledgeSourceService.getProject(i.projectId) : null;
+        return batchProjectContext({
+          service: knowledgeSourceService,
+          project,
+          sourceIds: allowed,
+          query: i.query ?? null,
+          limit: i.limit,
+        });
+      },
+    ),
+    documentsMetadata: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.read', input,
+      (i) => batchDocumentsMetadata({
+        service: knowledgeSourceService, sourceId: i.sourceId, paths: i.paths ?? [],
+      }),
+    ),
+    resolveLinks: (actorContext, input = {}) => ksCall(
+      actorContext, 'knowledge.document.read', input,
+      (i) => batchResolveLinks({
+        service: knowledgeSourceService, sourceId: i.sourceId, paths: i.paths ?? [],
+      }),
+    ),
   });
 
   // 注册 Agent 知识工具（工具 ID 已在技术门禁白名单内）。
@@ -786,9 +844,9 @@ export function openCommittee({
    */
   async function computeReadiness() {
     let cliState = null;
-    if (obsidianCli) {
+    if (obsidianCliRaw) {
       try {
-        cliState = (await obsidianCli.getStatus()).state;
+        cliState = (await obsidianCliRaw.getStatus()).state;
       } catch (error) {
         cliState = String(error?.code ?? 'obsidian_cli_unavailable');
       }

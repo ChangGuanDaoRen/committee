@@ -17,6 +17,13 @@ export const READINESS_DIMENSIONS = Object.freeze([
   'production_readiness',
 ]);
 
+/** 写入链路验证等级（POC-11）。 */
+export const WRITE_VERIFICATION = Object.freeze({
+  SYNTHETIC: 'synthetic_write_verified',
+  LIVE_NOT_VERIFIED: 'live_write_not_verified',
+  LIVE_VERIFIED: 'live_write_verified',
+});
+
 export const DIMENSION_STATUS = Object.freeze({
   OK: 'ok',
   READ_ONLY_READY: 'read_only_ready',
@@ -60,6 +67,7 @@ export function computeReadinessDimensions({
   readOnlySourceCount = 0,
   writableSourceCount = 0,
   writeVerified = false,
+  writeVerification = WRITE_VERIFICATION.SYNTHETIC,
   lockState = null,
   rootEnrolled = false,
   governanceActivated = false,
@@ -98,10 +106,13 @@ export function computeReadinessDimensions({
       ? dim(DIMENSION_STATUS.OK, '知识检索、读取、链接与元数据查询可用')
       : dim(DIMENSION_STATUS.VAULT_NOT_REGISTERED, '没有来源时无法检索知识'),
     knowledge_write_readiness: writeVerified
-      ? dim(DIMENSION_STATUS.OK, '写入路径已通过真实 CLI 验证')
+      ? dim(DIMENSION_STATUS.OK, '写入路径已通过真实 CLI 验证', { writeVerification })
       : dim(
         DIMENSION_STATUS.WRITE_NOT_VERIFIED,
-        '写入路径仅通过合成 CLI 验证；真实 Vault 写入未验证（不冒充已验证）',
+        writeVerification === WRITE_VERIFICATION.LIVE_NOT_VERIFIED
+          ? '真实 Vault 写入未验证（live_write_not_verified）；合成 CLI 链路已验证'
+          : '写入路径仅通过合成 CLI 验证（synthetic_write_verified）；真实 Vault 写入未验证',
+        { writeVerification },
       ),
     identity_readiness: rootEnrolled
       ? dim(DIMENSION_STATUS.OK, 'Root 已注册')
