@@ -149,6 +149,8 @@ export function createSourceRegistry({ sources = [], projects = [] } = {}) {
       description: String(input.description ?? ''),
       primarySourceId: input.primarySourceId ? String(input.primarySourceId) : null,
       relatedSourceIds: Object.freeze([...(input.relatedSourceIds ?? [])].map(String)),
+      // 图谱用：属于该项目的文档路径前缀（默认空 → 不自动归属）
+      documentPatterns: Object.freeze([...(input.documentPatterns ?? [])].map(String)),
       status: String(input.status ?? 'active'),
       createdAt: input.createdAt ?? null,
     });

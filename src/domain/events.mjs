@@ -126,16 +126,22 @@ function requireResourceScope(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw domainError(ORG_ERROR.INVALID_INPUT, 'resourceScope 必须是对象');
   }
-  const allowed = new Set(['resourceTypes', 'resourceIds', 'dataDomains']);
+  const allowed = new Set(['resourceTypes', 'resourceIds', 'dataDomains', 'sourceIds', 'projectIds']);
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) {
       throw domainError(ORG_ERROR.INVALID_INPUT, `resourceScope 含未知字段：${key}`, { field: key });
     }
   }
   const out = {};
-  for (const key of ['resourceTypes', 'resourceIds', 'dataDomains']) {
+  // POC-11：sourceIds / projectIds 是可选的来源级/项目级作用域。
+  // 未提供时不写入 out（保持既有 Mandate 的 resourceScope 形状不变）。
+  const KEY_LIST = ['resourceTypes', 'resourceIds', 'dataDomains', 'sourceIds', 'projectIds'];
+  for (const key of KEY_LIST) {
     const arr = value[key];
-    if (arr === undefined) { out[key] = []; continue; }
+    if (arr === undefined) {
+      if (key === 'resourceTypes' || key === 'resourceIds' || key === 'dataDomains') out[key] = [];
+      continue;
+    }
     if (!Array.isArray(arr)) {
       throw domainError(ORG_ERROR.INVALID_INPUT, `resourceScope.${key} 必须是数组`, { field: key });
     }

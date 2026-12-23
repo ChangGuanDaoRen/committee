@@ -70,6 +70,7 @@ import { createKnowledgeSourceService } from './knowledge/sources/knowledge-sour
 import { createObsidianCliAdapter } from './knowledge/providers/obsidian-cli/obsidian-cli-adapter.mjs';
 import { registerKnowledgeTools } from './gateway/knowledge-tools.mjs';
 import { computeReadinessDimensions } from './knowledge/readiness.mjs';
+import { buildKnowledgeGraph } from './knowledge/graph/knowledge-graph.mjs';
 import { createObsidianRequestScheduler } from './knowledge/cli/obsidian-request-scheduler.mjs';
 import { createScheduledAdapter } from './knowledge/cli/scheduled-adapter.mjs';
 import {
@@ -640,13 +641,16 @@ export function openCommittee({
    * 再交给 knowledgeSourceService；服务层负责来源能力、目录白名单与 CAS。
    * 不暴露 adapter / sourceRegistry / knowledgeStore 本体。
    */
-  function authorizeKnowledgeSource(actorContext, { committeeId, action, classification }) {
+  function authorizeKnowledgeSource(actorContext, {
+    committeeId, action, classification, sourceId = null, projectId = null,
+  }) {
     if (!committeeId) {
       throw authError(AUTH_ERROR.POLICY_DENIED, '知识来源操作必须显式指定 committeeId');
     }
     return knowledgeGate.authorize({
       actorContext, action, committeeId,
       classification: classification ?? 'confidential',
+      sourceId, projectId,
     });
   }
 
@@ -654,6 +658,8 @@ export function openCommittee({
   function ksCall(actorContext, action, input, fn) {
     authorizeKnowledgeSource(actorContext, {
       committeeId: input.committeeId, action,
+      sourceId: input.sourceId ?? null,
+      projectId: input.projectId ?? null,
     });
     return fn(input);
   }
@@ -716,15 +722,15 @@ export function openCommittee({
     ),
     createDocument: (actorContext, input = {}) => ksCall(
       actorContext, 'knowledge.document.create', input,
-      (i) => knowledgeSourceService.createDocument({
+      (i) => invalidateGraphsAfter(knowledgeSourceService.createDocument({
         sourceId: i.sourceId, path: i.path, content: i.content,
-      }),
+      })),
     ),
     appendDocument: (actorContext, input = {}) => ksCall(
       actorContext, 'knowledge.document.append', input,
-      (i) => knowledgeSourceService.appendDocument({
+      (i) => invalidateGraphsAfter(knowledgeSourceService.appendDocument({
         sourceId: i.sourceId, path: i.path, content: i.content,
-      }),
+      })),
     ),
     proposeDocumentUpdate: (actorContext, input = {}) => ksCall(
       actorContext, 'knowledge.change.propose', input,
@@ -752,7 +758,7 @@ export function openCommittee({
     ),
     applyProposal: (actorContext, input = {}) => ksCall(
       actorContext, 'knowledge.change.apply', input,
-      (i) => knowledgeSourceService.applyProposal({ proposalId: i.proposalId }),
+      (i) => invalidateGraphsAfter(knowledgeSourceService.applyProposal({ proposalId: i.proposalId })),
     ),
 
     // ---- POC-11：调度指标与批量只读查询 ----
@@ -797,6 +803,125 @@ export function openCommittee({
       }),
     ),
   });
+
+  // ---- POC-11：Knowledge Graph（只按当前主体可见的来源构建）----
+  //
+  // 关键：先判断可见来源，再建图、再算统计。
+  // 不先建全库再过滤——那样 orphanCount / nodeCount 会泄漏无权文档数量。
+  const graphCache = new Map();
+  const GRAPH_TTL_MS = 5000;
+  const MAX_GRAPH_DOCS = 200;
+
+  function visibleSourceIdsFor(actorContext, committeeId) {
+    const ids = [];
+    for (const src of sourceRegistry.list()) {
+      if (src.sourceType !== 'obsidian_vault') continue;
+      try {
+        authorizeKnowledgeSource(actorContext, {
+          committeeId, action: 'knowledge.document.read', sourceId: src.sourceId,
+        });
+        ids.push(src.sourceId);
+      } catch { /* 不可见：不进入图谱 */ }
+    }
+    return ids;
+  }
+
+  async function buildGraphFor(actorContext, committeeId, { force = false } = {}) {
+    const key = `${actorContext.principalId}|${committeeId}`;
+    const cached = graphCache.get(key);
+    if (!force && cached && Date.now() - cached.atMs < GRAPH_TTL_MS) return cached.graph;
+
+    const sourceIds = visibleSourceIdsFor(actorContext, committeeId);
+    const projects = {};
+    for (const pr of sourceRegistry.listProjects()) {
+      projects[pr.projectId] = {
+        projectId: pr.projectId,
+        sourceIds: [pr.primarySourceId, ...pr.relatedSourceIds].filter(Boolean),
+        documentPatterns: pr.documentPatterns ?? [],
+      };
+    }
+
+    const sources = [];
+    for (const sourceId of sourceIds) {
+      const entry = { sourceId, documents: [], links: [] };
+      try {
+        const docs = await knowledgeSourceService.listDocuments({ sourceId });
+        for (const d of docs.slice(0, MAX_GRAPH_DOCS)) {
+          try {
+            const meta = await knowledgeSourceService.getDocumentGraphMeta({ sourceId, path: d.path });
+            entry.documents.push({
+              path: meta.path, title: meta.title, tags: meta.tags, aliases: meta.aliases,
+              contentHash: meta.contentHash, modifiedAt: meta.modifiedAt,
+            });
+            const links = await knowledgeSourceService.getOutgoingLinks({ sourceId, path: d.path });
+            entry.links.push({ from: d.path, targets: links.results });
+          } catch { /* 单个文档失败：跳过该节点 */ }
+        }
+      } catch { /* 来源失败：跳过该来源 */ }
+      sources.push(entry);
+    }
+
+    const graph = buildKnowledgeGraph({ sources, projects, now });
+    graphCache.set(key, { atMs: Date.now(), graph });
+    return graph;
+  }
+
+  async function graphGated(actorContext, input, fn) {
+    authorizeKnowledgeSource(actorContext, {
+      committeeId: input.committeeId, action: 'knowledge.document.read',
+      sourceId: input.sourceId ?? null, projectId: input.projectId ?? null,
+    });
+    return fn(input);
+  }
+
+  const knowledgeGraph = Object.freeze({
+    overview: (ctx, input = {}) => graphGated(ctx, input, async (i) => (await buildGraphFor(ctx, i.committeeId)).overview()),
+    rebuild: (ctx, input = {}) => graphGated(ctx, input, async (i) => {
+      const g = await buildGraphFor(ctx, i.committeeId, { force: true });
+      return { ...g.overview(), graphHash: g.graphHash() };
+    }),
+    node: (ctx, input = {}) => graphGated(ctx, input, async (i) => (await buildGraphFor(ctx, i.committeeId))
+      .getNode(`${i.sourceId}::${i.path}`)),
+    neighborhood: (ctx, input = {}) => graphGated(ctx, input, async (i) => {
+      const g = await buildGraphFor(ctx, i.committeeId);
+      const r = g.neighborhood(`${i.sourceId}::${i.path}`, { depth: i.depth ?? 1 });
+      return {
+        center: r.center,
+        nodes: r.nodes.map((n) => ({ nodeId: n.nodeId, sourceId: n.sourceId, relativePath: n.relativePath, title: n.title })),
+        edges: r.edges,
+      };
+    }),
+    related: (ctx, input = {}) => graphGated(ctx, input, async (i) => {
+      const g = await buildGraphFor(ctx, i.committeeId);
+      return g.related(`${i.sourceId}::${i.path}`, { includeDerived: i.includeDerived !== false })
+        .map((r) => ({
+          nodeId: r.node.nodeId, sourceId: r.node.sourceId, relativePath: r.node.relativePath,
+          title: r.node.title, relation: r.relation, derived: r.derived, tag: r.tag ?? null,
+        }));
+    }),
+    project: (ctx, input = {}) => graphGated(ctx, input, async (i) => {
+      const g = await buildGraphFor(ctx, i.committeeId);
+      return g.byProject(i.projectId);
+    }),
+    orphans: (ctx, input = {}) => graphGated(ctx, input, async (i) => (await buildGraphFor(ctx, i.committeeId))
+      .orphans().map((n) => ({ nodeId: n.nodeId, sourceId: n.sourceId, relativePath: n.relativePath, title: n.title }))),
+    unresolved: (ctx, input = {}) => graphGated(ctx, input, async (i) => (await buildGraphFor(ctx, i.committeeId))
+      .unresolved()),
+    ambiguous: (ctx, input = {}) => graphGated(ctx, input, async (i) => (await buildGraphFor(ctx, i.committeeId))
+      .ambiguous()),
+    mostReferenced: (ctx, input = {}) => graphGated(ctx, input, async (i) => {
+      const g = await buildGraphFor(ctx, i.committeeId);
+      return g.mostReferenced({ limit: i.limit ?? 10 })
+        .map((x) => ({ nodeId: x.node.nodeId, title: x.node.title, incomingCount: x.incomingCount, derived: true, tag: x.tag }));
+    }),
+    crossProject: (ctx, input = {}) => graphGated(ctx, input, async (i) => (await buildGraphFor(ctx, i.committeeId))
+      .crossProject()),
+  });
+
+  /** 写操作后失效图谱缓存（保持与 CLI 结果一致）。 */
+  function invalidateGraphsAfter(promise) {
+    return Promise.resolve(promise).finally(() => { graphCache.clear(); });
+  }
 
   // 注册 Agent 知识工具（工具 ID 已在技术门禁白名单内）。
   // Agent 只能看到这些工具，看不到 Obsidian CLI，也不能自拼命令。
@@ -1413,6 +1538,8 @@ export function openCommittee({
     bootstrap,
     // POC-10：受控外部知识来源（每个方法都过 Knowledge Policy Gate）
     knowledgeSources,
+    // POC-11：知识图谱（按主体可见来源构建；不持久化正文）
+    knowledgeGraph,
     // POC-10：单实例数据目录锁（只暴露状态，不暴露路径）
     instance: Object.freeze({
       enabled: dataDirLock !== null,

@@ -176,6 +176,29 @@ export function createKnowledgeSourceService({
     };
   }
 
+  /**
+   * 图谱用的最小元数据（标签、别名）。
+   *
+   * 来源：CLI 读回的正文里解析 frontmatter —— 只做字符串切分，
+   * 不解析 wikilink（链接一律以 CLI 的 links/backlinks 结果为准）。
+   */
+  async function getDocumentGraphMeta({ sourceId, path }) {
+    const source = requireVaultSource(sourceId);
+    const a = requireAdapter();
+    const doc = await a.readDocument({ vault: source.vaultName, path });
+    const info = await a.fileInfo({ vault: source.vaultName, path }).catch(() => null);
+    const fm = parseFrontmatterList(doc.content);
+    return {
+      sourceId,
+      path,
+      title: info?.name ?? path.split('/').pop().replace(/\.md$/, ''),
+      contentHash: doc.contentHash,
+      modifiedAt: info?.modified ? new Date(Number(info.modified)).toISOString() : null,
+      tags: fm.tags,
+      aliases: fm.aliases,
+    };
+  }
+
   async function searchDocuments({
     sourceId, query, folder = null, limit = 50, caseSensitive = false,
   }) {
@@ -419,6 +442,7 @@ export function createKnowledgeSourceService({
     listVaults,
     listDocuments,
     getDocument,
+    getDocumentGraphMeta,
     searchDocuments,
     getBacklinks,
     getOutgoingLinks,
@@ -435,4 +459,29 @@ export function createKnowledgeSourceService({
     approveProposal,
     applyProposal,
   });
+}
+
+
+/** 极简 frontmatter 解析：只取 tags / aliases 两个字段。 */
+function parseFrontmatterList(content) {
+  const text = String(content ?? '');
+  const m = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!m) return { tags: [], aliases: [] };
+  const out = { tags: [], aliases: [] };
+  for (const line of m[1].split(/\r?\n/)) {
+    const idx = line.indexOf(':');
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim().toLowerCase();
+    if (key !== 'tags' && key !== 'aliases' && key !== 'tag' && key !== 'alias') continue;
+    const raw = line.slice(idx + 1).trim();
+    let values = [];
+    if (raw.startsWith('[') && raw.endsWith(']')) {
+      values = raw.slice(1, -1).split(',').map((v) => v.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
+    } else if (raw !== '') {
+      values = [raw.replace(/^["']|["']$/g, '')];
+    }
+    const bucket = (key === 'tags' || key === 'tag') ? 'tags' : 'aliases';
+    for (const v of values) if (!out[bucket].includes(v)) out[bucket].push(v);
+  }
+  return out;
 }

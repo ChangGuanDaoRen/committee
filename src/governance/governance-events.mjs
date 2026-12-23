@@ -186,14 +186,18 @@ function requireResourceScope(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw govError(GOV_ERROR.PROPOSAL_INTENT_INVALID, 'resourceScope 必须是对象');
   }
-  const allowed = new Set(['resourceTypes', 'resourceIds', 'dataDomains']);
+  const allowed = new Set(['resourceTypes', 'resourceIds', 'dataDomains', 'sourceIds', 'projectIds']);
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) {
       throw govError(GOV_ERROR.PROPOSAL_INTENT_INVALID, `resourceScope 含未知字段：${key}`, { field: key });
     }
   }
   const out = {};
-  for (const key of ['resourceTypes', 'resourceIds', 'dataDomains']) {
+  for (const key of ['resourceTypes', 'resourceIds', 'dataDomains', 'sourceIds', 'projectIds']) {
+    if (value[key] === undefined) {
+      if (key === 'resourceTypes' || key === 'resourceIds' || key === 'dataDomains') out[key] = [];
+      continue;
+    }
     const arr = value[key] ?? [];
     if (!Array.isArray(arr)) {
       throw govError(GOV_ERROR.PROPOSAL_INTENT_INVALID, `resourceScope.${key} 必须是数组`);

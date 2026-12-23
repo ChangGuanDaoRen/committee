@@ -214,7 +214,7 @@ export function assertDelegationNarrowing(parent, child, { parentDepth }) {
     );
   }
   // 3. resourceScope 子集（三个维度分别判定）
-  for (const key of ['resourceTypes', 'resourceIds', 'dataDomains']) {
+  for (const key of ['resourceTypes', 'resourceIds', 'dataDomains', 'sourceIds', 'projectIds']) {
     const childList = child.resourceScope[key] ?? [];
     const parentList = parent.resourceScope[key] ?? [];
     if (!isSubset(childList, parentList)) {
