@@ -560,6 +560,67 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.8.0' }
     return committee.knowledgeSources.applyProposal(actor, { committeeId, proposalId });
   }
 
+  // ---- POC-11：Knowledge Operations / Graph / WorkPackage / Native sandbox ----
+
+  /** 调度指标（不含正文、不含路径）。 */
+  function knowledgeMetrics(ctx) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return committee.knowledgeSources.getMetrics(actor, { committeeId }) ?? {
+      note: '本实例未启用 CLI 调度器',
+    };
+  }
+
+  /** 图谱概览（只按可见来源；不泄漏全库数量）。 */
+  async function knowledgeGraphOverview(ctx) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return committee.knowledgeGraph.overview(actor, { committeeId });
+  }
+
+  /** 项目子图。 */
+  async function knowledgeGraphProject(ctx, projectId) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return committee.knowledgeGraph.project(actor, { committeeId, projectId });
+  }
+
+  /** WorkPackage 列表。 */
+  function workList(ctx, params) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    return {
+      workPackages: committee.workPackages.list(actor, {
+        committeeId,
+        status: params.get('status') ?? null,
+        projectId: params.get('projectId') ?? null,
+      }),
+    };
+  }
+
+  /** WorkPackage 详情（含上下文清单与链接）。 */
+  function workGet(ctx, workId) {
+    const actor = actorOf(ctx);
+    const committeeId = requireCommitteeId(ctx);
+    const w = committee.workPackages.get(actor, { committeeId, workId });
+    const manifest = w.contextManifestId
+      ? committee.workPackages.getContext(actor, { committeeId, workId })
+      : null;
+    return {
+      workPackage: w,
+      contextManifest: manifest
+        ? { manifestId: manifest.manifestId, manifestHash: manifest.manifestHash, sources: manifest.sources }
+        : null,
+      links: committee.workPackages.links(actor, { committeeId, workId }),
+    };
+  }
+
+  /** Windows 原生沙箱状态（真实探测）。 */
+  function windowsSandboxStatus(ctx) {
+    actorOf(ctx);
+    return committee.security.windowsSandbox();
+  }
+
   /** 本机实例状态（锁、PID、是否需人工恢复），不含路径。 */
   function instanceStatus(ctx) {
     actorOf(ctx);
@@ -616,6 +677,8 @@ export function createApi({ committee, sessions, csrf, mode, version = '0.8.0' }
     knowledgeSearch, knowledgeDocuments, knowledgeDocument, knowledgeDocumentBacklinks,
     knowledgeProjects, knowledgeProject, knowledgeProposals, knowledgeProposal,
     applyKnowledgeProposal, instanceStatus, readiness,
+    knowledgeMetrics, knowledgeGraphOverview, knowledgeGraphProject,
+    workList, workGet, windowsSandboxStatus,
     runtimeOperations, sandboxOperations, recoveryOperations, integrityAudit,
     requireSession, actorOf, requireCommitteeId,
   });

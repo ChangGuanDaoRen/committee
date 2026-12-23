@@ -366,6 +366,36 @@ export function createRouter({
           await api.applyKnowledgeProposal(ctx, decodeURIComponent(kprApplyMatch[1])),
           securityHeaders({ isApi: true }));
       }
+      // POC-11：Knowledge Operations / Graph / WorkPackage / Windows sandbox
+      if (path === '/api/v1/knowledge/metrics' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.knowledgeMetrics(ctx), securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/knowledge/graph/overview' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, await api.knowledgeGraphOverview(ctx), securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/knowledge/graph/project' && method === 'GET') {
+        api.requireSession(ctx);
+        const projectId = url.searchParams.get('projectId');
+        if (!projectId) throw new HttpError(400, HTTP_ERROR.BAD_REQUEST, '必须提供 projectId');
+        return sendJson(res, 200, await api.knowledgeGraphProject(ctx, projectId),
+          securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/knowledge/work' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.workList(ctx, url.searchParams), securityHeaders({ isApi: true }));
+      }
+      const workMatch = path.match(/^\/api\/v1\/knowledge\/work\/([^/]+)$/);
+      if (workMatch && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.workGet(ctx, decodeURIComponent(workMatch[1])),
+          securityHeaders({ isApi: true }));
+      }
+      if (path === '/api/v1/operations/sandbox/windows' && method === 'GET') {
+        api.requireSession(ctx);
+        return sendJson(res, 200, api.windowsSandboxStatus(ctx), securityHeaders({ isApi: true }));
+      }
       if (path === '/api/v1/operations/instance' && method === 'GET') {
         api.requireSession(ctx);
         return sendJson(res, 200, api.instanceStatus(ctx), securityHeaders({ isApi: true }));

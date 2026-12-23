@@ -15,6 +15,7 @@ const VIEW_MODULES = {
   runtime: () => import('./views/runtime.mjs'),
   knowledge: () => import('./views/knowledge.mjs'),
   'knowledge-sources': () => import('./views/knowledge-sources.mjs'),
+  work: () => import('./views/work.mjs'),
   migration: () => import('./views/migration.mjs'),
   system: () => import('./views/system.mjs'),
 };
