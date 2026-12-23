@@ -72,7 +72,8 @@
     "test:instance": "node --test tests/lock/",
     "test:all": "node --test",
     "test:non-docker": "node scripts/test-non-docker.mjs",
-    "test:non-docker:list": "node scripts/test-non-docker.mjs --json"
+    "test:non-docker:list": "node scripts/test-non-docker.mjs --json",
+    "obsidian:live-smoke": "node scripts/obsidian-live-smoke.mjs"
   },
   "dependencies": {
     "@simplewebauthn/server": "14.2.1"
