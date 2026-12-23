@@ -73,7 +73,10 @@
     "test:all": "node --test",
     "test:non-docker": "node scripts/test-non-docker.mjs",
     "test:non-docker:list": "node scripts/test-non-docker.mjs --json",
-    "obsidian:live-smoke": "node scripts/obsidian-live-smoke.mjs"
+    "obsidian:live-smoke": "node scripts/obsidian-live-smoke.mjs",
+    "knowledge:profile:export": "node scripts/knowledge-profile.mjs export",
+    "knowledge:profile:import": "node scripts/knowledge-profile.mjs import",
+    "knowledge:graph": "node scripts/knowledge-graph-cli.mjs"
   },
   "dependencies": {
     "@simplewebauthn/server": "14.2.1"
