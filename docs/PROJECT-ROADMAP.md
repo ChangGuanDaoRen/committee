@@ -30,6 +30,7 @@
 | POC-08 | 持久化密钥、Passkey、统一备份、审批门禁、Security Center | **已完成** |
 | POC-09 | 原子 Outbox、Docker Worker、Apply Restore、完整性审计、Operations | **已完成** |
 | POC-10 | Obsidian 官方 CLI、多 Vault 知识来源、Agent 知识工具、单实例锁 | **已实现，待验收** |
+| POC-11 | CLI 调度/缓存、Knowledge Graph、Portable Profile、WorkPackage、多主体隔离、Windows 原生预研 | **已实现，待验收** |
 
 ## 三、逐阶段说明
 
@@ -380,7 +381,7 @@ Worker 容器真实隔离证明、跨设备密钥恢复、TLS。
 `PRODUCTION IMPORT LOCKED`；`sqlite_encryption_unavailable`；
 `DOCKER_INTEGRATION_NOT_RUN`（本阶段不使用 Docker）。
 
-### POC-11 —— 待批准
+### POC-11 —— 已实现，待验收
 
 候选范围（依 POC-10 真实结果制定）：
 
@@ -390,3 +391,13 @@ Worker 容器真实隔离证明、跨设备密钥恢复、TLS。
 - 跨设备 Vault 配置迁移（不含凭据）
 - 进程级锁在崩溃恢复流程中的自动化编排（仍需人工确认）
 - 多用户 / 角色区分
+
+
+---
+
+## POC-12 建议（待批准，不自动开工）
+
+- 真实模型 Provider 与 Agent Runtime 集成（需真实隔离验证为前提）
+- Windows 原生隔离补齐 7 项未验证判据（子进程逃逸 / Job 限制 / 注册表 / DPAPI / 句柄 / 清理）
+- 多 Agent 任务协同（多 WorkPackage 并行、队列可视化）
+- 真实组织身份与治理的用户决策准备（Root Enrollment、制度参数）

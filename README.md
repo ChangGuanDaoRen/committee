@@ -2,7 +2,7 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**POC-01 ~ POC-09 已实现；POC-10 Obsidian 官方 CLI 集成、统一知识管理与本机运行保障（官方 CLI Adapter、多 Vault 来源注册表、项目注册表、Agent 知识工具、修改提案 + CAS、单实例数据目录锁、11 个就绪度维度）已实现，等待验收。** Root 未注册；正式治理规则未激活；未执行任何真实数据导入；本机 Obsidian CLI 可用（1.16.2）但真实 Vault 写入未验证（只用合成 Vault 测试）；本机无 Docker，POC-09 的 Worker 容器化仍未真实验证；SQLite 数据库本身未加密。
+当前状态：**POC-01 ~ POC-10 已实现（POC-10 等待验收）；POC-11 知识运营闭环与 Windows 原生隔离预研已实现，等待验收（CLI 调度/缓存、Knowledge Graph、Portable Profile、Knowledge WorkPackage、多主体来源隔离、AppContainer 预研 PoC、12 维就绪度）。** Root 未注册；正式治理规则未激活；未执行任何真实数据导入；本机 Obsidian CLI 可用（1.16.2）但真实 Vault 写入未验证（`live_write_not_verified`）；Windows 原生隔离 `partially_verified`（3 项实测 / 7 项未验证）；本机无 Docker；SQLite 数据库本身未加密。POC-11 全部使用合成 Vault / 合成 CLI / Fake Runtime。
 
 ---
 
@@ -92,6 +92,10 @@ POC-09（已完成）
      Apply Restore（版本化目录切换）、跨 Store 完整性审计、
      多 Passkey 冗余、Operations Center、三 Job CI
 POC-10（已实现，待验收）
+POC-11（已实现，待验收）
+  └─ CLI 调度/缓存/合并、Knowledge Graph、Portable Profile、
+     Knowledge WorkPackage（上下文清单 + Run/Artifact/提案链接）、
+     多主体 sourceIds/projectIds 隔离、Windows AppContainer 预研 PoC（partially_verified）
   └─ Obsidian 官方 CLI Adapter（命令白名单 + 参数校验 + 输出解析）、
      多 Vault 来源注册表、项目注册表、Agent 知识工具（17 个）、
      修改提案 + Hash CAS、单实例数据目录锁、Knowledge Sources 控制台、11 维就绪度
@@ -133,13 +137,15 @@ POC-10（已实现，待验收）
 | [`docs/poc/poc-08-operational-security-and-controlled-runtime.md`](docs/poc/poc-08-operational-security-and-controlled-runtime.md) | POC-08 实施报告 |
 | [`docs/poc/poc-09-containerized-runtime-and-recovery.md`](docs/poc/poc-09-containerized-runtime-and-recovery.md) | POC-09 实施报告 |
 | [`docs/poc/poc-10-obsidian-cli-and-knowledge-management.md`](docs/poc/poc-10-obsidian-cli-and-knowledge-management.md) | POC-10 实施报告 |
+| [`docs/poc/poc-11-knowledge-operations-and-native-sandbox.md`](docs/poc/poc-11-knowledge-operations-and-native-sandbox.md) | POC-11 实施报告 |
+| [`docs/operations/poc-11-operations-runbook.md`](docs/operations/poc-11-operations-runbook.md) | POC-11 运维手册 |
 | [`docs/operations/poc-10-operations-runbook.md`](docs/operations/poc-10-operations-runbook.md) | POC-10 运维手册 |
 | [`docs/operations/poc-09-operations-runbook.md`](docs/operations/poc-09-operations-runbook.md) | 运维手册 |
-| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-050） |
+| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-065） |
 
 ## 六、当前正在做什么
 
-POC-01 ~ POC-09 已完成。POC-10（Obsidian CLI 集成与知识管理）已实现，**等待你验收**。
+POC-01 ~ POC-09 已完成；POC-10、POC-11 已实现，**等待你验收**。
 
 已能做的事：注册主体、建立多级委员会（含环检测）、授予与撤销成员资格、定义与任命职务、级联撤销、签发与撤销 Mandate、建立受限委派、通过双门禁执行模拟工具、精确指纹审批、执行审计与重建、启动受控 Run、运行真实 my-agent Worker、召开会议、登记出席、提交与修订提案、开启表决、确定性计票、生成决议、起草与批准纪要、从决议签发带溯源的授权、**通过浏览器操作本地控制台（8 视图）、管理六类知识空间（含版本与内容寻址 Blob）、对旧项目做只读 dry-run 盘点**。
 
@@ -327,6 +333,7 @@ npm run poc10
 | POC-08 | 持久化密钥、Passkey、统一备份、审批门禁、Security Center | 已完成 |
 | POC-09 | 原子 Outbox、Docker Worker、Apply Restore、完整性审计、Operations | 已完成 |
 | POC-10 | Obsidian 官方 CLI、多 Vault 知识来源、Agent 知识工具、单实例锁 | 已实现，待验收 |
+| POC-11 | CLI 调度、图谱、Profile、WorkPackage、多主体隔离、Windows 预研 | 已实现，待验收 |
 
 每一阶段开始前都需要你确认，不自动推进。
 
@@ -350,7 +357,8 @@ npm run poc10
 - Obsidian Vault 只经官方 CLI 操作；不直接读写 Vault 文件，不修改 `.obsidian`。
 - 不提供删除/移动/重命名/历史恢复/插件/主题/`eval`/任意 `command id`。
 - 已有笔记修改必须提案 + 审批 + Hash CAS；Agent 只能在白名单目录创建/追加。
-- 真实 Vault 写入未验证（`knowledge_write_not_verified`）。
+- 真实 Vault 写入未验证（`live_write_not_verified`；`obsidian:live-smoke` 需双确认、默认不运行）。
+- Windows 原生隔离 `partially_verified`，未达 verified 前不开放真实执行。
 - 不提供一键 Apply Restore：必须人工逐参数确认。
 - 不接模型、不接 MCP、不接 Agent Runtime。
 - 不做前端管理面板。

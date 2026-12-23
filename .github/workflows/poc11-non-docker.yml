@@ -1,0 +1,51 @@
+# POC-11 非 Docker CI（只用 Node，不调用 Docker）
+#
+# 与既有 Docker workflow 互不影响：本文件不引用 docker，也不修改 Docker 相关文件。
+name: POC-11 non-docker CI
+
+on:
+  push:
+    branches:
+      - 'feat/**'
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  non-docker-windows:
+    name: Windows non-docker
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Non-docker tests
+        run: npm run test:non-docker
+      - name: Demos
+        run: |
+          npm run poc10
+          npm run poc11
+      - name: Whitespace check
+        run: git diff --check
+
+  non-docker-linux:
+    name: Linux non-docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Non-docker tests
+        run: npm run test:non-docker
+      - name: Demos
+        run: |
+          npm run poc11
+
+  docker-status-out-of-scope:
+    name: Docker (out of scope, not run)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Note
+        run: echo "Docker integration is out of scope for POC-11 (DOCKER_INTEGRATION_NOT_RUN)."
