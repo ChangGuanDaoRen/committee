@@ -35,6 +35,7 @@
 | POC-11.2 | Windows 启动器安全加固、证据链状态、对账 Fail-Closed、Mandate 并集、Vault/项目元数据过滤 | **已实现，待验收** |
 | POC-12 | Windows AppContainer Runtime 接入、Host Model Broker、Bridge model 协议、Tool Gateway 闭环、Artifact/Review、取消/未知语义 | **已实现，待验收** |
 | POC-12.1 | RunExecutionControl、真实取消/超时清理、可信启动证明/HMAC 证据、Usage Ledger、Provider SSRF、Tool 可信参数、WorkPackage Criteria/Saga、Engine Bundle | **已实现，待验收** |
+| POC-12.2 | Parent 取消状态机、两阶段终止与 Artifact 收集、Model 请求幂等、Bridge fail-closed、Criteria 真实验证、Evidence 验证级别拆分、my-agent 准入闸门 | **已实现，待验收** |
 
 ## 三、逐阶段说明
 
