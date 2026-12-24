@@ -67,8 +67,14 @@ export function createRuntimeService({
   const proofs = createRunProofStore({ now });
   const artifacts = openArtifactStore({ dir: artifactDir, runStore });
 
-  /** runRequestId → runId，用于幂等 */
+  /** runRequestId → runId，用于幂等（启动时从持久化 Run 恢复） */
   const requestIndex = new Map();
+  const activeStatuses = new Set(['requested', 'queued', 'dispatching', 'accepted', 'running', 'waiting', 'cancelling', 'resuming']);
+  let admittedCount = 0;
+  for (const r of runStore.listRuns()) {
+    if (r.requestId) requestIndex.set(r.requestId, r.runId);
+    if (activeStatuses.has(r.status)) admittedCount += 1;
+  }
 
   function nowIso() { return new Date(now()).toISOString(); }
 
@@ -88,7 +94,7 @@ export function createRuntimeService({
    * @param {object} [params.metadata]
    * @param {string} [params.riskLevel='low']
    */
-  async function startRun({
+  async function startRunInternal({
     actorContext, runRequestId, adapterId, committeeId = null, text, metadata = null, riskLevel = 'low', workId = null,
     maxWallClockMs = null,
   } = {}) {
@@ -235,7 +241,18 @@ export function createRuntimeService({
     requestIndex.set(runRequestId, runId);
     // 关键：在派发之前绑定上下文，否则 Worker 的工具请求会因找不到上下文被拒
     if (typeof onRunCreated === 'function') {
-      try { onRunCreated({ runId, actorContext: context }); } catch { /* 绑定失败不阻断启动 */ }
+      try {
+        onRunCreated({ runId, actorContext: context });
+      } catch (error) {
+        runStore.updateOutboxState(commandId, 'blocked', { error: 'RUN_CONTEXT_BIND_FAILED', bumpAttempts: true });
+        appendRunEvent({
+          runId, eventType: 'RunFailed', adapterId: resolved.record.adapterId,
+          payload: { errorCode: 'RUN_CONTEXT_BIND_FAILED', detail: String(error?.message ?? error).slice(0, 200) },
+        });
+        throw new RuntimeError('Run ActorContext 绑定失败，拒绝派发', {
+          code: 'RUNTIME_CONTEXT_BIND_FAILED', details: { runId }, cause: error,
+        });
+      }
     }
 
     // ---- 5.5) WorkPackage 预先绑定：必须在真实派发（produce side effects）之前 ----
@@ -693,6 +710,18 @@ export function createRuntimeService({
   }
 
   function setWorkPackageService(service) { workPackageServiceRef = service; }
+
+  /** 原子 admission：同步检查并预留，避免多个 startRun 在 await 前同时通过。 */
+  async function startRun(params = {}) {
+    if (admittedCount >= maxConcurrentRuns) {
+      throw new RuntimeError(`并发 Run 已达上限 ${maxConcurrentRuns}`, {
+        code: 'RUNTIME_CONCURRENCY_LIMIT', details: { maxConcurrentRuns },
+      });
+    }
+    admittedCount += 1;
+    try { return await startRunInternal(params); }
+    finally { admittedCount = Math.max(0, admittedCount - 1); }
+  }
 
   return Object.freeze({
     createToolProxyHandler,

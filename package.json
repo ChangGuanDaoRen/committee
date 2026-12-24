@@ -1,6 +1,6 @@
 {
   "name": "committee",
-  "version": "0.12.1",
+  "version": "0.12.2",
   "private": true,
   "description": "Committee：以用户为最高治理主体、以中央委员会和多级委员会为组织结构的智能组织系统",
   "type": "module",
@@ -93,6 +93,7 @@
     "poc11:2": "node scripts/poc-11-2-demo.mjs",
     "poc12": "node scripts/poc-12-demo.mjs",
     "poc12:1": "node scripts/poc-12-1-demo.mjs",
+    "poc12:2": "node scripts/poc-12-2-demo.mjs",
     "runtime:status": "node scripts/runtime-status.mjs",
     "engine:status": "node scripts/engine-status.mjs",
     "model:status": "node scripts/model-status.mjs"

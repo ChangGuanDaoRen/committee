@@ -8,6 +8,32 @@
 import { ModelError, MODEL_ERROR } from './model-errors.mjs';
 
 const MAX_REASONABLE_TOKENS = 10_000_000;
+const MAX_REASONABLE_MS = 24 * 3600 * 1000;
+const BUDGET_KEYS = Object.freeze([
+  'maxModelRequests', 'maxInputTokens', 'maxOutputTokens', 'maxTotalTokens', 'maxWallClockMs',
+  'maxOutputBytes', 'maxArtifactBytes', 'maxToolInvocations', 'maxConcurrentRuns',
+]);
+
+function invalidBudget(message) {
+  return new ModelError(`Budget 非法：${message}`, { code: 'MODEL_BUDGET_INVALID' });
+}
+
+export function validateBudget(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalidBudget('必须是对象');
+  for (const key of BUDGET_KEYS) {
+    if (!(key in input)) throw invalidBudget(`缺少 ${key}`);
+    const value = input[key];
+    if (!Number.isInteger(value) || !Number.isFinite(value) || value < 0) throw invalidBudget(`${key} 必须是非负整数`);
+    if (key === 'maxWallClockMs' && (value <= 0 || value > MAX_REASONABLE_MS)) throw invalidBudget(`${key} 超出范围`);
+    if (key !== 'maxWallClockMs' && value > MAX_REASONABLE_TOKENS) throw invalidBudget(`${key} 超出范围`);
+  }
+  if (input.maxInputTokens + input.maxOutputTokens > input.maxTotalTokens) {
+    throw invalidBudget('maxInputTokens + maxOutputTokens 不得超过 maxTotalTokens');
+  }
+  if (input.maxModelRequests === 0) throw invalidBudget('maxModelRequests 必须至少为 1');
+  if (input.maxConcurrentRuns === 0) throw invalidBudget('maxConcurrentRuns 必须至少为 1');
+  return true;
+}
 
 /** 保守 Token 估算：优先 UTF-8 字节 / 3，绝不假装是 Provider 精确值。 */
 export function estimateTokensConservative(text) {
@@ -31,6 +57,7 @@ export function createUsageLedger({
   if (!budget || typeof budget !== 'object') {
     throw new ModelError('UsageLedger 需要 budget', { code: MODEL_ERROR.REQUEST_INVALID });
   }
+  validateBudget(budget);
   const state = {
     budget: Object.freeze({ ...budget }),
     startedAt,
@@ -44,6 +71,7 @@ export function createUsageLedger({
     attempts: [],
     reservations: new Map(),
     settled: new Set(),
+    dispatchStarted: new Set(),
     version: 1,
   };
   if (snapshot) restore(snapshot);
@@ -99,6 +127,16 @@ export function createUsageLedger({
     state.requests += 1;
     state.attempts.push({ requestId, phase: 'reserved', at: new Date(now()).toISOString(), outcome: 'pending' });
     return { ...reservation, replay: false };
+  }
+
+  /** 标记已真实派发 Provider 之前的状态；必须先持久化。 */
+  function markDispatchStarted(requestId) {
+    const reservation = state.reservations.get(requestId);
+    if (!reservation) throw new ModelError('没有对应的预算预留', { code: MODEL_ERROR.REQUEST_INVALID, details: { requestId } });
+    state.dispatchStarted.add(requestId);
+    const attempt = state.attempts.find((a) => a.requestId === requestId && a.outcome === 'pending');
+    if (attempt) { attempt.phase = 'dispatch_started'; attempt.dispatchStartedAt = new Date(now()).toISOString(); }
+    return true;
   }
 
   /** 成功响应结算（幂等）。usage 必须已通过 validateProviderUsage。 */
@@ -173,7 +211,7 @@ export function createUsageLedger({
       requests: state.requests, inputTokens: state.inputTokens, outputTokens: state.outputTokens,
       totalTokens: state.totalTokens, unknownRequests: state.unknownRequests,
       attempts: state.attempts.slice(), reservations: [...state.reservations.values()],
-      settled: [...state.settled],
+      settled: [...state.settled], dispatchStarted: [...state.dispatchStarted],
     };
   }
 
@@ -189,8 +227,9 @@ export function createUsageLedger({
     state.attempts = Array.isArray(snap.attempts) ? snap.attempts.slice() : [];
     state.reservations = new Map((snap.reservations ?? []).map((r) => [r.requestId, r]));
     state.settled = new Set(snap.settled ?? []);
+    state.dispatchStarted = new Set(snap.dispatchStarted ?? []);
     return true;
   }
 
-  return Object.freeze({ reserve, settle, fail, status, snapshot: snapshotState, restore, deadlineRemaining, estimateTokensConservative });
+  return Object.freeze({ reserve, markDispatchStarted, settle, fail, status, snapshot: snapshotState, restore, deadlineRemaining, estimateTokensConservative });
 }

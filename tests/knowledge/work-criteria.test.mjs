@@ -74,3 +74,22 @@ test('WC4：人工复核确认后 complete；未确认不能完成', (t) => {
   assert.throws(() => service.complete({ workId: work.workId }), /Acceptance Criteria/);
   assert.equal(service.complete({ workId: work.workId, reviewConfirmed: true }).status, WORK_STATUS.COMPLETED);
 });
+
+test('WC5：WorkLinkAdded 事件的 linkId 与 Store 关系记录一致', (t) => {
+  const { store, service, runs } = setup(t);
+  const work = makeReady(service);
+  service.linkRun({ workId: work.workId, runId: 'run-1' });
+  runs.set('run-1', { status: 'completed' });
+  service.linkArtifact({ workId: work.workId, artifactId: 'art-1' });
+  const links = service.getLinks(work.workId);
+  const events = store.listEvents().filter((e) => e.eventType === 'WorkLinkAdded');
+  assert.equal(events.length, 2);
+  for (const e of events) {
+    const link = links.find((l) => l.linkType === e.payload.linkType && l.refId === e.payload.refId);
+    assert.ok(link, '关系记录必须存在');
+    assert.equal(e.payload.linkId, link.linkId);
+  }
+  // 重复 link 不生成第二条事件
+  service.linkRun({ workId: work.workId, runId: 'run-1' });
+  assert.equal(store.listEvents().filter((e) => e.eventType === 'WorkLinkAdded').length, 2);
+});

@@ -29,10 +29,19 @@ export const EXECUTION_BUILD_FILES = Object.freeze([
   'src/runtime/execution/run-execution-control.mjs',
   'src/runtime/runtime-service.mjs',
   'src/runtime/artifact-store.mjs',
+  'src/runtime/sandbox/sandbox-contract.mjs',
+  'src/runtime/sandbox/sandbox-policy.mjs',
+  'src/runtime/runtime-policy-gate.mjs',
   'src/gateway/tool-gateway.mjs',
+  'src/gateway/tool-registry.mjs',
   'src/gateway/knowledge-tools.mjs',
   'src/authorization/action-catalog.mjs',
+  'src/authorization/policy-evaluator.mjs',
+  'src/authorization/knowledge-policy-gate.mjs',
   'src/knowledge/work/work-service.mjs',
+  'src/knowledge/work/work-store.mjs',
+  'src/runtime/model/usage-ledger-store.mjs',
+  'src/runtime/adapters/controlled-worker/engine-bundle.mjs',
 ]);
 
 function sha256File(file) {

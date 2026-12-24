@@ -54,6 +54,7 @@ export function spawnBridgeWorker({
   onModelRequest = null,
   existingChild = null,
   onProtocolViolation = null,
+  expectedRunId = null,
 } = {}) {
   const command = spawnCommand ?? process.execPath;
   const args = spawnArgs ?? [workerPath];
@@ -118,7 +119,10 @@ export function spawnBridgeWorker({
         code: RUNTIME_ERROR.OUTCOME_UNKNOWN, details: { type },
       }));
       if (signal) {
-        if (signal.aborted) { rejectWaiter(type, id, new RuntimeError(`等待 ${type} 已取消`, { code: RUNTIME_ERROR.OUTCOME_UNKNOWN })); return; }
+        if (signal.aborted) {
+          reject(new RuntimeError(`等待 ${type} 已取消`, { code: RUNTIME_ERROR.OUTCOME_UNKNOWN, details: { type } }));
+          return;
+        }
         signal.addEventListener('abort', entry.onAbort, { once: true });
       }
       const map = waiters.get(type) ?? new Map();
@@ -161,6 +165,11 @@ export function spawnBridgeWorker({
       if (!msg || typeof msg !== 'object' || typeof msg.messageId !== 'string' || typeof msg.type !== 'string') {
         state.protocolViolations.push({ code: 'PROTOCOL_INVALID_MESSAGE' });
         if (typeof onProtocolViolation === 'function') onProtocolViolation({ code: 'PROTOCOL_INVALID_MESSAGE' });
+        return;
+      }
+      if (expectedRunId && msg.runId && msg.runId !== expectedRunId) {
+        state.protocolViolations.push({ code: 'RUN_ID_MISMATCH', expected: expectedRunId, actual: msg.runId });
+        if (typeof onProtocolViolation === 'function') onProtocolViolation({ code: 'RUN_ID_MISMATCH', expected: expectedRunId, actual: msg.runId });
         return;
       }
       // 重复 messageId 不重复处理
@@ -280,18 +289,21 @@ export function spawnBridgeWorker({
         }
         case 'bridge.error':
           state.protocolViolations.push(msg.payload ?? {});
+          if (typeof onProtocolViolation === 'function') onProtocolViolation({ code: 'BRIDGE_ERROR', ...(msg.payload ?? {}) });
           break;
         default:
           state.protocolViolations.push({ type: msg.type, reason: 'unexpected' });
+          if (typeof onProtocolViolation === 'function') onProtocolViolation({ code: 'UNKNOWN_MESSAGE_TYPE', type: msg.type });
           break;
       }
     },
     onError: (error) => {
-      // stdout 出现非协议内容：记为违规，但不静默吞掉
-      state.protocolViolations.push({
+      const violation = {
         code: error?.code ?? BRIDGE_ERROR.MALFORMED,
         message: String(error?.message ?? error).slice(0, 200),
-      });
+      };
+      state.protocolViolations.push(violation);
+      if (typeof onProtocolViolation === 'function') onProtocolViolation(violation);
     },
   });
 
@@ -335,6 +347,11 @@ export function spawnBridgeWorker({
   /** 等待 Run 终态（completed/failed/cancelled 任一）。 */
   async function waitForTerminal(timeoutMs, { signal = null } = {}) {
     const controllers = [];
+    const onOuterAbort = () => { for (const c of controllers) c.abort(signal?.reason ?? new Error('RUN_CANCELLED')); };
+    if (signal) {
+      if (signal.aborted) throw new RuntimeError('等待终态已取消', { code: RUNTIME_ERROR.OUTCOME_UNKNOWN });
+      signal.addEventListener('abort', onOuterAbort, { once: true });
+    }
     const make = (type) => {
       const local = new AbortController();
       controllers.push(local);
@@ -345,6 +362,7 @@ export function spawnBridgeWorker({
         make('run.completed'), make('run.failed'), make('run.cancelled'), make('exit'),
       ]);
     } finally {
+      if (signal) signal.removeEventListener?.('abort', onOuterAbort);
       for (const c of controllers) c.abort(new Error('terminal already settled'));
     }
   }

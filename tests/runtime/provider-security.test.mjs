@@ -52,3 +52,14 @@ test('PS6：AbortSignal 真正终止本地 HTTP 请求', async (t) => {
   setTimeout(() => controller.abort(), 200);
   await assert.rejects(() => provider.generate({ messages: [{ role: 'user', content: 'x' }], signal: controller.signal }), /取消|aborted/i);
 });
+
+test('PS7：文档/TEST-NET/共享/保留地址与 IPv6 文档/转换地址拒绝', () => {
+  for (const ip of ['192.0.0.1', '192.88.99.1', '198.51.100.1', '203.0.113.1', '240.0.0.1', '2001:db8::1', '2002::1', '64:ff9b::1', '::ffff:10.0.0.1']) {
+    assert.equal(isPrivateOrReservedAddress(ip), true, ip);
+  }
+});
+
+test('PS8：生产端口限制只允许 443（除非 allowlist 显式配置）', () => {
+  assert.throws(() => validateEndpoint('https://api.example.com:8443/', { allowedHosts: ['api.example.com'] }), /端口/);
+  assert.ok(validateEndpoint('https://api.example.com:8443/', { allowedHosts: ['api.example.com'], allowedPorts: [8443] }));
+});

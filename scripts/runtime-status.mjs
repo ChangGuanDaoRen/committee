@@ -16,6 +16,8 @@ if (integration.doc) {
   console.log(`  AppContainer Token       ${integration.doc.tokenVerified ? 'verified' : 'not verified'}`);
   console.log(`  Job Object               ${integration.doc.jobVerified ? 'verified' : 'not verified'}`);
   console.log(`  Network                  ${integration.doc.networkMode}`);
+  console.log(`  Worker Token 独立验证     ${integration.doc.workerTokenVerified === true ? 'verified' : 'NOT VERIFIED（launcher-reported only）'}`);
+  console.log(`  Job 归属独立验证          ${integration.doc.jobMembershipVerified === true ? 'verified' : 'NOT VERIFIED（launcher-reported only）'}`);
 }
 console.log(`  Agent Engine             ${engine.engineId} ${engine.engineVersion}（${engine.engineKind}）`);
 console.log(`  真实 my-agent Engine     ${engine.realMyAgentEngineIntegrated ? 'integrated' : 'NOT_INTEGRATED（not_verified）'}`);

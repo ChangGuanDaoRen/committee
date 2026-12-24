@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createUsageLedger, estimateTokensConservative } from '../../src/runtime/model/usage-ledger.mjs';
 
-const budget = { maxModelRequests: 2, maxInputTokens: 100, maxOutputTokens: 100, maxTotalTokens: 200, maxWallClockMs: 60000, maxOutputBytes: 1000, maxArtifactBytes: 1000, maxToolInvocations: 2 };
+const budget = { maxModelRequests: 2, maxInputTokens: 100, maxOutputTokens: 100, maxTotalTokens: 200, maxWallClockMs: 60000, maxOutputBytes: 1000, maxArtifactBytes: 1000, maxToolInvocations: 2, maxConcurrentRuns: 1 };
 
 test('UL1：并发竞争最后一个请求预算只允许一个预留', () => {
   const ledger = createUsageLedger({ budget: { ...budget, maxModelRequests: 1 }, startedAt: 0, now: () => 1 });
@@ -16,7 +16,7 @@ test('UL1：并发竞争最后一个请求预算只允许一个预留', () => {
 });
 
 test('UL2：Token 预留并发不能穿透总预算', () => {
-  const ledger = createUsageLedger({ budget: { ...budget, maxModelRequests: 10, maxTotalTokens: 10 }, startedAt: 0, now: () => 1 });
+  const ledger = createUsageLedger({ budget: { ...budget, maxModelRequests: 10, maxInputTokens: 4, maxOutputTokens: 4, maxTotalTokens: 8 }, startedAt: 0, now: () => 1 });
   let ok = 0;
   for (let i = 0; i < 5; i += 1) {
     try { ledger.reserve({ requestId: `t${i}`, inputTokens: 4, maxOutputTokens: 4 }); ok += 1; } catch { /* expected */ }

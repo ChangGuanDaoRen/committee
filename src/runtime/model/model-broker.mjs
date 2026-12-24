@@ -69,7 +69,11 @@ export function createModelBroker({
     if (existing) return existing;
     const budget = Object.freeze({ ...DEFAULT_RUN_BUDGET, ...defaultBudget, ...(override ?? {}) });
     const createdAt = Number.isFinite(Date.parse(run?.createdAt ?? '')) ? Date.parse(run.createdAt) : now();
-    const persisted = typeof loadLedger === 'function' ? loadLedger(runId) : null;
+    const loaded = typeof loadLedger === 'function' ? loadLedger(runId) : null;
+    const persisted = loaded?.status ? loaded.snapshot : loaded;
+    if (loaded?.status === 'corrupt' || loaded?.status === 'read_failed') {
+      throw new ModelError('Model Usage Ledger 不可用', { code: 'LEDGER_CORRUPT', details: { runId } });
+    }
     const ledger = createUsageLedger({
       budget,
       startedAt: createdAt,
@@ -77,13 +81,25 @@ export function createModelBroker({
       now,
       snapshot: persisted,
     });
+    // 重启恢复：已 dispatch_started 但未结算的请求必须保守转 UNKNOWN，禁止自动重发
+    if (persisted?.reservations?.length) {
+      const started = new Set(persisted.dispatchStarted ?? []);
+      for (const r of persisted.reservations) {
+        if (started.has(r.requestId)) {
+          try { ledger.fail(r.requestId, { unknown: true, reason: 'restart_pending_dispatch' }); } catch { /* already settled */ }
+        }
+      }
+    }
     ledgers.set(runId, ledger);
     return ledger;
   }
 
   function persist(runId, ledger) {
-    if (typeof saveLedger === 'function') {
-      try { saveLedger(runId, ledger.snapshot()); } catch { /* 持久化失败不伪造成功；调用方可从状态看到 */ }
+    if (typeof saveLedger !== 'function') return;
+    try { saveLedger(runId, ledger.snapshot()); } catch (error) {
+      throw new ModelError('Model Usage Ledger 持久化失败', {
+        code: 'LEDGER_PERSIST_FAILED', details: { runId, cause: String(error?.message ?? error).slice(0, 200) },
+      });
     }
   }
 
@@ -131,7 +147,7 @@ export function createModelBroker({
     return { providerId, messages: payload.messages, maxOutputTokens, model: payload.model ?? null };
   }
 
-  async function handleRequest({ runId, payload, budget, signal = null } = {}) {
+  async function executeRequest({ runId, payload, budget, signal = null } = {}) {
     const run = getRun(runId);
     if (!run) return { ok: false, errorCode: MODEL_ERROR.RUN_NOT_ACTIVE, message: `Run 不存在：${runId}` };
     if (!['requested', 'queued', 'dispatching', 'accepted', 'running', 'waiting'].includes(run.status)) {
@@ -142,7 +158,10 @@ export function createModelBroker({
       return { ok: false, errorCode: error.code ?? MODEL_ERROR.REQUEST_INVALID, message: error.message };
     }
 
-    const ledger = ledgerOf(runId, budget, run);
+    let ledger;
+    try { ledger = ledgerOf(runId, budget, run); } catch (error) {
+      return { ok: false, errorCode: error.code ?? 'LEDGER_UNAVAILABLE', message: String(error?.message ?? error) };
+    }
     const requestId = typeof payload?.requestId === 'string' && payload.requestId
       ? payload.requestId : `mreq-${now()}-${Math.random().toString(16).slice(2, 10)}`;
     const inputTokens = request.messages.reduce((sum, m) => sum + estimateTokensConservative(m.content), 0);
@@ -153,7 +172,17 @@ export function createModelBroker({
       return { ok: false, errorCode: error.code ?? MODEL_ERROR.BUDGET_EXCEEDED, message: error.message,
         budget: ledger.status() };
     }
-    persist(runId, ledger);
+    try { persist(runId, ledger); } catch (error) {
+      try { ledger.fail(requestId, { unknown: false, reason: 'ledger_persist_failed' }); } catch { /* ignore */ }
+      return { ok: false, errorCode: error.code ?? 'LEDGER_PERSIST_FAILED', message: error.message, budget: ledger.status() };
+    }
+    try {
+      ledger.markDispatchStarted(requestId);
+      persist(runId, ledger);
+    } catch (error) {
+      try { ledger.fail(requestId, { unknown: false, reason: 'dispatch_persist_failed' }); } catch { /* ignore */ }
+      return { ok: false, errorCode: error.code ?? 'LEDGER_PERSIST_FAILED', message: error.message, budget: ledger.status() };
+    }
 
     let providerRecord;
     try { providerRecord = registry.resolve(request.providerId); } catch (error) {
@@ -221,7 +250,10 @@ export function createModelBroker({
     const fallback = { inputTokens, outputTokens: estimateTokensConservative(text) };
     const usage = reported ?? { ...fallback, totalTokens: fallback.inputTokens + fallback.outputTokens };
     ledger.settle(requestId, usage);
-    persist(runId, ledger);
+    try { persist(runId, ledger); } catch (error) {
+      return { ok: false, errorCode: 'LEDGER_SETTLE_FAILED', message: error.message,
+        outcomeUnknown: true, response: null, budget: ledger.status() };
+    }
     return {
       ok: true,
       response: {
@@ -238,11 +270,36 @@ export function createModelBroker({
     };
   }
 
+  const inFlight = new Map();
+  const completed = new Map();
+
+  async function handleRequest(args = {}) {
+    const supplied = args?.payload?.requestId;
+    const key = supplied ? `${args.runId}::${supplied}` : null;
+    if (key) {
+      if (inFlight.has(key)) return inFlight.get(key);
+      if (completed.has(key)) return completed.get(key);
+    }
+    const promise = executeRequest(args);
+    if (!key) return promise;
+    inFlight.set(key, promise);
+    try {
+      const result = await promise;
+      completed.set(key, result);
+      return result;
+    } finally {
+      inFlight.delete(key);
+    }
+  }
+
   function getBudgetStatus(runId) {
     return ledgers.get(runId)?.status() ?? null;
   }
   function getUsageLedger(runId) { return ledgers.get(runId) ?? null; }
-  function releaseRun(runId) { ledgers.delete(runId); }
+  function releaseRun(runId) {
+    ledgers.delete(runId);
+    for (const key of [...completed.keys()]) if (key.startsWith(`${runId}::`)) completed.delete(key);
+  }
   function snapshotLedger(runId) { return ledgers.get(runId)?.snapshot() ?? null; }
 
   return Object.freeze({ handleRequest, getBudgetStatus, getUsageLedger, releaseRun, snapshotLedger, DEFAULT_RUN_BUDGET });

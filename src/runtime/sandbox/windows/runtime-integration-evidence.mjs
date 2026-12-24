@@ -74,6 +74,13 @@ export function recordRuntimeIntegration({
     workspaceIdentity: workspace ? crypto.createHash('sha256').update(String(workspace)).digest('hex') : null,
     workspacePresent: Boolean(workspace),
     tokenVerified, jobVerified,
+    launcherTokenReported: tokenVerified === true,
+    launcherJobReported: jobVerified === true,
+    // Parent 尚未通过独立 Native Helper 查询 Worker Token/SID 与精确 Job 归属
+    workerTokenVerified: false,
+    jobMembershipVerified: false,
+    independentVerification: false,
+    verificationLevel: 'launcher-reported',
     engineId: 'controlled-worker', engineVersion: '1.1.0',
     engineHash: build.files['src/runtime/adapters/controlled-worker/worker-entry.mjs'] ?? null,
     modelBrokerHash: build.files['src/runtime/model/model-broker.mjs'] ?? null,

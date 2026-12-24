@@ -446,27 +446,61 @@ export function createWindowsAppContainerSandboxProvider({
         exitCode: s.process?.exitCode ?? null,
         launcherProof: s.launcherProof,
         workspacePresent: fs.existsSync(s.workspace),
+        proofPresent: Boolean(s.proofPath && fs.existsSync(s.proofPath)),
+        terminationUnknown: s.terminationUnknown === true,
+        processTerminated: s.processExited === true,
+        workerPid: s.workerPid ?? null,
+        launcherPid: s.launcherPid ?? null,
       };
     },
 
+    /** 阶段 A：只停止进程并验证退出，保留 Workspace/Proof/所有权记录。 */
+    async stopSandbox({ sandboxId, timeoutMs = 10000 } = {}) {
+      const s = sandboxes.get(sandboxId);
+      if (!s) throw sandboxError(SANDBOX_ERROR.SANDBOX_NOT_FOUND, `Sandbox 不存在：${sandboxId}`);
+      s.status = 'stopping';
+      const term = await this.terminateSandbox({ sandboxId, timeoutMs });
+      if (term.processTerminated && term.pidGone && !term.terminationUnknown) {
+        s.status = 'stopped';
+      } else {
+        s.status = 'termination_unknown';
+        s.terminationUnknown = true;
+      }
+      return { sandboxId, ...term, ownershipRetained: s.status !== 'stopped', workspace: s.workspace };
+    },
+
+    /** 阶段 B：只有进程终止已确认才删除 Workspace/Proof 并释放所有权。 */
     async destroySandbox({ sandboxId, retainDiagnostics = false } = {}) {
       const s = sandboxes.get(sandboxId);
       if (!s) return { destroyed: false, reason: 'not found', processTerminated: null, workspaceRemoved: false };
-      const term = await this.terminateSandbox({ sandboxId });
+      const stop = await this.stopSandbox({ sandboxId });
+      if (!stop.processTerminated || !stop.pidGone || stop.terminationUnknown) {
+        s.status = 'termination_unknown';
+        s.terminationUnknown = true;
+        return {
+          destroyed: false, workspaceRemoved: false, retained: true, ownershipRetained: true,
+          processTerminated: stop.processTerminated, pidGone: stop.pidGone,
+          terminationUnknown: true, reason: 'process termination unverified; ownership retained',
+        };
+      }
       let workspaceRemoved = false;
-      if (!retainDiagnostics && term.processTerminated && term.pidGone) {
+      if (!retainDiagnostics) {
         for (let i = 0; i < 50; i += 1) {
           try { fs.rmSync(s.workspace, { recursive: true, force: true }); workspaceRemoved = true; break; }
           catch { const until = Date.now() + 100; while (Date.now() < until) { /* wait */ } }
         }
       }
+      if (!workspaceRemoved && !retainDiagnostics) {
+        s.status = 'cleanup_pending';
+        return { destroyed: false, workspaceRemoved: false, retained: true, ownershipRetained: true,
+          processTerminated: true, pidGone: true, terminationUnknown: false, reason: 'workspace delete failed' };
+      }
       try { if (s.proofPath) fs.rmSync(s.proofPath, { force: true }); } catch { /* ignore */ }
       s.status = 'destroyed';
       sandboxes.delete(sandboxId);
       return {
-        destroyed: true, workspaceRemoved, retained: retainDiagnostics,
-        processTerminated: term.processTerminated, pidGone: term.pidGone,
-        terminationUnknown: term.terminationUnknown || (term.processTerminated && term.pidGone ? false : true),
+        destroyed: true, workspaceRemoved, retained: retainDiagnostics, ownershipRetained: false,
+        processTerminated: true, pidGone: true, terminationUnknown: false,
       };
     },
 
@@ -494,10 +528,12 @@ export function createWindowsAppContainerSandboxProvider({
     },
 
     async close() {
-      for (const s of sandboxes.values()) {
-        try { await this.terminateSandbox({ sandboxId: s.sandboxId, timeoutMs: 5000 }); } catch { /* ignore */ }
+      for (const s of [...sandboxes.values()]) {
+        try {
+          const r = await this.stopSandbox({ sandboxId: s.sandboxId, timeoutMs: 5000 });
+          if (r.processTerminated && r.pidGone && !r.terminationUnknown) sandboxes.delete(s.sandboxId);
+        } catch { /* 保留所有权记录 */ }
       }
-      sandboxes.clear();
     },
 
     __sandboxesForTests() { return sandboxes; },

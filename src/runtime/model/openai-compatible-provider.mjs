@@ -35,6 +35,13 @@ export function isPrivateOrReservedAddress(ip) {
     if (lower.startsWith('fe8') || lower.startsWith('fe9') || lower.startsWith('fea') || lower.startsWith('feb')) return true;
     if (lower.startsWith('fc') || lower.startsWith('fd')) return true;
     if (lower.startsWith('ff')) return true;
+    if (lower.startsWith('2001:db8')) return true;
+    if (lower.startsWith('2001:10') || lower.startsWith('2001:2')) return true;
+    if (lower.startsWith('100:')) return true;
+    if (lower.startsWith('2002:')) return true;
+    if (lower.startsWith('3fff:')) return true;
+    if (lower.startsWith('5f00:')) return true;
+    if (lower.startsWith('64:ff9b')) return true;
     if (lower.startsWith('::ffff:')) return isPrivateOrReservedAddress(lower.slice('::ffff:'.length));
     return false;
   }
@@ -47,7 +54,11 @@ export function isPrivateOrReservedAddress(ip) {
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
   if (a === 198 && (b === 18 || b === 19)) return true;
-  if (a >= 224) return true;
+  if (a === 192 && b === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 88) return true; // 192.88.99.0/24
+  if (a === 198 && b === 51) return true; // 198.51.100.0/24
+  if (a === 203 && b === 0) return true; // 203.0.113.0/24
+  if (a >= 224) return true; // multicast + reserved + broadcast
   return false;
 }
 
@@ -56,7 +67,7 @@ function isLoopbackHost(host) {
 }
 
 /** 基础 URL 校验（同步；不做 DNS）。 */
-export function validateEndpoint(rawUrl, { testOnly = false, allowedHosts = null } = {}) {
+export function validateEndpoint(rawUrl, { testOnly = false, allowedHosts = null, allowedPorts = [443] } = {}) {
   let url;
   try { url = new URL(rawUrl); } catch {
     throw new ModelError(`Provider 端点非法：${String(rawUrl).slice(0, 80)}`, { code: MODEL_ERROR.ENDPOINT_FORBIDDEN });
@@ -68,6 +79,10 @@ export function validateEndpoint(rawUrl, { testOnly = false, allowedHosts = null
     throw new ModelError('Provider 端点 path 只能是 / 或 /v1（最终路径由 Provider 固定）', { code: MODEL_ERROR.ENDPOINT_FORBIDDEN });
   }
   if (url.protocol === 'https:') {
+    const port = url.port ? Number(url.port) : 443;
+    if (!testOnly && !(Array.isArray(allowedPorts) && allowedPorts.includes(port))) {
+      throw new ModelError(`Provider 端口不在 allowlist：${port}`, { code: MODEL_ERROR.ENDPOINT_FORBIDDEN });
+    }
     if (!testOnly) {
       if (!Array.isArray(allowedHosts) || allowedHosts.length === 0) {
         throw new ModelError('生产 Provider 必须配置宿主 allowedHosts', { code: MODEL_ERROR.ENDPOINT_FORBIDDEN });
@@ -118,6 +133,7 @@ export function createOpenAiCompatibleProvider({
   apiKey = null,
   credentialProvider = null,
   allowedHosts = null,
+  allowedPorts = [443],
   testOnly = false,
   timeoutMs = 30000,
   now = () => Date.now(),
@@ -127,7 +143,7 @@ export function createOpenAiCompatibleProvider({
   if (requestOverride && !testOnly) {
     throw new ModelError('requestOverride 只允许在 test_only Provider 中使用', { code: MODEL_ERROR.ENDPOINT_FORBIDDEN });
   }
-  const url = validateEndpoint(baseUrl, { testOnly, allowedHosts });
+  const url = validateEndpoint(baseUrl, { testOnly, allowedHosts, allowedPorts });
   const endpoint = new URL('/v1/chat/completions', url.origin);
   let closed = false;
   let pinned = null;

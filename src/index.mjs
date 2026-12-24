@@ -10,6 +10,7 @@
 // 仍可以 import 内部模块直接绕过本层。本层防的是「通过公开 API 误用」，
 // 真正的进程内/跨进程隔离需要后续 Runtime / Server / OS 安全边界。
 
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { openOrgStore, inspectOrgStore } from './persistence/org-store.mjs';
 import { createOrganizationService } from './domain/organization-service.mjs';
@@ -341,6 +342,7 @@ export function openCommittee({
         apiKey: cfg.apiKey ?? null,
         credentialProvider: cfg.credentialProvider ?? null,
         allowedHosts: cfg.allowedHosts ?? null,
+        allowedPorts: cfg.allowedPorts ?? [443],
         testOnly: cfg.testOnly === true,
         requestOverride: cfg.requestOverride ?? null,
       }), { testOnly: cfg.testOnly === true });
@@ -720,6 +722,18 @@ export function openCommittee({
   const workService = createWorkService({
     store: workStore,
     getRunStatus: (runId) => runStore.getRun(runId),
+    artifactVerifier: ({ artifactId }) => {
+      const meta = runStore.getArtifact(artifactId);
+      if (!meta) return false;
+      const file = path.join(artifactDir, meta.storageRef ?? `${artifactId}.bin`);
+      if (!fs.existsSync(file)) return false;
+      const buf = fs.readFileSync(file);
+      const hash = crypto.createHash('sha256').update(buf).digest('hex');
+      return hash === meta.sha256 && buf.length === meta.size;
+    },
+    toolInvocationLookup: ({ runId }) => {
+      try { return journal.listInvocations({ runId, limit: 1000 }); } catch { return []; }
+    },
     now,
   });
   runtime.setWorkPackageService(workService);
@@ -1321,7 +1335,7 @@ export function openCommittee({
       rootEnrolled,
       governanceActivated: activeRules > 0,
       importsLocked: true,
-      externalRuntimeVerified: runtimeIntegration.status === 'valid',
+      externalRuntimeVerified: runtimeIntegration.status === 'valid' && runtimeIntegration.doc?.workerTokenVerified === true && runtimeIntegration.doc?.jobMembershipVerified === true,
       sqliteEncrypted: false,
       agentEngineReadiness: 'not_verified',
       agentEngineDetail: 'POC-12.1 Controlled Worker 多轮 Fixture；真实 my-agent Agent Loop 未接入（旧项目只读）',

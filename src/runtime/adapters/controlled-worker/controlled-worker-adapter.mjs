@@ -73,6 +73,15 @@ export function createControlledWorkerAdapter({
     return { ...rawArgs, committeeId: record.invocationContext?.committeeId ?? null };
   }
 
+  function handleProtocolViolation(record, violation) {
+    if (!record || TERMINAL.has(record.status)) return;
+    recordEvent(record, 'protocol_violation', violation);
+    record.status = 'outcome_unknown';
+    record.control.requestCancel('protocol_violation');
+    recordEvent(record, 'outcome_unknown', { errorCode: 'BRIDGE_PROTOCOL_VIOLATION', ...violation }, 'outcome_unknown');
+    try { record.bridge?.kill(); } catch { /* ignore */ }
+  }
+
   function handleWorkerEvent(record, msg) {
     if (msg.type === 'run.completed') {
       record.status = 'completed';
@@ -110,11 +119,13 @@ export function createControlledWorkerAdapter({
       recordEvent(record, 'tool_budget_exceeded', { maxToolInvocations, attempt: record.toolAttempts });
       return { ok: false, error: `工具调用次数超过预算 ${maxToolInvocations}`, reasonCodes: ['TOOL_BUDGET_EXCEEDED'] };
     }
-    const untrack = record.control.trackTool(requestId);
+    let untrack;
     try {
+      untrack = record.control.beginToolRequest(requestId, { cancellable: payload.cancellable !== false });
       const args = trustedToolArgs(record, payload.args);
       const result = await onToolRequest({
         runId: record.runId, toolId: payload.toolId, args,
+        signal: untrack.signal,
         resource: record.invocationContext?.committeeId
           ? { type: 'committee', id: record.invocationContext.committeeId } : null,
       });
@@ -122,7 +133,7 @@ export function createControlledWorkerAdapter({
       untrack(result?.ok === true ? 'completed' : 'denied');
       return result;
     } catch (error) {
-      untrack('unknown');
+      untrack?.('unknown');
       recordEvent(record, 'tool_error', { toolId: payload.toolId, error: String(error?.message ?? error).slice(0, 200) });
       return { ok: false, error: String(error?.message ?? error).slice(0, 300), reasonCodes: [error?.code ?? 'PROXY_FAILED'] };
     }
@@ -217,9 +228,8 @@ export function createControlledWorkerAdapter({
             onEvent: (msg) => handleWorkerEvent(record, msg),
             onToolRequest: (msg) => handleToolRequest(record, msg),
             onModelRequest: (msg) => handleModelRequest(record, msg),
-            onProtocolViolation: (violation) => {
-              recordEvent(record, 'progress', { stage: 'protocol_violation', ...violation });
-            },
+            expectedRunId: runId,
+            onProtocolViolation: (violation) => handleProtocolViolation(record, violation),
           });
         } else {
           const spec = sandboxProvider.buildLaunchSpec({ sandboxId });
@@ -230,9 +240,8 @@ export function createControlledWorkerAdapter({
             onEvent: (msg) => handleWorkerEvent(record, msg),
             onToolRequest: (msg) => handleToolRequest(record, msg),
             onModelRequest: (msg) => handleModelRequest(record, msg),
-            onProtocolViolation: (violation) => {
-              recordEvent(record, 'progress', { stage: 'protocol_violation', ...violation });
-            },
+            expectedRunId: runId,
+            onProtocolViolation: (violation) => handleProtocolViolation(record, violation),
           });
         }
       } catch (error) {
@@ -251,7 +260,8 @@ export function createControlledWorkerAdapter({
       } catch (error) {
         record.status = 'failed';
         recordEvent(record, 'failed', { errorCode: 'BRIDGE_HANDSHAKE_FAILED' }, 'failed');
-        await this.terminate(record, { retainDiagnostics: true });
+        await this.stop(record);
+        await this.finalize(record, { retainDiagnostics: true });
         throw new RuntimeError(`Worker 握手失败：${error?.message ?? error}`, {
           code: RUNTIME_ERROR.BRIDGE_TIMEOUT, details: { runId }, cause: error,
         });
@@ -262,7 +272,8 @@ export function createControlledWorkerAdapter({
         launcherProof = await sandboxProvider.verifyStartRecord({ sandboxId, timeoutMs: 15000 });
       } catch (error) {
         record.status = 'failed';
-        await this.terminate(record, { retainDiagnostics: true });
+        await this.stop(record);
+        await this.finalize(record, { retainDiagnostics: true });
         throw new RuntimeError(`Launcher 启动验证失败：${error?.message ?? error}`, {
           code: RUNTIME_ERROR.SANDBOX_UNAVAILABLE, details: { runId }, cause: error,
         });
@@ -287,7 +298,8 @@ export function createControlledWorkerAdapter({
       } catch (error) {
         record.status = 'outcome_unknown';
         recordEvent(record, 'outcome_unknown', { errorCode: 'BRIDGE_START_UNCERTAIN' }, 'outcome_unknown');
-        await this.terminate(record);
+        await this.stop(record);
+        await this.finalize(record, { retainDiagnostics: true });
         throw new RuntimeError('Worker 启动结果未知（不自动重试）', {
           code: RUNTIME_ERROR.OUTCOME_UNKNOWN, details: { runId }, cause: error,
         });
@@ -310,10 +322,21 @@ export function createControlledWorkerAdapter({
         recordEvent(record, 'outcome_unknown', { errorCode: 'WORKER_EXITED_WITHOUT_TERMINAL' }, 'outcome_unknown');
       }
 
-      // Worker 可能仍存活：先停止 Bridge，再收集 Artifact，最后销毁 Workspace。
-      // 顺序必须是「进程退出 → 文件句柄释放 → Parent 读取并重算 Hash → 删除」。
-      try { await record.bridge?.shutdown(5000); } catch { /* ignore */ }
-      if (record.status === 'completed') {
+      // 阶段 A：停止并验证进程树；阶段 B：仅确认退出后收集 Artifact，最后销毁 Workspace。
+      const stop = await this.stop(record);
+      record.termination = stop;
+      control.termination = stop;
+      if (record.status === 'cancelled') {
+        const term = await this.finalize(record, { retainDiagnostics: false });
+        record.cleanup = { ...stop, ...term };
+        control.cleanup = record.cleanup;
+        return { accepted: true, runId, externalRunId, status: record.status, launcherProof, termination: record.cleanup };
+      }
+      if (!stop.processTerminated || !stop.pidGone || stop.terminationUnknown) {
+        record.status = 'outcome_unknown';
+        control.state = 'termination_unknown';
+        recordEvent(record, 'outcome_unknown', { errorCode: 'PROCESS_TERMINATION_UNKNOWN', ...stop }, 'outcome_unknown');
+      } else if (record.status === 'completed') {
         try {
           record.artifacts = collectWorkspaceArtifacts(prepared.workspace, record.artifacts, {
             maxArtifactBytes: record.budget?.maxArtifactBytes,
@@ -324,67 +347,99 @@ export function createControlledWorkerAdapter({
           recordEvent(record, 'artifact_error', { error: String(error?.message ?? error).slice(0, 200) });
         }
       }
-      const term = await this.terminate(record, { retainDiagnostics: record.status === 'outcome_unknown' });
-      record.termination = term;
+      const term = await this.finalize(record, { retainDiagnostics: record.status === 'outcome_unknown' });
+      record.cleanup = { ...stop, ...term };
+      control.cleanup = record.cleanup;
       control.markTerminal(record.status);
-      return { accepted: true, runId, externalRunId, status: record.status, launcherProof, termination: term };
+      return { accepted: true, runId, externalRunId, status: record.status, launcherProof, termination: record.cleanup };
     },
 
-    async terminate(record, { retainDiagnostics = false } = {}) {
+    /** 阶段 A：停止 Bridge + 进程树，保留 Workspace/Proof/所有权。 */
+    async stop(record) {
+      if (record.stopPromise) return record.stopPromise;
+      record.stopPromise = (async () => {
       const control = record.control;
       if (['accepted', 'running', 'waiting', 'cancelling'].includes(record.status)) control.requestCancel('terminate');
       let shutdown = null;
       try { shutdown = await record.bridge?.shutdown(5000); } catch { /* ignore */ }
-      let term = null;
+      if (typeof sandboxProvider.stopSandbox === 'function') {
+        try {
+          const stop = await sandboxProvider.stopSandbox({ sandboxId: record.sandboxId, timeoutMs: 10000 });
+          return { ...stop, shutdown };
+        } catch (error) {
+          return { processTerminated: false, pidGone: false, terminationUnknown: true,
+            shutdown, error: String(error?.message ?? error).slice(0, 200) };
+        }
+      }
+      // Fake Provider 兼容路径：没有进程句柄时由 Bridge shutdown 证明
+      return { processTerminated: true, pidGone: true, terminationUnknown: false, shutdown, fakeProvider: true };
+      })();
+      return record.stopPromise;
+    },
+
+    /** 阶段 B：清理 Workspace/Proof；进程终止未确认时不得销毁所有权。 */
+    async finalize(record, { retainDiagnostics = false } = {}) {
+      if (record.finalizePromise) return record.finalizePromise;
+      record.finalizePromise = (async () => {
       try {
-        term = await sandboxProvider.destroySandbox({ sandboxId: record.sandboxId, retainDiagnostics });
+        return await sandboxProvider.destroySandbox({ sandboxId: record.sandboxId, retainDiagnostics });
       } catch (error) {
-        term = { destroyed: false, processTerminated: false, pidGone: false, terminationUnknown: true,
-          error: String(error?.message ?? error).slice(0, 200) };
+        return { destroyed: false, workspaceRemoved: false, ownershipRetained: true,
+          terminationUnknown: true, error: String(error?.message ?? error).slice(0, 200) };
       }
-      record.cleanup = { ...term, shutdown };
-      control.cleanup = record.cleanup;
-      control.termination = term;
-      if (term?.terminationUnknown) {
-        control.state = 'termination_unknown';
-        recordEvent(record, 'progress', { stage: 'process_termination_unknown', ...term });
-      } else {
-        recordEvent(record, 'progress', { stage: 'workspace_cleaned', removed: term?.workspaceRemoved === true });
-      }
-      return record.cleanup;
+      })();
+      return record.finalizePromise;
     },
 
     async cancelRun({ runId } = {}) {
       const record = runs.get(runId);
       if (!record) throw new RuntimeError(`Run 不存在：${runId}`, { code: RUNTIME_ERROR.RUN_NOT_FOUND });
+      if (record.cancelPromise) return record.cancelPromise;
       if (TERMINAL.has(record.status) && record.status !== 'outcome_unknown') {
         return { cancelled: record.status === 'cancelled', status: record.status, alreadyTerminal: true };
       }
-      record.control.requestCancel('user');
-      record.status = 'cancelling';
-      recordEvent(record, 'progress', { stage: 'cancel_requested' });
-      const cancelledPromise = record.bridge?.waitFor('run.cancelled', 5000).catch(() => null) ?? Promise.resolve(null);
-      try {
-        record.bridge?.send({
-          protocolVersion: 1, messageId: `cancel-${crypto.randomBytes(6).toString('hex')}`,
-          requestId: null, runId, type: 'run.cancel', payload: { reason: 'user' },
-        });
-      } catch { /* bridge may be gone */ }
-      const msg = await cancelledPromise;
-      const confirmed = msg?.payload?.confirmed === true && msg?.payload?.drained === true;
-      const term = await this.terminate(record, { retainDiagnostics: !confirmed });
-      if (!confirmed) {
-        record.status = 'outcome_unknown';
-        recordEvent(record, 'outcome_unknown', {
-          errorCode: 'CANCEL_UNCONFIRMED',
-          unresolvedRequestIds: msg?.payload?.unresolvedRequestIds ?? [],
-        }, 'outcome_unknown');
-        return { cancelled: false, status: 'outcome_unknown', confirmed: false, termination: term };
-      }
-      record.status = 'cancelled';
-      record.control.markTerminal('cancelled');
-      recordEvent(record, 'cancelled', { confirmed: true, drained: true }, 'cancelled');
-      return { cancelled: true, status: 'cancelled', confirmed: true, termination: term };
+      record.cancelPromise = (async () => {
+        const control = record.control;
+        control.requestCancel('user');
+        record.status = 'cancelling';
+        recordEvent(record, 'progress', { stage: 'cancel_requested' });
+        const cancelledPromise = record.bridge?.waitFor('run.cancelled', 5000).catch(() => null) ?? Promise.resolve(null);
+        try {
+          record.bridge?.send({
+            protocolVersion: 1, messageId: `cancel-${crypto.randomBytes(6).toString('hex')}`,
+            requestId: null, runId, type: 'run.cancel', payload: { reason: 'user' },
+          });
+        } catch { /* bridge may be gone */ }
+        const msg = await cancelledPromise;
+        control.markWorkerAcknowledged(msg?.payload ?? {});
+        const hostDrained = await control.drainHostRequests(3000);
+        const nonCancellable = [...control.activeToolRequests.values()].filter((t) => t.cancellable === false);
+        const workerClaim = msg?.payload?.confirmed === true && msg?.payload?.drained === true;
+        control.setCancellationState('process_tree_terminating');
+        const stop = await this.stop(record);
+        if (stop.processTerminated && stop.pidGone && !stop.terminationUnknown) {
+          control.setCancellationState('process_tree_terminated');
+        }
+        const terminationKnown = stop.processTerminated && stop.pidGone && !stop.terminationUnknown;
+        const confirmed = hostDrained && nonCancellable.length === 0 && terminationKnown;
+        const term = await this.finalize(record, { retainDiagnostics: !confirmed });
+        if (!confirmed) {
+          record.status = 'outcome_unknown';
+          control.setCancellationState('cancellation_unknown');
+          recordEvent(record, 'outcome_unknown', {
+            errorCode: 'CANCEL_UNCONFIRMED',
+            workerClaim, hostDrained, nonCancellableRequestIds: nonCancellable.map((t) => t.requestId),
+            terminationKnown, unresolvedRequestIds: msg?.payload?.unresolvedRequestIds ?? [],
+          }, 'outcome_unknown');
+          return { cancelled: false, status: 'outcome_unknown', confirmed: false, workerClaim, hostDrained, nonCancellableRequestIds: nonCancellable.map((t) => t.requestId), terminationKnown, termination: { ...stop, ...term } };
+        }
+        control.setCancellationState('cancellation_confirmed');
+        record.status = 'cancelled';
+        control.markTerminal('cancelled');
+        recordEvent(record, 'cancelled', { parentConfirmed: true, workerClaim, hostDrained, terminationKnown }, 'cancelled');
+        return { cancelled: true, status: 'cancelled', confirmed: true, termination: { ...stop, ...term } };
+      })().finally(() => { record.cancelPromise = null; });
+      return record.cancelPromise;
     },
 
     async getResult(runIdOrObject) {
@@ -427,7 +482,10 @@ export function createControlledWorkerAdapter({
     async close() {
       closed = true;
       for (const record of runs.values()) {
-        try { await this.terminate(record, { retainDiagnostics: record.status === 'outcome_unknown' }); } catch { /* ignore */ }
+        try {
+          const stop = await this.stop(record);
+          if (stop.processTerminated && stop.pidGone && !stop.terminationUnknown) await this.finalize(record);
+        } catch { /* 保留所有权记录 */ }
       }
       runs.clear();
     },

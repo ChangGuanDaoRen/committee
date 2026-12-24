@@ -56,7 +56,7 @@ function normalizeCriteria(input = []) {
  * @param {function} [deps.getRunStatus] (runId) => { status } | null（注入运行时查询）
  * @param {function} [deps.now]
  */
-export function createWorkService({ store, getRunStatus = null, now = () => Date.now() }) {
+export function createWorkService({ store, getRunStatus = null, artifactVerifier = null, toolInvocationLookup = null, sourceVerifier = null, now = () => Date.now() }) {
   function iso() { return new Date(now()).toISOString(); }
 
   function requireWork(workId) {
@@ -236,13 +236,13 @@ export function createWorkService({ store, getRunStatus = null, now = () => Date
     if (!work.contextManifestId) {
       throw workError(WORK_ERROR.MANIFEST_REQUIRED, '关联 Run 前必须有上下文清单', { workId });
     }
-    const linkId = `wlnk-${crypto.randomBytes(6).toString('hex')}`;
     const res = store.addLink({ workId, linkType: 'run', refId: runId });
-    // addLink 自己生成 linkId；事件里用实际 linkId（追加一次事件即可）
-    store.appendEvent({
-      eventType: 'WorkLinkAdded', actorRef, occurredAt: iso(),
-      payload: { linkId, workId, linkType: 'run', refId: runId, meta: {} },
-    });
+    if (res.added) {
+      store.appendEvent({
+        eventType: 'WorkLinkAdded', actorRef, occurredAt: iso(),
+        payload: { linkId: res.linkId, workId, linkType: 'run', refId: runId, meta: {} },
+      });
+    }
     let current = work;
     if (work.status === WORK_STATUS.READY) {
       current = transition(work, WORK_STATUS.RUNNING, { actorRef });
@@ -255,12 +255,13 @@ export function createWorkService({ store, getRunStatus = null, now = () => Date
     if (typeof artifactId !== 'string' || artifactId === '') {
       throw workError(WORK_ERROR.INVALID_INPUT, 'artifactId 必填');
     }
-    const linkId = `wlnk-${crypto.randomBytes(6).toString('hex')}`;
     const res = store.addLink({ workId, linkType: 'artifact', refId: artifactId, meta });
-    store.appendEvent({
-      eventType: 'WorkLinkAdded', actorRef, occurredAt: iso(),
-      payload: { linkId, workId, linkType: 'artifact', refId: artifactId, meta },
-    });
+    if (res.added) {
+      store.appendEvent({
+        eventType: 'WorkLinkAdded', actorRef, occurredAt: iso(),
+        payload: { linkId: res.linkId, workId, linkType: 'artifact', refId: artifactId, meta },
+      });
+    }
     return { added: res.added, artifactId };
   }
 
@@ -269,12 +270,13 @@ export function createWorkService({ store, getRunStatus = null, now = () => Date
     if (typeof proposalId !== 'string' || proposalId === '') {
       throw workError(WORK_ERROR.INVALID_INPUT, 'proposalId 必填');
     }
-    const linkId = `wlnk-${crypto.randomBytes(6).toString('hex')}`;
     const res = store.addLink({ workId, linkType: 'proposal', refId: proposalId, meta });
-    store.appendEvent({
-      eventType: 'WorkLinkAdded', actorRef, occurredAt: iso(),
-      payload: { linkId, workId, linkType: 'proposal', refId: proposalId, meta },
-    });
+    if (res.added) {
+      store.appendEvent({
+        eventType: 'WorkLinkAdded', actorRef, occurredAt: iso(),
+        payload: { linkId: res.linkId, workId, linkType: 'proposal', refId: proposalId, meta },
+      });
+    }
     return { added: res.added, proposalId };
   }
 
@@ -301,22 +303,43 @@ export function createWorkService({ store, getRunStatus = null, now = () => Date
           satisfied = artifacts.length > 0; refs.push(...artifacts.map((a) => a.refId));
           if (!satisfied) reason = '没有关联 Artifact';
           break;
-        case 'artifact_hash_valid':
-          satisfied = artifacts.length > 0; refs.push(...artifacts.map((a) => a.refId));
-          if (!satisfied) reason = '没有可校验 Hash 的 Artifact';
+        case 'artifact_hash_valid': {
+          if (artifacts.length === 0) { reason = '没有可校验 Hash 的 Artifact'; break; }
+          refs.push(...artifacts.map((a) => a.refId));
+          if (typeof artifactVerifier !== 'function') { reason = '未配置 Artifact 校验器'; break; }
+          const checks = artifacts.map((a) => {
+            try { return artifactVerifier({ workId, artifactId: a.refId }) === true; } catch { return false; }
+          });
+          satisfied = checks.length > 0 && checks.every(Boolean);
+          if (!satisfied) reason = 'Artifact 内容/Hash 校验失败';
           break;
+        }
         case 'run_terminal':
           satisfied = allTerminal; refs.push(...runs.map((r) => r.refId));
           if (!satisfied) reason = 'Run 未全部终态';
           break;
-        case 'source_hash_match':
-          satisfied = Boolean(work.contextManifestId); refs.push(work.contextManifestId ?? '');
-          if (!satisfied) reason = '缺少 Context Manifest';
+        case 'source_hash_match': {
+          if (!work.contextManifestId) { reason = '缺少 Context Manifest'; break; }
+          refs.push(work.contextManifestId);
+          if (typeof sourceVerifier !== 'function') { reason = '未配置来源 Hash 校验器'; break; }
+          try { satisfied = sourceVerifier({ workId, manifestId: work.contextManifestId }) === true; } catch { satisfied = false; }
+          if (!satisfied) reason = '来源 Hash 与 Manifest 不一致或无法验证';
           break;
-        case 'tool_invocation_evidence':
-          satisfied = runStatuses.some((r) => r.status === 'completed'); refs.push(...runStatuses.map((r) => r.runId));
-          if (!satisfied) reason = '没有 completed Run 证据';
+        }
+        case 'tool_invocation_evidence': {
+          if (typeof toolInvocationLookup !== 'function') { reason = '未配置 Tool Journal 查询'; break; }
+          const invocations = [];
+          for (const r of runs) {
+            try {
+              const list = toolInvocationLookup({ runId: r.refId }) ?? [];
+              for (const inv of list) if (inv.outcome === 'succeeded' || inv.status === 'succeeded') invocations.push(inv);
+            } catch { /* 查询失败 → 不满足 */ }
+          }
+          satisfied = invocations.length > 0;
+          refs.push(...invocations.map((i) => i.invocationId).filter(Boolean));
+          if (!satisfied) reason = '没有真实完成的 Tool Invocation';
           break;
+        }
         case 'manual_review':
           satisfied = false; reason = '等待独立人工复核';
           break;

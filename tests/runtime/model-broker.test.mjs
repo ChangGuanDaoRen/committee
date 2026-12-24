@@ -74,7 +74,7 @@ test('MB5：请求数预算超限拒绝', async () => {
 });
 
 test('MB6：Token 预算超限拒绝', async () => {
-  const { broker } = setup({ budget: { maxTotalTokens: 5 } });
+  const { broker } = setup({ budget: { maxInputTokens: 2, maxOutputTokens: 2, maxTotalTokens: 5 } });
   const r = await broker.handleRequest({
     runId: 'run-1',
     payload: { providerId: 'fake-model', messages: [{ role: 'user', content: 'a'.repeat(100) }] },
