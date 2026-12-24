@@ -10,6 +10,14 @@
 > SQLite `sqlite_encryption_unavailable`
 > Docker `DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE`
 
+## 0. 后续状态（POC-11.2）
+
+> 本报告记录的是 POC-11.1 当时的状态。POC-11.2 已把 Windows 原生隔离从
+> 「7 项实测 / 1 项未验证」补齐为 **12 项真实测试判据全部 PASS**（证据链见
+> `docs/poc/poc-11-2-native-isolation-and-reconciliation-assurance.md`），
+> 并修复了对账静默跳过、多 Mandate 不合并、Vault/项目元数据泄漏等问题。
+> 本报告其余结论（Root 未注册、治理未激活、真实写入未验证、SQLite 明文）不变。
+
 ## 1. CI 修复
 
 `.github/workflows/poc11-non-docker.yml` 的 Windows 与 Linux 两个 Job 之前缺 `npm ci`，

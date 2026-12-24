@@ -32,6 +32,7 @@
 | POC-10 | Obsidian 官方 CLI、多 Vault 知识来源、Agent 知识工具、单实例锁 | **已实现，待验收** |
 | POC-11 | CLI 调度/缓存、Knowledge Graph、Portable Profile、WorkPackage、多主体隔离、Windows 原生预研 | **已实现，待验收** |
 | POC-11.1 | 显式来源授权、跨 Store 对账与完整性、Graph partial、Profile 加固、AppContainer 实测、CI 修复 | **已实现，待验收** |
+| POC-11.2 | Windows 启动器安全加固、证据链状态、对账 Fail-Closed、Mandate 并集、Vault/项目元数据过滤 | **已实现，待验收** |
 
 ## 三、逐阶段说明
 

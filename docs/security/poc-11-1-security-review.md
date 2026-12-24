@@ -19,3 +19,19 @@
 - 委派：子集校验含 sourceIds/projectIds。
 - 角色 / 项目归属：不产生权限。
 - 图谱统计：基于可见来源构建。
+
+---
+
+## POC-11.2 复核补充（2026-12-24）
+
+POC-11.2 独立复审了本报告的结论，并额外发现/修复：
+
+1. **多 Mandate 不合并**：评估器只返回第一条命中 Mandate，导致多来源授权失效；
+   已改为收集全部命中（ADR-082）。
+2. **Vault/项目元数据泄漏**：`listVaults` 返回 CLI 全部 Vault；`listProjects` /
+   `searchProjectDocuments` 未按来源过滤。已按显式 `sourceIds` 过滤（ADR-083）。
+3. **对账静默跳过**：缺依赖时 `ok` 仍可能为 true；已改为 coverage fail-closed（ADR-081）。
+4. **沙箱状态硬编码 PASS**：已改为证据链校验（ADR-080）。
+
+本报告原有结论（显式 sourceIds、无历史继承、项目不替代来源）仍然成立。
+详细安全审计见 `docs/security/poc-11-2-security-audit.md`。

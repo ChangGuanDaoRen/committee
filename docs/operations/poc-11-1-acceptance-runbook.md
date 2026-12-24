@@ -1,5 +1,8 @@
 # POC-11.1 验收手册
 
+> 后续版本：Windows 原生隔离的 12 项判据与证据链见
+> `docs/operations/poc-11-2-acceptance-runbook.md`。
+
 > 最后核实：2026-12-23
 
 ```bash
