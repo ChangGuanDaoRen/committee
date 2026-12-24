@@ -75,6 +75,13 @@ import { createWorkService } from './knowledge/work/work-service.mjs';
 import { createWorkReconciler } from './knowledge/work/work-reconciliation.mjs';
 import { buildKnowledgeGraph } from './knowledge/graph/knowledge-graph.mjs';
 import { probeWindowsSandbox } from './runtime/sandbox/windows/windows-sandbox-status.mjs';
+import { loadRuntimeIntegration } from './runtime/sandbox/windows/runtime-integration-evidence.mjs';
+import { createWindowsAppContainerSandboxProvider } from './runtime/sandbox/providers/windows-appcontainer-sandbox-provider.mjs';
+import { createControlledWorkerAdapter } from './runtime/adapters/controlled-worker/controlled-worker-adapter.mjs';
+import { createModelProviderRegistry } from './runtime/model/provider-registry.mjs';
+import { createFakeModelProvider } from './runtime/model/fake-model-provider.mjs';
+import { createOpenAiCompatibleProvider } from './runtime/model/openai-compatible-provider.mjs';
+import { createModelBroker } from './runtime/model/model-broker.mjs';
 import { createObsidianRequestScheduler } from './knowledge/cli/obsidian-request-scheduler.mjs';
 import { createScheduledAdapter } from './knowledge/cli/scheduled-adapter.mjs';
 import {
@@ -124,6 +131,10 @@ export function openCommittee({
   testKeyProvider = null,
   // POC-11：WorkPackage 数据库路径（默认 <dataDir>/work/work-package.db）
   workFile: workFileOption = null,
+  // POC-12：Windows AppContainer Runtime 接入（仅 test_only）
+  windowsSandbox: windowsSandboxOption = null,
+  // POC-12：Model Provider 配置（宿主可信配置，Agent 不可指定）
+  modelProviders: modelProvidersOption = null,
 } = {}) {
   if (typeof file !== 'string' || file === '') {
     throw new OrgDomainError(ORG_ERROR.INVALID_INPUT, 'file 必填');
@@ -303,6 +314,80 @@ export function openCommittee({
         identity: { adapterId: 'my-agent', identityKind: 'source-attested' },
       });
     }
+  }
+
+  // ---- POC-12：Controlled Worker / Model Broker（仅 test_only） ----
+
+  const modelRegistry = createModelProviderRegistry({ mode });
+  let controlledWorkerAdapter = null;
+  let windowsSandboxProvider = null;
+  let modelBroker = null;
+
+  const providerConfigs = Array.isArray(modelProvidersOption) ? modelProvidersOption : [];
+  for (const cfg of providerConfigs) {
+    if (cfg?.kind === 'fake') {
+      modelRegistry.register(createFakeModelProvider({
+        providerId: cfg.providerId ?? 'fake-model',
+        responses: cfg.responses ?? null,
+        defaultText: cfg.defaultText ?? 'FAKE_MODEL_OK',
+        model: cfg.model ?? 'fake-model-v1',
+      }), { testOnly: true });
+    } else if (cfg?.kind === 'openai-compatible') {
+      modelRegistry.register(createOpenAiCompatibleProvider({
+        providerId: cfg.providerId ?? 'openai-compatible',
+        baseUrl: cfg.baseUrl,
+        model: cfg.model ?? 'gpt-4o-mini',
+        apiKey: cfg.apiKey ?? null,
+        testOnly: cfg.testOnly === true,
+      }), { testOnly: cfg.testOnly === true });
+    }
+  }
+
+  if (windowsSandboxOption && windowsSandboxOption.enabled !== false) {
+    if (mode !== MODES.TEST_ONLY) {
+      throw new RuntimeError('Windows AppContainer Runtime 接入只允许在 test_only 模式注册', {
+        code: RUNTIME_ERROR.POLICY_DENIED,
+      });
+    }
+    if (!modelRegistry.list().some((p) => p.providerId === (windowsSandboxOption.providerId ?? 'fake-model'))) {
+      // 默认提供 Fake Provider；真实 Provider 必须由宿主显式配置
+      modelRegistry.register(createFakeModelProvider({ providerId: 'fake-model' }), { testOnly: true });
+    }
+    windowsSandboxProvider = createWindowsAppContainerSandboxProvider({
+      runRoot: windowsSandboxOption.runRoot ?? path.join(path.dirname(file), 'sandbox-runs'),
+      launcherPath: windowsSandboxOption.launcherPath ?? null,
+      evidencePath: windowsSandboxOption.evidencePath ?? undefined,
+      maxAgeDays: windowsSandboxOption.maxAgeDays ?? 7,
+    });
+    const providerId = windowsSandboxOption.providerId ?? 'fake-model';
+    modelBroker = createModelBroker({
+      registry: modelRegistry,
+      getRun: (runId) => runStore.getRun(runId),
+      mode,
+      allowedProviderIds: [providerId],
+      defaultBudget: windowsSandboxOption.budget ?? {},
+      now,
+    });
+    const proxyHandler = runtime.createToolProxyHandler({
+      gateway,
+      actorContextOf: (runId) => runActorContexts.get(runId) ?? null,
+    });
+    controlledWorkerAdapter = createControlledWorkerAdapter({
+      sandboxProvider: windowsSandboxProvider,
+      modelBroker,
+      providerId,
+      budget: windowsSandboxOption.budget ?? null,
+      timeoutMs: windowsSandboxOption.timeoutMs ?? 120000,
+      onToolRequest: proxyHandler,
+      now,
+    });
+    adapterRegistry.register({
+      adapter: controlledWorkerAdapter,
+      manifest: controlledWorkerAdapter.describeCapabilities(),
+      enabled: true,
+      testOnly: true,
+      identity: { adapterId: 'controlled-worker', identityKind: 'windows-appcontainer' },
+    });
   }
 
   // ---- Governance（POC-05）----
@@ -1107,7 +1192,8 @@ export function openCommittee({
       return workService.reopen({ workId: input.workId, actorRef: `principal:${actorContext.principalId}` });
     },
     complete: (actorContext, input = {}) => {
-      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      // POC-12：完成/复核需要独立的 review 动作，执行主体（Agent）默认没有
+      workGate(actorContext, 'knowledge.work.review', input.committeeId);
       return workService.complete({ workId: input.workId, actorRef: `principal:${actorContext.principalId}` });
     },
     cancel: (actorContext, input = {}) => {
@@ -1197,6 +1283,7 @@ export function openCommittee({
     try { rootEnrolled = webAuthn.getRootStatus().status === 'enrolled'; } catch { /* 未注册 */ }
     const activeRules = ruleRegistry.list().filter((r) => r.status === 'active').length;
     const lockState = dataDirLock ? (dataDirLock.held ? INSTANCE_LOCK_STATE.HELD : 'released') : 'disabled';
+    const runtimeIntegration = loadRuntimeIntegration({ now });
 
     return computeReadinessDimensions({
       cliState,
@@ -1208,7 +1295,7 @@ export function openCommittee({
       rootEnrolled,
       governanceActivated: activeRules > 0,
       importsLocked: true,
-      externalRuntimeVerified: false,
+      externalRuntimeVerified: runtimeIntegration.status === 'valid',
       sqliteEncrypted: false,
       nativeSandboxReadiness: (() => {
         try { return probeWindowsSandbox().readiness; } catch { return 'not_verified'; }
@@ -1734,7 +1821,11 @@ export function openCommittee({
       scanApiBoundary: () => scanApiBoundary({
         srcDir: import.meta.dirname ?? path.join(process.cwd(), 'src'),
       }),
-      windowsSandbox: () => probeWindowsSandbox(),
+      windowsSandbox: () => ({
+        ...probeWindowsSandbox(),
+        runtimeIntegration: loadRuntimeIntegration({ now }),
+        controlledWorkerRegistered: controlledWorkerAdapter !== null,
+      }),
       sqliteEncryptionReport: () => buildSqliteEncryptionReport({
         dbFiles: [
           file,
@@ -1759,6 +1850,23 @@ export function openCommittee({
       integrityAudit: queryFacade.integrityAudit,
     }),
     bootstrap,
+    // POC-12：受控执行（只读状态；不暴露 Adapter / Broker / Provider 本体）
+    runtimeExecution: Object.freeze({
+      status: () => ({
+        controlledWorkerRegistered: controlledWorkerAdapter !== null,
+        sandboxProviderId: windowsSandboxProvider?.providerId ?? null,
+        modelProviders: modelRegistry.list(),
+        runtimeIntegration: loadRuntimeIntegration({ now }),
+        sandbox: probeWindowsSandbox(),
+      }),
+      modelStatus: () => modelRegistry.list().map((p) => ({
+        providerId: p.providerId,
+        enabled: p.enabled,
+        testOnly: p.testOnly,
+        capabilities: p.capabilities,
+      })),
+      budgetStatus: (runId) => (modelBroker ? modelBroker.getBudgetStatus(runId) : null),
+    }),
     // POC-10：受控外部知识来源（每个方法都过 Knowledge Policy Gate）
     knowledgeSources,
     // POC-11：知识图谱（按主体可见来源构建；不持久化正文）

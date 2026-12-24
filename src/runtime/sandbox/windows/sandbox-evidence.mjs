@@ -196,6 +196,8 @@ export function loadSandboxEvidence({
       windowsVersion: doc.windowsVersion ?? null,
       launcherSha256: doc.launcherSha256,
       probeSha256: doc.probeSha256,
+      launcherPath: doc.launcherPath,
+      probePath: doc.probePath,
       sourceHash: doc.sourceHash,
       compiler: doc.compiler ?? null,
       hostControl: doc.hostControl ?? null,

@@ -23,7 +23,7 @@
  *   sandbox-launcher.exe --workspace <dir> [--allow-root <dir>]
  *                        [--grant-workspace <dir>] [--env-allow NAME]...
  *                        [--job-memory <MB>] [--job-processes <n>]
- *                        [--test-handle <decimal>]...
+ *                        [--start-record <file>] [--test-handle <decimal>]...
  *                        -- <exe> [args...]
  *   sandbox-launcher.exe --print-sid
  *   sandbox-launcher.exe --print-dacl <dir>
@@ -237,7 +237,7 @@ static BOOL grant_workspace_acl(const wchar_t *workspace, const wchar_t *allowRo
 
   EXPLICIT_ACCESS_W ea;
   ZeroMemory(&ea, sizeof(ea));
-  ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE;
+  ea.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
   ea.grfAccessMode = GRANT_ACCESS;
   ea.grfInheritance = CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
   ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
@@ -559,6 +559,54 @@ static HRESULT ensure_appcontainer_profile(const wchar_t *name, const wchar_t *d
   return hr;
 }
 
+/* 查询子进程 AppContainer Token 与 Job 归属，写入启动记录（供宿主验证）。
+   fail-closed：任何查询失败都视为启动失败。 */
+static BOOL write_start_record(const wchar_t *file, DWORD pid, HANDLE process, HANDLE job) {
+  HANDLE token = NULL;
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return FALSE;
+  DWORD isAppContainer = 0;
+  DWORD returned = 0;
+  BOOL ok = GetTokenInformation(token, TokenIsAppContainer, &isAppContainer, sizeof(isAppContainer), &returned);
+  if (!ok || isAppContainer == 0) { CloseHandle(token); return FALSE; }
+
+  PSID appSid = NULL;
+  TOKEN_APPCONTAINER_INFORMATION containerInfo;
+  ZeroMemory(&containerInfo, sizeof(containerInfo));
+  if (GetTokenInformation(token, TokenAppContainerSid, &containerInfo,
+                          sizeof(containerInfo), &returned)) {
+    appSid = containerInfo.TokenAppContainer;
+  }
+  CloseHandle(token);
+
+  LPWSTR sidString = NULL;
+  if (appSid) ConvertSidToStringSidW(appSid, &sidString);
+
+  BOOL inJob = FALSE;
+  IsProcessInJob(process, job, &inJob);
+
+  char json[1024];
+  char sidUtf8[256] = "";
+  if (sidString) {
+    WideCharToMultiByte(CP_UTF8, 0, sidString, -1, sidUtf8, sizeof(sidUtf8), NULL, NULL);
+  }
+  _snprintf(json, sizeof(json),
+    "{\"pid\":%lu,\"appContainer\":true,\"appContainerSid\":\"%s\",\"inJob\":%s,\"jobAssigned\":%s}\n",
+    (unsigned long)pid, sidUtf8, inJob ? "true" : "false", inJob ? "true" : "false");
+
+  HANDLE f = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (f == INVALID_HANDLE_VALUE) {
+    if (sidString) LocalFree(sidString);
+    if (appSid) free(appSid);
+    return FALSE;
+  }
+  DWORD written = 0;
+  BOOL wrote = WriteFile(f, json, (DWORD)strlen(json), &written, NULL);
+  CloseHandle(f);
+  if (sidString) LocalFree(sidString);
+  if (appSid) free(appSid);
+  return wrote && written == (DWORD)strlen(json) && inJob;
+}
+
 static int run_child(int argc, wchar_t **argv);
 
 int wmain(int argc, wchar_t **argv) {
@@ -600,6 +648,7 @@ static int run_child(int argc, wchar_t **argv) {
   wchar_t workspace[MAX_PATH_LONG] = L"";
   wchar_t allowRoot[MAX_PATH_LONG] = L"";
   wchar_t grantPath[MAX_PATH_LONG] = L"";
+  wchar_t startRecordPath[MAX_PATH_LONG] = L"";
   BOOL haveGrant = FALSE;
   int cmdIndex = -1;
   DWORD jobMemoryMb = 64;
@@ -625,6 +674,8 @@ static int run_child(int argc, wchar_t **argv) {
     } else if (wcscmp(argv[i], L"--job-processes") == 0 && i + 1 < argc) {
       jobProcesses = (DWORD)_wtoi(argv[++i]);
       if (jobProcesses < 1 || jobProcesses > 32) { fprintf(stderr, "job-processes 非法\n"); return 2; }
+    } else if (wcscmp(argv[i], L"--start-record") == 0 && i + 1 < argc) {
+      wcsncpy(startRecordPath, argv[++i], MAX_PATH_LONG - 1);
     } else if (wcscmp(argv[i], L"--test-handle") == 0 && i + 1 < argc) {
       if (!strlist_push(&testHandles, argv[++i])) { fprintf(stderr, "OOM\n"); return 1; }
     } else if (wcscmp(argv[i], L"--") == 0) {
@@ -840,6 +891,36 @@ static int run_child(int argc, wchar_t **argv) {
     CloseHandle(job);
     die_with_cleanup("AssignProcessToJobObject failed", err);
   }
+  /* 由可信 Launcher 在恢复线程之前验证子进程 Token / Job，并写启动记录。
+     查询失败直接终止，绝不把 Worker 自报当作安全证据。 */
+  if (startRecordPath[0]) {
+    if (!write_start_record(startRecordPath, pi.dwProcessId, pi.hProcess, job)) {
+      DWORD err = GetLastError();
+      TerminateProcess(pi.hProcess, 1);
+      WaitForSingleObject(pi.hProcess, 5000);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      CloseHandle(job);
+      die_with_cleanup("write_start_record failed (token/job verification)", err);
+    }
+  } else {
+    /* 没有 start-record 也要求能确认 AppContainer Token，否则拒绝启动 */
+    HANDLE token = NULL;
+    DWORD isAppContainer = 0, returned = 0;
+    if (!OpenProcessToken(pi.hProcess, TOKEN_QUERY, &token) ||
+        !GetTokenInformation(token, TokenIsAppContainer, &isAppContainer, sizeof(isAppContainer), &returned) ||
+        isAppContainer == 0) {
+      if (token) CloseHandle(token);
+      TerminateProcess(pi.hProcess, 1);
+      WaitForSingleObject(pi.hProcess, 5000);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      CloseHandle(job);
+      die_with_cleanup("child is not an AppContainer process", ERROR_ACCESS_DENIED);
+    }
+    CloseHandle(token);
+  }
+
   if (ResumeThread(pi.hThread) == (DWORD)-1) {
     DWORD err = GetLastError();
     TerminateProcess(pi.hProcess, 1);

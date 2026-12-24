@@ -103,6 +103,8 @@ const KNOWLEDGE_ACTIONS = Object.freeze([
   'knowledge.work.read',
   'knowledge.work.create',
   'knowledge.work.manage',
+  // POC-12：复核动作与执行动作分离——Agent 不得自行批准自己的成果
+  'knowledge.work.review',
 ]);
 
 /**

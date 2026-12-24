@@ -32,6 +32,9 @@ export const BRIDGE_MESSAGE_TYPES = Object.freeze([
   // 工具代理
   'bridge.tool.request',
   'bridge.tool.response',
+  // 模型代理（POC-12）：Worker 不直接联网，只向宿主 Broker 发请求
+  'bridge.model.request',
+  'bridge.model.response',
 ]);
 
 export const BRIDGE_MESSAGE_TYPE_SET = new Set(BRIDGE_MESSAGE_TYPES);

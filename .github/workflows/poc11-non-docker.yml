@@ -1,10 +1,10 @@
-# POC-11.2 非 Docker CI（只用 Node + MinGW，不调用 Docker）
+# POC-12 非 Docker CI（只用 Node + MinGW，不调用 Docker）
 #
 # 与既有 Docker workflow 互不影响：本文件不引用 docker，也不修改 Docker 相关文件。
 # POC-11.1 修复：两个 Job 之前缺少 npm ci，导致加载依赖时报 ERR_MODULE_NOT_FOUND。
 # POC-11.2：Windows Job 真实编译并运行 AppContainer 隔离测试（12 项判据），
 #           生成证据后读取状态；Linux Job 明确不适用。
-name: POC-11.2 non-docker CI
+name: POC-12 non-docker CI
 
 on:
   push:
@@ -43,12 +43,16 @@ jobs:
       - name: Windows sandbox status (reads evidence)
         run: npm run sandbox:windows:status
 
+      - name: Runtime status (component vs runtime integration)
+        run: npm run runtime:status
+
       - name: Demos
         run: |
           npm run poc10
           npm run poc11
           npm run poc11:1
           npm run poc11:2
+          npm run poc12
 
       - name: Whitespace check
         run: git diff --check
@@ -72,12 +76,16 @@ jobs:
       - name: Windows sandbox status (must report not_applicable on Linux)
         run: npm run sandbox:windows:status
 
+      - name: Runtime status (must report not_applicable on Linux)
+        run: npm run runtime:status
+
       - name: Demos
         run: |
           npm run poc10
           npm run poc11
           npm run poc11:1
           npm run poc11:2
+          npm run poc12
 
       - name: Whitespace check
         run: git diff --check

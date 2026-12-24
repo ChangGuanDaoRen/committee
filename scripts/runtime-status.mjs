@@ -1,0 +1,18 @@
+#!/usr/bin/env node
+// Runtime 状态（POC-12）：Sandbox 组件证据 + Runtime 接入证据 + Provider。
+import { probeWindowsSandbox } from '../src/runtime/sandbox/windows/windows-sandbox-status.mjs';
+import { loadRuntimeIntegration } from '../src/runtime/sandbox/windows/runtime-integration-evidence.mjs';
+
+const sandbox = probeWindowsSandbox();
+const integration = loadRuntimeIntegration();
+console.log('Runtime 状态\n');
+console.log(`  平台                     ${sandbox.platform}`);
+console.log(`  Sandbox 组件 readiness   ${sandbox.readiness}（${sandbox.counts.pass} pass / ${sandbox.counts.fail} fail / ${sandbox.counts.unknown} unknown）`);
+console.log(`  Runtime 接入证据         ${integration.status}${integration.reason ? `（${integration.reason}）` : ''}`);
+if (integration.doc) {
+  console.log(`  最近 Run                 ${integration.doc.runId}`);
+  console.log(`  AppContainer Token       ${integration.doc.tokenVerified ? 'verified' : 'not verified'}`);
+  console.log(`  Job Object               ${integration.doc.jobVerified ? 'verified' : 'not verified'}`);
+  console.log(`  Network                  ${integration.doc.networkMode}`);
+}
+console.log('  说明：组件级 verified 不等于生产 Runtime 已接入；生产就绪仍为 not_ready。');

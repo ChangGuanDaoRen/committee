@@ -113,7 +113,7 @@ try {
   const WORK_ACTIONS = [
     'knowledge.source.read', 'knowledge.document.read', 'knowledge.document.create',
     'knowledge.change.propose', 'knowledge.change.apply', 'knowledge.audit.read',
-    'knowledge.work.read', 'knowledge.work.create', 'knowledge.work.manage',
+    'knowledge.work.read', 'knowledge.work.create', 'knowledge.work.manage', 'knowledge.work.review',
     'runtime.run.start', 'runtime.run.read', 'runtime.run.result.read',
     'runtime.run.artifact.read', 'runtime.run.inspect',
   ];

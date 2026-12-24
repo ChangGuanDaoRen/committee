@@ -46,13 +46,24 @@ export function spawnBridgeWorker({
   onEvent = () => {},
   onToolRequest = null,
   env = process.env,
+  // POC-12：可选的自定义启动命令（Windows AppContainer Launcher）。
+  // 默认仍是直接 spawn node worker（my-agent 路径不变）。
+  spawnCommand = null,
+  spawnArgs = null,
+  spawnEnv = null,
+  onModelRequest = null,
 } = {}) {
-  const child = spawn(process.execPath, [workerPath], {
+  const command = spawnCommand ?? process.execPath;
+  const args = spawnArgs ?? [workerPath];
+  const childEnv = spawnEnv
+    ? { ...spawnEnv }
+    : { ...pickEnv(env), COMMITTEE_MY_AGENT_ROOT: myAgentRoot };
+  const child = spawn(command, args, {
     cwd,
     shell: false,
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: { ...pickEnv(env), COMMITTEE_MY_AGENT_ROOT: myAgentRoot },
+    env: childEnv,
   });
 
   const state = {
@@ -64,6 +75,7 @@ export function spawnBridgeWorker({
     protocolViolations: [],
     events: [],
     toolRequests: [],
+    modelRequests: [],
   };
 
   const waiters = new Map();
@@ -114,17 +126,17 @@ export function spawnBridgeWorker({
           break;
         case 'run.completed':
           state.events.push(msg);
-          settle('run.completed', msg);
           onEvent(msg);
+          settle('run.completed', msg);
           break;
         case 'run.failed':
           state.events.push(msg);
-          settle('run.failed', msg);
           onEvent(msg);
+          settle('run.failed', msg);
           break;
         case 'run.cancelled':
-          settle('run.cancelled', msg);
           onEvent(msg);
+          settle('run.cancelled', msg);
           break;
         case 'bridge.tool.request': {
           state.toolRequests.push(msg);
@@ -133,7 +145,7 @@ export function spawnBridgeWorker({
               type: 'bridge.tool.response',
               runId: msg.runId,
               payload: {
-                requestId: msg.payload?.requestId,
+                requestId: msg.payload?.requestId ?? msg.requestId,
                 ok: false,
                 error: 'Parent 未配置工具代理',
                 reasonCodes: ['PROXY_NOT_CONFIGURED'],
@@ -147,7 +159,7 @@ export function spawnBridgeWorker({
               type: 'bridge.tool.response',
               runId: msg.runId,
               payload: {
-                requestId: msg.payload?.requestId,
+                requestId: msg.payload?.requestId ?? msg.requestId,
                 ok: outcome?.ok === true,
                 result: outcome?.result ?? null,
                 error: outcome?.error ?? null,
@@ -159,10 +171,49 @@ export function spawnBridgeWorker({
               type: 'bridge.tool.response',
               runId: msg.runId,
               payload: {
-                requestId: msg.payload?.requestId,
+                requestId: msg.payload?.requestId ?? msg.requestId,
                 ok: false,
                 error: String(error?.message ?? error).slice(0, 300),
                 reasonCodes: [error?.code ?? 'PROXY_FAILED'],
+              },
+            }));
+          }
+          break;
+        }
+        case 'bridge.model.request': {
+          state.modelRequests.push(msg);
+          if (typeof onModelRequest !== 'function') {
+            send(makeMessage({
+              type: 'bridge.model.response',
+              runId: msg.runId,
+              payload: {
+                requestId: msg.payload?.requestId ?? msg.requestId,
+                ok: false,
+                error: 'Parent 未配置模型代理',
+                errorCode: 'MODEL_BROKER_NOT_CONFIGURED',
+              },
+            }));
+            break;
+          }
+          try {
+            const outcome = await onModelRequest(msg);
+            send(makeMessage({
+              type: 'bridge.model.response',
+              runId: msg.runId,
+              payload: {
+                requestId: msg.payload?.requestId ?? msg.requestId,
+                ...outcome,
+              },
+            }));
+          } catch (error) {
+            send(makeMessage({
+              type: 'bridge.model.response',
+              runId: msg.runId,
+              payload: {
+                requestId: msg.payload?.requestId ?? msg.requestId,
+                ok: false,
+                error: String(error?.message ?? error).slice(0, 300),
+                errorCode: error?.code ?? 'MODEL_BROKER_ERROR',
               },
             }));
           }
