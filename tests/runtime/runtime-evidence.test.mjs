@@ -6,6 +6,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { recordRuntimeIntegration, loadRuntimeIntegration, listRuntimeIntegrationEvidence } from '../../src/runtime/sandbox/windows/runtime-integration-evidence.mjs';
 
+const skip = process.platform !== 'win32' ? 'Windows-only runtime evidence test' : false;
+
 function setup(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poc12-evidence-'));
   const launcher = path.join(dir, 'launcher.exe');
@@ -33,7 +35,7 @@ function record(launcher, runId = 'run-e1') {
   });
 }
 
-test('EV1：每 Run HMAC 证据可查询且通过校验', (t) => {
+test('EV1：每 Run HMAC 证据可查询且通过校验', { skip }, (t) => {
   const { launcher } = setup(t);
   record(launcher);
   const loaded = loadRuntimeIntegration({ runId: 'run-e1' });
@@ -43,7 +45,7 @@ test('EV1：每 Run HMAC 证据可查询且通过校验', (t) => {
   assert.equal(listRuntimeIntegrationEvidence().length, 1);
 });
 
-test('EV2：篡改签名/内容被拒绝', (t) => {
+test('EV2：篡改签名/内容被拒绝', { skip }, (t) => {
   const { dir, launcher } = setup(t);
   record(launcher);
   const file = path.join(dir, 'runtime-integration', 'run-e1.json');
@@ -53,13 +55,13 @@ test('EV2：篡改签名/内容被拒绝', (t) => {
   assert.equal(loadRuntimeIntegration({ runId: 'run-e1' }).status, 'invalid');
 });
 
-test('EV3：runId 不匹配/证据缺失被拒绝', (t) => {
+test('EV3：runId 不匹配/证据缺失被拒绝', { skip }, (t) => {
   const { launcher } = setup(t);
   record(launcher, 'run-e1');
   assert.equal(loadRuntimeIntegration({ runId: 'run-other' }).status, 'missing');
 });
 
-test('EV4：旧 schema/无签名证据不被视为 verified', (t) => {
+test('EV4：旧 schema/无签名证据不被视为 verified', { skip }, (t) => {
   const { dir, launcher } = setup(t);
   record(launcher);
   const file = path.join(dir, 'runtime-integration', 'run-e1.json');
