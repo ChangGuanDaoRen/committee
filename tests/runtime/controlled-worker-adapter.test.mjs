@@ -138,3 +138,21 @@ test('CW4：collectWorkspaceArtifacts 拒绝越界/符号链接/超大文件', (
   assert.equal(list[0].path, 'outputs/ok.md');
   assert.equal(list[0].content, '# ok');
 });
+
+test('CW5：Worker 不能通过工具参数覆盖 committeeId（可信上下文由 Parent 决定）', async (t) => {
+  const dir = tmp(t);
+  const { adapter, toolCalls } = buildAdapter(dir, {
+    responses: [
+      { text: JSON.stringify({ type: 'tool_call', toolId: 'knowledge.read', args: { sourceId: 's1', path: 'a.md', committeeId: 'evil' } }) },
+      { text: JSON.stringify({ type: 'final', text: 'should not reach' }) },
+    ],
+  });
+  const run = await adapter.startRun({
+    runId: 'run-1', text: 'x', invocationContext: { runId: 'run-1', committeeId: 'cmt-trusted' }, proof: 'proof-1',
+  });
+  assert.equal(run.status, 'failed');
+  assert.equal(toolCalls.length, 0);
+  const events = await adapter.streamEvents('run-1');
+  assert.ok(events.events.some((e) => e.kind === 'tool_error' && /committeeId/.test(e.payload.error)));
+  await adapter.close();
+});

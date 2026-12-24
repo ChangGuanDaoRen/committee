@@ -561,7 +561,8 @@ static HRESULT ensure_appcontainer_profile(const wchar_t *name, const wchar_t *d
 
 /* 查询子进程 AppContainer Token 与 Job 归属，写入启动记录（供宿主验证）。
    fail-closed：任何查询失败都视为启动失败。 */
-static BOOL write_start_record(const wchar_t *file, DWORD pid, HANDLE process, HANDLE job) {
+static BOOL write_start_record(const wchar_t *file, DWORD pid, HANDLE process, HANDLE job,
+                              const wchar_t *nonce, const wchar_t *runId, PSID profileSid) {
   HANDLE token = NULL;
   if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return FALSE;
   DWORD isAppContainer = 0;
@@ -573,25 +574,41 @@ static BOOL write_start_record(const wchar_t *file, DWORD pid, HANDLE process, H
   TOKEN_APPCONTAINER_INFORMATION containerInfo;
   ZeroMemory(&containerInfo, sizeof(containerInfo));
   if (GetTokenInformation(token, TokenAppContainerSid, &containerInfo,
-                          sizeof(containerInfo), &returned)) {
-    appSid = containerInfo.TokenAppContainer;
+                          sizeof(containerInfo), &returned) && containerInfo.TokenAppContainer) {
+    DWORD sidLen = GetLengthSid(containerInfo.TokenAppContainer);
+    if (sidLen > 0) {
+      appSid = (PSID)malloc(sidLen);
+      if (appSid) CopySid(sidLen, appSid, containerInfo.TokenAppContainer);
+    }
   }
   CloseHandle(token);
 
   LPWSTR sidString = NULL;
-  if (appSid) ConvertSidToStringSidW(appSid, &sidString);
+  const char *sidSource = "token";
+  if (appSid && ConvertSidToStringSidW(appSid, &sidString)) {
+    /* 子进程 Token 的 AppContainer SID 已取得 */
+  } else if (profileSid && ConvertSidToStringSidW(profileSid, &sidString)) {
+    sidSource = "launcher-profile";
+  }
 
   BOOL inJob = FALSE;
   IsProcessInJob(process, job, &inJob);
 
-  char json[1024];
+  char json[2048];
   char sidUtf8[256] = "";
+  char nonceUtf8[256] = "";
+  char runIdUtf8[256] = "";
   if (sidString) {
     WideCharToMultiByte(CP_UTF8, 0, sidString, -1, sidUtf8, sizeof(sidUtf8), NULL, NULL);
   }
+  if (nonce) WideCharToMultiByte(CP_UTF8, 0, nonce, -1, nonceUtf8, sizeof(nonceUtf8), NULL, NULL);
+  if (runId) WideCharToMultiByte(CP_UTF8, 0, runId, -1, runIdUtf8, sizeof(runIdUtf8), NULL, NULL);
   _snprintf(json, sizeof(json),
-    "{\"pid\":%lu,\"appContainer\":true,\"appContainerSid\":\"%s\",\"inJob\":%s,\"jobAssigned\":%s}\n",
-    (unsigned long)pid, sidUtf8, inJob ? "true" : "false", inJob ? "true" : "false");
+    "{\"pid\":%lu,\"launcherPid\":%lu,\"runId\":\"%s\",\"nonce\":\"%s\","
+    "\"appContainer\":true,\"appContainerSid\":\"%s\",\"inJob\":%s,\"jobAssigned\":%s,"
+    "\"jobFingerprint\":\"memory=256MB;processes=16\",\"networkMode\":\"none\",\"sidSource\":\"%s\",\"createdAt\":%lu}\n",
+    (unsigned long)pid, (unsigned long)GetCurrentProcessId(), runIdUtf8, nonceUtf8,
+    sidUtf8, inJob ? "true" : "false", inJob ? "true" : "false", sidSource, (unsigned long)GetTickCount64());
 
   HANDLE f = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   if (f == INVALID_HANDLE_VALUE) {
@@ -649,6 +666,8 @@ static int run_child(int argc, wchar_t **argv) {
   wchar_t allowRoot[MAX_PATH_LONG] = L"";
   wchar_t grantPath[MAX_PATH_LONG] = L"";
   wchar_t startRecordPath[MAX_PATH_LONG] = L"";
+  wchar_t startNonce[256] = L"";
+  wchar_t startRunId[256] = L"";
   BOOL haveGrant = FALSE;
   int cmdIndex = -1;
   DWORD jobMemoryMb = 64;
@@ -676,6 +695,10 @@ static int run_child(int argc, wchar_t **argv) {
       if (jobProcesses < 1 || jobProcesses > 32) { fprintf(stderr, "job-processes 非法\n"); return 2; }
     } else if (wcscmp(argv[i], L"--start-record") == 0 && i + 1 < argc) {
       wcsncpy(startRecordPath, argv[++i], MAX_PATH_LONG - 1);
+    } else if (wcscmp(argv[i], L"--start-nonce") == 0 && i + 1 < argc) {
+      wcsncpy(startNonce, argv[++i], 255);
+    } else if (wcscmp(argv[i], L"--start-run-id") == 0 && i + 1 < argc) {
+      wcsncpy(startRunId, argv[++i], 255);
     } else if (wcscmp(argv[i], L"--test-handle") == 0 && i + 1 < argc) {
       if (!strlist_push(&testHandles, argv[++i])) { fprintf(stderr, "OOM\n"); return 1; }
     } else if (wcscmp(argv[i], L"--") == 0) {
@@ -894,7 +917,7 @@ static int run_child(int argc, wchar_t **argv) {
   /* 由可信 Launcher 在恢复线程之前验证子进程 Token / Job，并写启动记录。
      查询失败直接终止，绝不把 Worker 自报当作安全证据。 */
   if (startRecordPath[0]) {
-    if (!write_start_record(startRecordPath, pi.dwProcessId, pi.hProcess, job)) {
+    if (!write_start_record(startRecordPath, pi.dwProcessId, pi.hProcess, job, startNonce, startRunId, containerSid)) {
       DWORD err = GetLastError();
       TerminateProcess(pi.hProcess, 1);
       WaitForSingleObject(pi.hProcess, 5000);

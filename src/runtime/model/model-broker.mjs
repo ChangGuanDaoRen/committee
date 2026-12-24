@@ -1,17 +1,17 @@
-// Host Model Broker（POC-12）。
+// Host Model Broker（POC-12.1）。
 //
-// Agent Worker 永远不直接访问模型网络；它通过 stdio Bridge 发 model_request，
-// 由宿主可信进程校验 Run / Provider / 预算后调用 Provider。
-//
-// 安全要点：
-//   - Worker 不能指定 baseURL / endpoint / header / apiKey / proxy。
-//   - 只允许已注册、已启用、且属于当前 Adapter 配置的 Provider。
-//   - 请求体/响应体大小、请求数、Token、墙钟时间全部有上限。
-//   - 凭据只留在 Provider 实例内部，不进入 Broker 返回值与日志。
-
+// Agent Worker 永不直接访问模型网络，只通过 stdio Bridge 发 model_request。
+// POC-12.1 的修复：
+//   - 每 Run 的 Usage Ledger：先预留、再派发、后结算（并发安全，requestId 幂等）。
+//   - Run Deadline 从 Run.createdAt 计算，不再从第一次模型调用开始。
+//   - Provider Attempt / Unknown 持久化到 Ledger snapshot（可注入持久层）。
+//   - AbortSignal 贯穿 Broker → Provider；超时/取消不会留下真实 HTTP 请求。
+//   - Provider usage 严格验证（有限、非负、整数、上限），不可信时标 estimated。
+//   - Token 估算使用 UTF-8 字节 / 3，不再统一字符 / 4。
 import { ModelError, MODEL_ERROR } from './model-errors.mjs';
+import { createUsageLedger, estimateTokensConservative } from './usage-ledger.mjs';
 
-export const MODEL_BROKER_VERSION = 'poc-12-model-broker-v1';
+export const MODEL_BROKER_VERSION = 'poc-12-1-model-broker-v2';
 
 export const DEFAULT_RUN_BUDGET = Object.freeze({
   maxModelRequests: 8,
@@ -30,14 +30,19 @@ const MAX_MESSAGES = 100;
 const FORBIDDEN_REQUEST_KEYS = Object.freeze([
   'baseURL', 'baseUrl', 'url', 'endpoint', 'headers', 'header',
   'apiKey', 'api_key', 'authorization', 'token', 'proxy', 'httpProxy',
+  'hostname', 'port', 'path', 'dns', 'tls', 'credential', 'credentials',
 ]);
 
-function estimateTokens(text) {
-  return Math.max(1, Math.ceil(String(text ?? '').length / 4));
-}
-
-function normalizeBudget(input) {
-  return Object.freeze({ ...DEFAULT_RUN_BUDGET, ...(input ?? {}) });
+function validateProviderUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  for (const key of ['inputTokens', 'outputTokens', 'totalTokens']) {
+    const value = raw[key];
+    if (!Number.isInteger(value) || value < 0 || value > 10_000_000) return null;
+    out[key] = value;
+  }
+  if (out.totalTokens < out.inputTokens + out.outputTokens) return null;
+  return out;
 }
 
 export function createModelBroker({
@@ -47,6 +52,8 @@ export function createModelBroker({
   allowedProviderIds = null,
   defaultBudget = {},
   now = () => Date.now(),
+  loadLedger = null,
+  saveLedger = null,
 } = {}) {
   if (!registry || typeof registry.resolve !== 'function') {
     throw new ModelError('Model Broker 需要 Provider Registry', { code: MODEL_ERROR.REQUEST_INVALID });
@@ -55,22 +62,29 @@ export function createModelBroker({
     throw new ModelError('Model Broker 需要 getRun(runId)', { code: MODEL_ERROR.REQUEST_INVALID });
   }
   const allowed = allowedProviderIds ? new Set(allowedProviderIds) : null;
-  const usage = new Map();
+  const ledgers = new Map();
 
-  function budgetOf(runId, override) {
-    const existing = usage.get(runId);
+  function ledgerOf(runId, override, run = null) {
+    const existing = ledgers.get(runId);
     if (existing) return existing;
-    const record = {
-      budget: normalizeBudget({ ...defaultBudget, ...(override ?? {}) }),
-      requests: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      totalTokens: 0,
-      startedAt: now(),
-      closed: false,
-    };
-    usage.set(runId, record);
-    return record;
+    const budget = Object.freeze({ ...DEFAULT_RUN_BUDGET, ...defaultBudget, ...(override ?? {}) });
+    const createdAt = Number.isFinite(Date.parse(run?.createdAt ?? '')) ? Date.parse(run.createdAt) : now();
+    const persisted = typeof loadLedger === 'function' ? loadLedger(runId) : null;
+    const ledger = createUsageLedger({
+      budget,
+      startedAt: createdAt,
+      deadlineAt: createdAt + Number(budget.maxWallClockMs ?? 120000),
+      now,
+      snapshot: persisted,
+    });
+    ledgers.set(runId, ledger);
+    return ledger;
+  }
+
+  function persist(runId, ledger) {
+    if (typeof saveLedger === 'function') {
+      try { saveLedger(runId, ledger.snapshot()); } catch { /* 持久化失败不伪造成功；调用方可从状态看到 */ }
+    }
   }
 
   function validateRequest(payload) {
@@ -117,112 +131,119 @@ export function createModelBroker({
     return { providerId, messages: payload.messages, maxOutputTokens, model: payload.model ?? null };
   }
 
-  async function handleRequest({ runId, payload, budget } = {}) {
+  async function handleRequest({ runId, payload, budget, signal = null } = {}) {
     const run = getRun(runId);
-    if (!run) {
-      return { ok: false, errorCode: MODEL_ERROR.RUN_NOT_ACTIVE, message: `Run 不存在：${runId}` };
-    }
+    if (!run) return { ok: false, errorCode: MODEL_ERROR.RUN_NOT_ACTIVE, message: `Run 不存在：${runId}` };
     if (!['requested', 'queued', 'dispatching', 'accepted', 'running', 'waiting'].includes(run.status)) {
       return { ok: false, errorCode: MODEL_ERROR.RUN_NOT_ACTIVE, message: `Run 当前状态不允许模型请求：${run.status}` };
     }
     let request;
-    try {
-      request = validateRequest(payload);
-    } catch (error) {
+    try { request = validateRequest(payload); } catch (error) {
       return { ok: false, errorCode: error.code ?? MODEL_ERROR.REQUEST_INVALID, message: error.message };
     }
 
-    const record = budgetOf(runId, budget);
-    const b = record.budget;
-    if (record.requests + 1 > b.maxModelRequests) {
-      return { ok: false, errorCode: MODEL_ERROR.BUDGET_EXCEEDED, message: `模型请求数超过预算 ${b.maxModelRequests}` };
+    const ledger = ledgerOf(runId, budget, run);
+    const requestId = typeof payload?.requestId === 'string' && payload.requestId
+      ? payload.requestId : `mreq-${now()}-${Math.random().toString(16).slice(2, 10)}`;
+    const inputTokens = request.messages.reduce((sum, m) => sum + estimateTokensConservative(m.content), 0);
+    let reservation;
+    try {
+      reservation = ledger.reserve({ requestId, inputTokens, maxOutputTokens: request.maxOutputTokens });
+    } catch (error) {
+      return { ok: false, errorCode: error.code ?? MODEL_ERROR.BUDGET_EXCEEDED, message: error.message,
+        budget: ledger.status() };
     }
-    const inputTokens = request.messages.reduce((sum, m) => sum + estimateTokens(m.content), 0);
-    if (record.inputTokens + inputTokens > b.maxInputTokens) {
-      return { ok: false, errorCode: MODEL_ERROR.BUDGET_EXCEEDED, message: `输入 Token 超过预算 ${b.maxInputTokens}` };
-    }
-    if (record.outputTokens + request.maxOutputTokens > b.maxOutputTokens) {
-      return { ok: false, errorCode: MODEL_ERROR.BUDGET_EXCEEDED, message: `输出 Token 超过预算 ${b.maxOutputTokens}` };
-    }
-    if (record.totalTokens + inputTokens + request.maxOutputTokens > b.maxTotalTokens) {
-      return { ok: false, errorCode: MODEL_ERROR.BUDGET_EXCEEDED, message: `总 Token 超过预算 ${b.maxTotalTokens}` };
-    }
-    if (now() - record.startedAt > b.maxWallClockMs) {
-      return { ok: false, errorCode: MODEL_ERROR.BUDGET_EXCEEDED, message: `模型调用墙钟超过预算 ${b.maxWallClockMs}ms` };
-    }
+    persist(runId, ledger);
 
     let providerRecord;
-    try {
-      providerRecord = registry.resolve(request.providerId);
-    } catch (error) {
-      return { ok: false, errorCode: error.code ?? MODEL_ERROR.PROVIDER_NOT_FOUND, message: error.message };
+    try { providerRecord = registry.resolve(request.providerId); } catch (error) {
+      ledger.fail(requestId, { unknown: false, reason: 'provider_resolve_failed' });
+      persist(runId, ledger);
+      return { ok: false, errorCode: error.code ?? MODEL_ERROR.PROVIDER_NOT_FOUND, message: error.message,
+        budget: ledger.status() };
     }
 
-    const timeoutMs = Math.min(30000, Math.max(1000, b.maxWallClockMs - (now() - record.startedAt)));
+    const timeoutMs = Math.max(1, Math.min(30000, ledger.deadlineRemaining()));
+    const controller = new AbortController();
+    let timedOut = false;
+    let abortedByCaller = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(new Error('MODEL_TIMEOUT')); }, timeoutMs);
+    timer.unref?.();
+    const onCallerAbort = () => { abortedByCaller = true; controller.abort(signal.reason ?? new Error('RUN_CANCELLED')); };
+    if (signal) {
+      if (signal.aborted) onCallerAbort();
+      else signal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+
     let response;
     try {
-      response = await Promise.race([
-        providerRecord.provider.generate({
-          messages: request.messages,
-          maxOutputTokens: request.maxOutputTokens,
-          model: request.model ?? undefined,
-        }),
-        new Promise((_, reject) => setTimeout(() => reject(new ModelError('模型调用超时', { code: MODEL_ERROR.TIMEOUT })), timeoutMs).unref?.()),
-      ]);
+      const generatePromise = providerRecord.provider.generate({
+        messages: request.messages,
+        maxOutputTokens: request.maxOutputTokens,
+        model: request.model ?? undefined,
+        signal: controller.signal,
+      });
+      const abortPromise = new Promise((_, reject) => {
+        const onAbort = () => reject(new ModelError('模型请求已取消/超时', {
+          code: timedOut ? MODEL_ERROR.TIMEOUT : 'RUN_CANCELLED',
+        }));
+        if (controller.signal.aborted) onAbort();
+        else controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
+      response = await Promise.race([generatePromise, abortPromise]);
     } catch (error) {
-      return { ok: false, errorCode: error.code ?? MODEL_ERROR.PROVIDER_ERROR, message: String(error?.message ?? error).slice(0, 300) };
+      const aborted = controller.signal.aborted;
+      const unknown = aborted || error?.code === MODEL_ERROR.TIMEOUT
+        || error?.code === MODEL_ERROR.PROVIDER_ERROR || error?.code === MODEL_ERROR.OUTCOME_UNKNOWN;
+      ledger.fail(requestId, { unknown, reason: aborted ? 'aborted' : String(error?.code ?? 'provider_error') });
+      persist(runId, ledger);
+      return {
+        ok: false,
+        errorCode: timedOut ? MODEL_ERROR.TIMEOUT : (abortedByCaller ? 'RUN_CANCELLED' : (error.code ?? MODEL_ERROR.PROVIDER_ERROR)),
+        message: String(error?.message ?? error).slice(0, 300),
+        outcomeUnknown: unknown,
+        budget: ledger.status(),
+      };
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener?.('abort', onCallerAbort);
     }
 
     const text = String(response?.text ?? '');
     const outputBytes = Buffer.byteLength(text, 'utf8');
-    if (outputBytes > b.maxOutputBytes) {
-      return { ok: false, errorCode: MODEL_ERROR.RESPONSE_TOO_LARGE, message: `模型输出超过上限 ${b.maxOutputBytes} 字节` };
+    if (outputBytes > (ledger.status().maxOutputBytes ?? Infinity)) {
+      ledger.fail(requestId, { unknown: true, reason: 'response_too_large' });
+      persist(runId, ledger);
+      return { ok: false, errorCode: MODEL_ERROR.RESPONSE_TOO_LARGE, message: '模型输出超过上限',
+        outcomeUnknown: true, budget: ledger.status() };
     }
-
-    record.requests += 1;
-    record.inputTokens += Number(response?.usage?.inputTokens ?? inputTokens);
-    record.outputTokens += Number(response?.usage?.outputTokens ?? estimateTokens(text));
-    record.totalTokens += Number(response?.usage?.totalTokens ?? (inputTokens + estimateTokens(text)));
-
+    const reported = validateProviderUsage(response?.usage);
+    const fallback = { inputTokens, outputTokens: estimateTokensConservative(text) };
+    const usage = reported ?? { ...fallback, totalTokens: fallback.inputTokens + fallback.outputTokens };
+    ledger.settle(requestId, usage);
+    persist(runId, ledger);
     return {
       ok: true,
       response: {
         text,
         model: response?.model ?? null,
         finishReason: response?.finishReason ?? 'stop',
-        usage: {
-          inputTokens: Number(response?.usage?.inputTokens ?? 0),
-          outputTokens: Number(response?.usage?.outputTokens ?? 0),
-          totalTokens: Number(response?.usage?.totalTokens ?? 0),
-        },
+        usage,
+        usageConfidence: reported ? 'provider_reported' : 'estimated',
         providerRequestId: response?.providerRequestId ?? null,
         latencyMs: response?.latencyMs ?? null,
         providerId: request.providerId,
       },
-      budget: getBudgetStatus(runId),
+      budget: ledger.status(),
     };
   }
 
   function getBudgetStatus(runId) {
-    const record = usage.get(runId);
-    if (!record) return null;
-    const b = record.budget;
-    return {
-      maxModelRequests: b.maxModelRequests,
-      maxInputTokens: b.maxInputTokens,
-      maxOutputTokens: b.maxOutputTokens,
-      maxTotalTokens: b.maxTotalTokens,
-      maxWallClockMs: b.maxWallClockMs,
-      usedModelRequests: record.requests,
-      usedInputTokens: record.inputTokens,
-      usedOutputTokens: record.outputTokens,
-      usedTotalTokens: record.totalTokens,
-    };
+    return ledgers.get(runId)?.status() ?? null;
   }
+  function getUsageLedger(runId) { return ledgers.get(runId) ?? null; }
+  function releaseRun(runId) { ledgers.delete(runId); }
+  function snapshotLedger(runId) { return ledgers.get(runId)?.snapshot() ?? null; }
 
-  function releaseRun(runId) {
-    usage.delete(runId);
-  }
-
-  return Object.freeze({ handleRequest, getBudgetStatus, releaseRun, DEFAULT_RUN_BUDGET });
+  return Object.freeze({ handleRequest, getBudgetStatus, getUsageLedger, releaseRun, snapshotLedger, DEFAULT_RUN_BUDGET });
 }

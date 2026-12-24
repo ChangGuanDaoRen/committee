@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import { openDatabase } from '../../persistence/database-adapter.mjs';
 import { canonicalJson } from '../../persistence/canonical-json.mjs';
 
-export const WORK_DB_SCHEMA_VERSION = 1;
+export const WORK_DB_SCHEMA_VERSION = 2;
 
 export const WORK_STATUS = Object.freeze({
   DRAFT: 'draft',
@@ -46,6 +46,9 @@ export const WORK_ERROR = Object.freeze({
   RUN_NOT_TERMINAL: 'WORK_RUN_NOT_TERMINAL',
   RUN_OUTCOME_UNKNOWN: 'WORK_RUN_OUTCOME_UNKNOWN',
   OUTPUT_REQUIRED: 'WORK_OUTPUT_REQUIRED',
+  ACCEPTANCE_CRITERIA_INVALID: 'WORK_ACCEPTANCE_CRITERIA_INVALID',
+  ACCEPTANCE_CRITERIA_FROZEN: 'WORK_ACCEPTANCE_CRITERIA_FROZEN',
+  ACCEPTANCE_CRITERIA_UNMET: 'WORK_ACCEPTANCE_CRITERIA_UNMET',
   DB_SCHEMA_TOO_NEW: 'WORK_DB_SCHEMA_TOO_NEW',
 });
 
@@ -92,7 +95,9 @@ function schemaStatements() {
        context_manifest_id TEXT,
        created_at TEXT NOT NULL,
        updated_at TEXT NOT NULL,
-       outcome_note TEXT
+       outcome_note TEXT,
+       acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+       criteria_frozen_at TEXT
      )`,
     `CREATE TABLE IF NOT EXISTS work_context_manifest (
        manifest_id TEXT PRIMARY KEY,
@@ -142,6 +147,14 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
     db.close();
     throw workError(WORK_ERROR.DB_SCHEMA_TOO_NEW, `Work 库版本 ${existing} 高于支持的 ${WORK_DB_SCHEMA_VERSION}`);
   }
+  // v1 → v2：补 Acceptance Criteria 列（老库无损升级）
+  const columns = new Set(db.all('PRAGMA table_info(work_package)').map((r) => r.name));
+  if (columns.size > 0 && !columns.has('acceptance_criteria_json')) {
+    db.exec(`ALTER TABLE work_package ADD COLUMN acceptance_criteria_json TEXT NOT NULL DEFAULT '[]'`);
+  }
+  if (columns.size > 0 && !columns.has('criteria_frozen_at')) {
+    db.exec(`ALTER TABLE work_package ADD COLUMN criteria_frozen_at TEXT`);
+  }
   db.transaction(() => {
     for (const sql of filterStatements(schemaStatements())) db.exec(sql);
     for (const sql of appendOnlyTriggers()) db.exec(sql);
@@ -171,11 +184,12 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
   function insertWork(w) {
     db.run(
       `INSERT INTO work_package (work_id, project_id, committee_id, title, objective, status,
-         created_by, allowed_source_ids_json, context_manifest_id, created_at, updated_at, outcome_note)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)`,
+         created_by, allowed_source_ids_json, context_manifest_id, created_at, updated_at, outcome_note,
+         acceptance_criteria_json, criteria_frozen_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,?,NULL)`,
       w.workId, w.projectId, w.committeeId, w.title, w.objective, w.status,
       w.createdBy, canonicalJson(w.allowedSourceIds ?? []), w.contextManifestId ?? null,
-      w.createdAt, w.updatedAt,
+      w.createdAt, w.updatedAt, canonicalJson(w.acceptanceCriteria ?? []),
     );
     return getWork(w.workId);
   }
@@ -202,6 +216,11 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
       to, nowIso(), outcomeNote, workId, from,
     );
     return Number(res?.changes ?? 0) === 1;
+  }
+
+  function setAcceptanceCriteria(workId, criteria, frozenAt = null) {
+    db.run(`UPDATE work_package SET acceptance_criteria_json = ?, criteria_frozen_at = COALESCE(?, criteria_frozen_at), updated_at = ? WHERE work_id = ?`,
+      canonicalJson(criteria ?? []), frozenAt, nowIso(), workId);
   }
 
   function setManifestId(workId, manifestId) {
@@ -269,10 +288,12 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
       case 'WorkPackageCreated':
         db.run(
           `INSERT OR IGNORE INTO work_package (work_id, project_id, committee_id, title, objective, status,
-             created_by, allowed_source_ids_json, context_manifest_id, created_at, updated_at, outcome_note)
-           VALUES (?,?,?,?,?,?,?,?,NULL,?,?,NULL)`,
+             created_by, allowed_source_ids_json, context_manifest_id, created_at, updated_at, outcome_note,
+             acceptance_criteria_json, criteria_frozen_at)
+           VALUES (?,?,?,?,?,?,?,?,NULL,?,?,NULL,?,NULL)`,
           p.workId, p.projectId, p.committeeId, p.title, p.objective, p.status ?? WORK_STATUS.DRAFT,
           p.createdBy, canonicalJson(p.allowedSourceIds ?? []), e.occurredAt, e.occurredAt,
+          canonicalJson(p.acceptanceCriteria ?? []),
         );
         return;
       case 'WorkPackageStatusChanged':
@@ -318,7 +339,7 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
     file,
     dbSchemaVersion: WORK_DB_SCHEMA_VERSION,
     appendEvent, listEvents, applyEvent,
-    insertWork, getWork, listWorks, updateWorkStatus, setManifestId,
+    insertWork, getWork, listWorks, updateWorkStatus, setManifestId, setAcceptanceCriteria,
     insertManifest, getManifest, listManifests,
     addLink, listLinks,
     rebuildProjection, checkIntegrity, backupTo, close,
@@ -337,6 +358,8 @@ function rowToWork(r) {
     createdBy: r.created_by,
     allowedSourceIds: JSON.parse(r.allowed_source_ids_json),
     contextManifestId: r.context_manifest_id,
+    acceptanceCriteria: JSON.parse(r.acceptance_criteria_json ?? '[]'),
+    criteriaFrozenAt: r.criteria_frozen_at ?? null,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     outcomeNote: r.outcome_note,

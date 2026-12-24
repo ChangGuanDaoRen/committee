@@ -62,6 +62,10 @@ test('WP-RUN1：WorkPackage 准备 → Run → Artifact → Review；Agent 不�
   const work = c.workPackages.create(root, {
     committeeId: seed.committeeId, projectId: 'proj-a', title: 'POC-12 闭环', objective: '读取并总结',
     allowedSourceIds: ['vault-a'],
+    acceptanceCriteria: [
+      { criterionId: 'ac-artifact', description: '生成产物', verificationKind: 'artifact_exists', required: true },
+      { criterionId: 'ac-run', description: 'Run 终态', verificationKind: 'run_terminal', required: true },
+    ],
   });
   const doc = await c.knowledgeSources.getDocument(root, {
     committeeId: seed.committeeId, sourceId: 'vault-a', path: 'notes/a.md',
@@ -74,9 +78,10 @@ test('WP-RUN1：WorkPackage 准备 → Run → Artifact → Review；Agent 不�
 
   const run = await c.runtime.startRun({
     actorContext: root, runRequestId: 'wp-run-1', adapterId: 'controlled-worker', text: '读取并总结', riskLevel: 'low',
+    workId: work.workId,
   });
   assert.equal(run.status, 'completed');
-  c.workPackages.linkRun(root, { committeeId: seed.committeeId, workId: work.workId, runId: run.runId });
+  assert.equal(c.workPackages.get(root, { committeeId: seed.committeeId, workId: work.workId }).status, 'running');
   const arts = c.runtime.collectArtifacts({ actorContext: root, runId: run.runId });
   assert.equal(arts.length, 1);
   c.workPackages.linkArtifact(root, { committeeId: seed.committeeId, workId: work.workId, artifactId: arts[0].artifactId });
@@ -98,4 +103,18 @@ test('WP-RUN1：WorkPackage 准备 → Run → Artifact → Review；Agent 不�
   });
   const done = c.workPackages.complete(root, { committeeId: seed.committeeId, workId: work.workId });
   assert.equal(done.status, 'completed');
+});
+
+test('WP-RUN2：WorkPackage 未 prepare 时 Run 绑定失败，不派发 Worker', { skip }, async (t) => {
+  const { c, root, seed } = await env(t);
+  const work = c.workPackages.create(root, {
+    committeeId: seed.committeeId, projectId: 'proj-a', title: '未准备工单', objective: 'x',
+    allowedSourceIds: ['vault-a'],
+  });
+  await assert.rejects(() => c.runtime.startRun({
+    actorContext: root, runRequestId: 'wp-run-2', adapterId: 'controlled-worker', text: 'x', riskLevel: 'low',
+    workId: work.workId,
+  }), (e) => e.code === 'RUNTIME_WORK_LINK_FAILED');
+  const workAfter = c.workPackages.get(root, { committeeId: seed.committeeId, workId: work.workId });
+  assert.equal(workAfter.status, 'draft');
 });

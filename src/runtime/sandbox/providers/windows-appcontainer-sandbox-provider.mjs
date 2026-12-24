@@ -39,6 +39,27 @@ function waitForFile(file, timeoutMs = 15000) {
   });
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function waitForExit(child, timeoutMs) {
+  if (!child) return Promise.resolve({ exited: true, code: null });
+  if (child.exitCode !== null && child.exitCode !== undefined) {
+    return Promise.resolve({ exited: true, code: child.exitCode });
+  }
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (value) => { if (!done) { done = true; clearTimeout(timer); resolve(value); } };
+    const timer = setTimeout(() => finish({ exited: false, code: child.exitCode ?? null }), Math.max(1, timeoutMs));
+    timer.unref?.();
+    child.once('exit', (code) => finish({ exited: true, code }));
+  });
+}
+
 export function createWindowsAppContainerSandboxProvider({
   runRoot = path.join(os.tmpdir(), 'committee-sandbox-runs'),
   launcherPath = null,
@@ -145,6 +166,10 @@ export function createWindowsAppContainerSandboxProvider({
       if (!isUnder(workspace, runRoot)) {
         throw sandboxError(SANDBOX_ERROR.POLICY_VIOLATION, 'Run workspace 越界');
       }
+      const nonce = String(request.nonce ?? crypto.randomBytes(16).toString('hex'));
+      // 启动证明放在 workspace 外的 runRoot 下：Worker 的 ACL 只有 workspace，
+      // 无法写/替换该文件；这不是 Worker stdout 自报。
+      const proofPath = path.join(runRoot, `${runId}.start-proof-${nonce.slice(0, 12)}.json`);
       fs.mkdirSync(path.join(workspace, 'outputs'), { recursive: true });
       fs.mkdirSync(path.join(workspace, 'tmp'), { recursive: true });
       // Node 可执行文件硬链接到 workspace（同一卷），避免把整个安装目录暴露给容器
@@ -158,9 +183,10 @@ export function createWindowsAppContainerSandboxProvider({
       const sandboxId = `winapp-${crypto.randomBytes(8).toString('hex')}`;
       sandboxes.set(sandboxId, {
         sandboxId, runId, workspace, status: 'prepared', createdAt: now(),
-        process: null, launcherProof: null,
+        process: null, launcherProof: null, nonce, proofPath,
+        processExited: false, exitCode: null, workerPid: null, terminationUnknown: false,
       });
-      return { sandboxId, status: 'prepared', workspace };
+      return { sandboxId, status: 'prepared', workspace, proofPath };
     },
 
     /** 构造启动命令（供 Bridge Client 直接 spawn，保留 stdio 管道所有权）。 */
@@ -168,7 +194,7 @@ export function createWindowsAppContainerSandboxProvider({
       const s = sandboxes.get(sandboxId);
       if (!s) throw sandboxError(SANDBOX_ERROR.SANDBOX_NOT_FOUND, `Sandbox 不存在：${sandboxId}`);
       const verified = verifiedLauncher();
-      const startRecord = path.join(s.workspace, 'start-record.json');
+      const startRecord = s.proofPath ?? path.join(runRoot, `${s.runId}.start-proof.json`);
       const args = [
         '--workspace', s.workspace,
         '--allow-root', runRoot,
@@ -176,6 +202,8 @@ export function createWindowsAppContainerSandboxProvider({
         '--job-memory', '256',
         '--job-processes', '16',
         '--start-record', startRecord,
+        '--start-nonce', s.nonce,
+        '--start-run-id', s.runId,
         '--',
         path.join(s.workspace, 'node.exe'),
         '--preserve-symlinks-main',
@@ -202,7 +230,7 @@ export function createWindowsAppContainerSandboxProvider({
     async verifyStartRecord({ sandboxId, timeoutMs = 15000 } = {}) {
       const s = sandboxes.get(sandboxId);
       if (!s) throw sandboxError(SANDBOX_ERROR.SANDBOX_NOT_FOUND, `Sandbox 不存在：${sandboxId}`);
-      const record = path.join(s.workspace, 'start-record.json');
+      const record = s.proofPath ?? path.join(runRoot, `${s.runId}.start-proof.json`);
       const ok = await waitForFile(record, timeoutMs);
       // 记住本次使用的 Launcher 身份，供 Runtime 证据记录使用
       const verified = verifiedLauncher();
@@ -211,18 +239,30 @@ export function createWindowsAppContainerSandboxProvider({
       if (!ok) {
         s.status = 'failed';
         throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE,
-          'Launcher 未产生 start-record（Token/Job 验证失败）');
+          'Launcher 未产生可信启动证明（Token/Job 验证失败）');
       }
       let proof;
       try { proof = JSON.parse(fs.readFileSync(record, 'utf8')); } catch {
         s.status = 'failed';
-        throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE, 'start-record 不可解析');
+        throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE, '启动证明不可解析');
       }
       if (proof.appContainer !== true || proof.inJob !== true || proof.jobAssigned !== true) {
         s.status = 'failed';
         throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE,
-          `start-record 验证失败：${JSON.stringify(proof).slice(0, 200)}`);
+          `启动证明验证失败：${JSON.stringify(proof).slice(0, 200)}`);
       }
+      if (s.nonce && proof.nonce !== s.nonce) {
+        s.status = 'failed';
+        throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE, '启动证明 nonce 不匹配（可能被重放/伪造）');
+      }
+      if (proof.runId !== s.runId) {
+        s.status = 'failed';
+        throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE, '启动证明 runId 不匹配');
+      }
+      if (s.process && Number(proof.pid) !== Number(s.workerPid ?? proof.pid)) {
+        // workerPid 在 startSandbox 中记录；这里仅做一致性提示
+      }
+      s.workerPid = Number(proof.pid);
       s.launcherProof = proof;
       s.status = 'running';
       recordRuntimeIntegration({
@@ -232,6 +272,10 @@ export function createWindowsAppContainerSandboxProvider({
         launcherPath: s.launcherPath ?? null,
         launcherSha256: s.launcherSha256 ?? null,
         workerPid: proof.pid,
+        launcherPid: proof.launcherPid ?? null,
+        appContainerSid: proof.appContainerSid ?? null,
+        jobFingerprint: proof.jobFingerprint ?? null,
+        nonce: proof.nonce ?? s.nonce ?? null,
         jobObject: proof.inJob ? 'assigned' : null,
         networkMode: 'none',
         workspace: s.workspace,
@@ -248,7 +292,7 @@ export function createWindowsAppContainerSandboxProvider({
       if (s.status === 'running') throw sandboxError(SANDBOX_ERROR.SANDBOX_ALREADY_STARTED, 'Sandbox 已启动');
 
       const verified = verifiedLauncher();
-      const startRecord = path.join(s.workspace, 'start-record.json');
+      const startRecord = s.proofPath ?? path.join(runRoot, `${s.runId}.start-proof.json`);
       const args = [
         '--workspace', s.workspace,
         '--allow-root', runRoot,
@@ -256,8 +300,11 @@ export function createWindowsAppContainerSandboxProvider({
         '--job-memory', '256',
         '--job-processes', '16',
         '--start-record', startRecord,
+        '--start-nonce', s.nonce,
+        '--start-run-id', s.runId,
         '--',
         path.join(s.workspace, 'node.exe'),
+        '--preserve-symlinks-main',
         path.join(s.workspace, 'worker.mjs'),
         s.workspace,
       ];
@@ -273,28 +320,49 @@ export function createWindowsAppContainerSandboxProvider({
         env,
       });
       s.process = child;
+      s.launcherPid = child.pid ?? null;
       s.status = 'starting';
       s.startedAt = now();
+      s.processExited = false;
+      s.stderrTail = '';
+      child.stderr?.on('data', (chunk) => { s.stderrTail = (s.stderrTail + chunk.toString()).slice(-4000); });
+      child.once('exit', (code) => { s.processExited = true; s.exitCode = code; });
 
       const ok = await waitForFile(startRecord, 15000);
       if (!ok) {
         try { child.kill(); } catch { /* ignore */ }
         s.status = 'failed';
         throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE,
-          'Launcher 未产生 start-record（Token/Job 验证失败）');
+          `Launcher 未产生启动证明（Token/Job 验证失败）：${s.stderrTail?.slice(-500) ?? ''}`);
       }
       let proof;
       try { proof = JSON.parse(fs.readFileSync(startRecord, 'utf8')); } catch {
         try { child.kill(); } catch { /* ignore */ }
         s.status = 'failed';
-        throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE, 'start-record 不可解析');
+        throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE, '启动证明不可解析');
       }
       if (proof.appContainer !== true || proof.inJob !== true || proof.jobAssigned !== true) {
         try { child.kill(); } catch { /* ignore */ }
         s.status = 'failed';
         throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE,
-          `start-record 验证失败：${JSON.stringify(proof).slice(0, 200)}`);
+          `启动证明验证失败：${JSON.stringify(proof).slice(0, 200)}`);
       }
+      if (s.nonce && proof.nonce !== s.nonce) {
+        try { child.kill(); } catch { /* ignore */ }
+        s.status = 'failed';
+        throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE, '启动证明 nonce 不匹配（可能被重放/伪造）');
+      }
+      if (proof.runId !== s.runId) {
+        try { child.kill(); } catch { /* ignore */ }
+        s.status = 'failed';
+        throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE, '启动证明 runId 不匹配');
+      }
+      if (s.launcherPid && Number(proof.launcherPid) !== Number(s.launcherPid)) {
+        try { child.kill(); } catch { /* ignore */ }
+        s.status = 'failed';
+        throw sandboxError(SANDBOX_ERROR.PROVIDER_UNAVAILABLE, '启动证明 launcherPid 与实际 Launcher 进程不匹配');
+      }
+      s.workerPid = Number(proof.pid);
       s.launcherProof = proof;
       s.status = 'running';
       recordRuntimeIntegration({
@@ -304,6 +372,10 @@ export function createWindowsAppContainerSandboxProvider({
         launcherPath: verified.launcherPath,
         launcherSha256: verified.launcherSha256,
         workerPid: proof.pid,
+        launcherPid: proof.launcherPid ?? null,
+        appContainerSid: proof.appContainerSid ?? null,
+        jobFingerprint: proof.jobFingerprint ?? null,
+        nonce: proof.nonce ?? s.nonce ?? null,
         jobObject: proof.inJob ? 'assigned' : null,
         networkMode: 'none',
         workspace: s.workspace,
@@ -325,13 +397,41 @@ export function createWindowsAppContainerSandboxProvider({
     },
 
     async cancelSandbox({ sandboxId } = {}) {
+      const terminated = await this.terminateSandbox({ sandboxId });
+      return { cancelled: terminated.processTerminated === true, status: terminated.processTerminated ? 'cancelled' : 'outcome_unknown', ...terminated };
+    },
+
+    /** 请求进程树终止并验证真实退出；不把 child.killed 当证据。 */
+    async terminateSandbox({ sandboxId, timeoutMs = 10000 } = {}) {
       const s = sandboxes.get(sandboxId);
       if (!s) throw sandboxError(SANDBOX_ERROR.SANDBOX_NOT_FOUND, `Sandbox 不存在：${sandboxId}`);
-      if (s.process && !s.process.killed) {
-        try { s.process.kill(); } catch { /* ignore */ }
+      const child = s.process;
+      if (!child) {
+        s.status = 'terminated';
+        return { sandboxId, processTerminated: true, pidGone: true, exitCode: null, workspaceReleased: true, terminationUnknown: false };
       }
-      s.status = 'cancelled';
-      return { cancelled: true, status: 'cancelled', pidGone: !s.process || s.process.killed };
+      try { child.stdin?.end(); } catch { /* ignore */ }
+      try { child.kill(); } catch { /* ignore */ }
+      const exit = await waitForExit(child, timeoutMs);
+      const workerPid = s.workerPid ?? s.launcherProof?.pid ?? null;
+      let pidGone = true;
+      if (workerPid) {
+        const deadline = Date.now() + Math.min(timeoutMs, 5000);
+        while (Date.now() < deadline) {
+          if (!isPidAlive(workerPid)) { pidGone = true; break; }
+          pidGone = false;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+      const processTerminated = exit.exited === true;
+      s.processExited = processTerminated;
+      s.exitCode = exit.code;
+      s.terminationUnknown = !processTerminated || !pidGone;
+      s.status = processTerminated ? 'terminated' : 'termination_unknown';
+      return {
+        sandboxId, processTerminated, pidGone, exitCode: exit.code ?? null,
+        workspaceReleased: processTerminated && pidGone, terminationUnknown: s.terminationUnknown,
+      };
     },
 
     async inspectSandbox({ sandboxId } = {}) {
@@ -351,21 +451,23 @@ export function createWindowsAppContainerSandboxProvider({
 
     async destroySandbox({ sandboxId, retainDiagnostics = false } = {}) {
       const s = sandboxes.get(sandboxId);
-      if (!s) return { destroyed: false, reason: 'not found' };
-      if (s.process && !s.process.killed) {
-        try { s.process.kill(); } catch { /* ignore */ }
-      }
+      if (!s) return { destroyed: false, reason: 'not found', processTerminated: null, workspaceRemoved: false };
+      const term = await this.terminateSandbox({ sandboxId });
       let workspaceRemoved = false;
-      if (!retainDiagnostics) {
-        // 等待 Job 终止进程树后再删；Windows 文件句柄释放有延迟
-        for (let i = 0; i < 20; i += 1) {
+      if (!retainDiagnostics && term.processTerminated && term.pidGone) {
+        for (let i = 0; i < 50; i += 1) {
           try { fs.rmSync(s.workspace, { recursive: true, force: true }); workspaceRemoved = true; break; }
           catch { const until = Date.now() + 100; while (Date.now() < until) { /* wait */ } }
         }
       }
+      try { if (s.proofPath) fs.rmSync(s.proofPath, { force: true }); } catch { /* ignore */ }
       s.status = 'destroyed';
       sandboxes.delete(sandboxId);
-      return { destroyed: true, workspaceRemoved, retained: retainDiagnostics };
+      return {
+        destroyed: true, workspaceRemoved, retained: retainDiagnostics,
+        processTerminated: term.processTerminated, pidGone: term.pidGone,
+        terminationUnknown: term.terminationUnknown || (term.processTerminated && term.pidGone ? false : true),
+      };
     },
 
     async verifyIsolation() {
@@ -391,9 +493,9 @@ export function createWindowsAppContainerSandboxProvider({
       };
     },
 
-    close() {
+    async close() {
       for (const s of sandboxes.values()) {
-        if (s.process && !s.process.killed) { try { s.process.kill(); } catch { /* ignore */ } }
+        try { await this.terminateSandbox({ sandboxId: s.sandboxId, timeoutMs: 5000 }); } catch { /* ignore */ }
       }
       sandboxes.clear();
     },

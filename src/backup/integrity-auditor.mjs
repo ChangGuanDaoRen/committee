@@ -379,6 +379,15 @@ export function auditWork({ workStore, runStore = null, knowledgeStore = null, a
   let proposalLinks = 0;
 
   for (const w of workStore.listWorks({})) {
+    const criteria = Array.isArray(w.acceptanceCriteria) ? w.acceptanceCriteria : [];
+    const unmet = criteria.filter((c) => c.required && c.status !== 'satisfied');
+    if (['review_required', 'completed'].includes(w.status) && unmet.length > 0) {
+      out.push({
+        domain: AUDIT_DOMAIN.WORK, code: 'WORK_ACCEPTANCE_CRITERIA_UNMET', severity: 'error',
+        message: `WorkPackage ${w.workId} 进入 ${w.status} 但 Acceptance Criteria 未满足`,
+        details: { workId: w.workId, unmet: unmet.map((c) => c.criterionId) },
+      });
+    }
     if (w.contextManifestId) {
       const m = typeof workStore.getManifest === 'function' ? workStore.getManifest(w.contextManifestId) : null;
       if (!m) {

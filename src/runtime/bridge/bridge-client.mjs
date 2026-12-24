@@ -52,13 +52,15 @@ export function spawnBridgeWorker({
   spawnArgs = null,
   spawnEnv = null,
   onModelRequest = null,
+  existingChild = null,
+  onProtocolViolation = null,
 } = {}) {
   const command = spawnCommand ?? process.execPath;
   const args = spawnArgs ?? [workerPath];
   const childEnv = spawnEnv
     ? { ...spawnEnv }
     : { ...pickEnv(env), COMMITTEE_MY_AGENT_ROOT: myAgentRoot };
-  const child = spawn(command, args, {
+  const child = existingChild ?? spawn(command, args, {
     cwd,
     shell: false,
     windowsHide: true,
@@ -78,38 +80,88 @@ export function spawnBridgeWorker({
     modelRequests: [],
   };
 
+  // waiter: type → Map<id, {resolve,reject,timer,signal,onAbort}>
   const waiters = new Map();
+  let waiterSeq = 0;
 
-  function settle(type, payload) {
-    const list = waiters.get(type) ?? [];
-    waiters.delete(type);
-    for (const resolve of list) resolve(payload);
+  function removeWaiter(type, id) {
+    const map = waiters.get(type);
+    if (!map) return null;
+    const entry = map.get(id);
+    if (!entry) return null;
+    map.delete(id);
+    if (entry.timer) clearTimeout(entry.timer);
+    if (entry.signal && entry.onAbort) entry.signal.removeEventListener?.('abort', entry.onAbort);
+    if (map.size === 0) waiters.delete(type);
+    return entry;
   }
 
-  function waitFor(type, timeoutMs) {
+  function rejectWaiter(type, id, error) {
+    const entry = removeWaiter(type, id);
+    if (entry) entry.reject(error);
+  }
+
+  function settle(type, payload) {
+    const map = waiters.get(type);
+    if (!map) return;
+    for (const [id, entry] of [...map.entries()]) {
+      removeWaiter(type, id);
+      entry.resolve(payload);
+    }
+  }
+
+  function waitFor(type, timeoutMs, { signal = null } = {}) {
+    const id = ++waiterSeq;
     return new Promise((resolve, reject) => {
-      const list = waiters.get(type) ?? [];
-      list.push(resolve);
-      waiters.set(type, list);
+      const entry = { resolve, reject, timer: null, signal, onAbort: null };
+      entry.onAbort = () => rejectWaiter(type, id, new RuntimeError(`等待 ${type} 被取消`, {
+        code: RUNTIME_ERROR.OUTCOME_UNKNOWN, details: { type },
+      }));
+      if (signal) {
+        if (signal.aborted) { rejectWaiter(type, id, new RuntimeError(`等待 ${type} 已取消`, { code: RUNTIME_ERROR.OUTCOME_UNKNOWN })); return; }
+        signal.addEventListener('abort', entry.onAbort, { once: true });
+      }
+      const map = waiters.get(type) ?? new Map();
+      map.set(id, entry);
+      waiters.set(type, map);
       if (timeoutMs) {
-        setTimeout(() => reject(new RuntimeError(`等待 ${type} 超时`, {
-          code: RUNTIME_ERROR.BRIDGE_TIMEOUT, details: { type },
-        })), timeoutMs).unref?.();
+        entry.timer = setTimeout(() => {
+          rejectWaiter(type, id, new RuntimeError(`等待 ${type} 超时`, {
+            code: RUNTIME_ERROR.BRIDGE_TIMEOUT, details: { type },
+          }));
+        }, timeoutMs);
+        entry.timer.unref?.();
       }
     });
   }
 
+  function rejectAllWaiters(error) {
+    for (const [type, map] of [...waiters.entries()]) {
+      for (const id of [...map.keys()]) rejectWaiter(type, id, error);
+    }
+  }
+
   function send(message) {
-    if (state.exited) {
-      throw new RuntimeError('Worker 已退出，无法发送消息', { code: RUNTIME_ERROR.WORKER_CRASHED });
+    if (state.exited || child.stdin.destroyed || child.stdin.writableEnded) {
+      throw new RuntimeError('Worker 已退出或 stdin 已关闭，无法发送消息', { code: RUNTIME_ERROR.WORKER_CRASHED });
     }
     child.stdin.write(encodeMessage(message));
   }
+  child.stdin.on('error', () => { /* Worker 已退出时的 EPIPE；状态由 exit 处理 */ });
 
   const decoder = createLineDecoder({
     onMessage: async (msg) => {
+      if (!msg || typeof msg !== 'object' || typeof msg.messageId !== 'string' || typeof msg.type !== 'string') {
+        state.protocolViolations.push({ code: 'PROTOCOL_INVALID_MESSAGE' });
+        if (typeof onProtocolViolation === 'function') onProtocolViolation({ code: 'PROTOCOL_INVALID_MESSAGE' });
+        return;
+      }
       // 重复 messageId 不重复处理
-      if (state.seenMessageIds.has(msg.messageId)) return;
+      if (state.seenMessageIds.has(msg.messageId)) {
+        state.protocolViolations.push({ code: 'DUPLICATE_MESSAGE_ID', messageId: msg.messageId });
+        if (typeof onProtocolViolation === 'function') onProtocolViolation({ code: 'DUPLICATE_MESSAGE_ID', messageId: msg.messageId });
+        return;
+      }
       state.seenMessageIds.add(msg.messageId);
 
       switch (msg.type) {
@@ -249,7 +301,11 @@ export function spawnBridgeWorker({
   child.on('exit', (code) => {
     state.exited = true;
     state.exitCode = code;
+    // 先唤醒 exit 等待者，再拒绝所有业务等待者：Worker 已死，不能再等业务消息。
     settle('exit', { code });
+    rejectAllWaiters(new RuntimeError(`Worker 已退出（code=${code}）`, {
+      code: RUNTIME_ERROR.WORKER_CRASHED, details: { exitCode: code },
+    }));
   });
 
   /** 握手。 */
@@ -260,34 +316,53 @@ export function spawnBridgeWorker({
   }
 
   /** 派发 Run。 */
-  async function startRun({ runId, text, proof, invocationContext, modelConfig, memberDir, sessionId }) {
+  async function startRun({ runId, text, proof, invocationContext, modelConfig, memberDir, sessionId, budget = null }) {
     send(makeMessage({
       type: 'run.start',
       runId,
-      payload: { runId, text, proof, invocationContext, modelConfig, memberDir, sessionId },
+      payload: { runId, text, proof, invocationContext, modelConfig, memberDir, sessionId, budget },
     }));
     return waitFor('run.accepted', handshakeTimeoutMs);
   }
 
   /** 等待 Run 终态（completed/failed/cancelled 任一）。 */
-  async function waitForTerminal(timeoutMs) {
-    const done = Promise.race([
-      waitFor('run.completed', timeoutMs),
-      waitFor('run.failed', timeoutMs),
-      waitFor('run.cancelled', timeoutMs),
-      waitFor('exit', timeoutMs),
-    ]);
-    return done;
+  async function waitForTerminal(timeoutMs, { signal = null } = {}) {
+    const controllers = [];
+    const make = (type) => {
+      const local = new AbortController();
+      controllers.push(local);
+      return waitFor(type, timeoutMs, { signal: local.signal });
+    };
+    try {
+      return await Promise.race([
+        make('run.completed'), make('run.failed'), make('run.cancelled'), make('exit'),
+      ]);
+    } finally {
+      for (const c of controllers) c.abort(new Error('terminal already settled'));
+    }
   }
 
-  async function shutdown() {
-    try { send(makeMessage({ type: 'bridge.shutdown', payload: {} })); } catch { /* 已退出 */ }
+  async function shutdown(timeoutMs = 5000) {
+    try { if (child.stdin.writable && !child.stdin.writableEnded) send(makeMessage({ type: 'bridge.shutdown', payload: {} })); } catch { /* 已退出 */ }
     try { child.stdin.end(); } catch { /* 已关闭 */ }
-    // 给进程一点时间正常退出，否则强制终止
-    await new Promise((resolve) => {
-      const timer = setTimeout(() => { try { child.kill(); } catch { /* 忽略 */ } resolve(); }, 2000);
-      child.once('exit', () => { clearTimeout(timer); resolve(); });
+    const exit = await new Promise((resolve) => {
+      if (state.exited) return resolve({ exited: true, code: state.exitCode });
+      let done = false;
+      const finish = (v) => { if (!done) { done = true; clearTimeout(timer); resolve(v); } };
+      const timer = setTimeout(() => finish({ exited: false, code: null }), timeoutMs);
+      timer.unref?.();
+      child.once('exit', (code) => finish({ exited: true, code }));
     });
+    if (!exit.exited) {
+      try { child.kill(); } catch { /* ignore */ }
+      await new Promise((resolve) => {
+        if (state.exited) return resolve();
+        const timer = setTimeout(resolve, 3000);
+        child.once('exit', () => { clearTimeout(timer); resolve(); });
+      });
+    }
+    rejectAllWaiters(new RuntimeError('Bridge 已关闭', { code: RUNTIME_ERROR.WORKER_CRASHED }));
+    return { ...exit, stateExited: state.exited };
   }
 
   return {
@@ -300,5 +375,11 @@ export function spawnBridgeWorker({
     send,
     shutdown,
     kill() { try { child.kill(); } catch { /* 忽略 */ } },
+    close() {
+      rejectAllWaiters(new RuntimeError('Bridge 已关闭', { code: RUNTIME_ERROR.WORKER_CRASHED }));
+      try { child.stdin.end(); } catch { /* ignore */ }
+      try { child.kill(); } catch { /* ignore */ }
+    },
+    get pendingWaiterCount() { return [...waiters.values()].reduce((n, m) => n + m.size, 0); },
   };
 }

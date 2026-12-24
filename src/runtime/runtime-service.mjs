@@ -57,10 +57,13 @@ export function createRuntimeService({
   mode,
   now = () => Date.now(),
   artifactDir,
+  maxConcurrentRuns = 1,
+  workPackageService = null,
   // Run 创建（RunRequested 落库）后立刻回调，供调用方绑定该 Run 的 ActorContext。
   // 必须早于派发：Worker 可能在 startRun 返回前就发出工具请求。
   onRunCreated = null,
 }) {
+  let workPackageServiceRef = workPackageService;
   const proofs = createRunProofStore({ now });
   const artifacts = openArtifactStore({ dir: artifactDir, runStore });
 
@@ -86,7 +89,8 @@ export function createRuntimeService({
    * @param {string} [params.riskLevel='low']
    */
   async function startRun({
-    actorContext, runRequestId, adapterId, committeeId = null, text, metadata = null, riskLevel = 'low',
+    actorContext, runRequestId, adapterId, committeeId = null, text, metadata = null, riskLevel = 'low', workId = null,
+    maxWallClockMs = null,
   } = {}) {
     // ---- 1) 身份（实例绑定校验）----
     const context = assertContext(actorContext);
@@ -98,9 +102,8 @@ export function createRuntimeService({
     if (typeof text !== 'string') {
       throw new RuntimeError('text 必须是字符串', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
     }
-
     // ---- 2) 幂等 ----
-    const fingerprint = runRequestFingerprint({ principalId, membershipId: null, committeeId, adapterId, text, metadata });
+    const fingerprint = runRequestFingerprint({ principalId, membershipId: null, committeeId, adapterId, text, metadata: { ...(metadata ?? {}), workId } });
     const priorRunId = requestIndex.get(runRequestId);
     if (priorRunId) {
       const prior = runStore.getRun(priorRunId);
@@ -114,6 +117,14 @@ export function createRuntimeService({
         // 同请求重复提交：返回既有 Run，不重复启动
         return { runId: prior.runId, status: prior.status, replay: true, run: prior };
       }
+    }
+
+    const activeStatuses = new Set(['requested', 'queued', 'dispatching', 'accepted', 'running', 'waiting', 'cancelling', 'resuming']);
+    const activeRuns = runStore.listRuns().filter((r) => activeStatuses.has(r.status));
+    if (activeRuns.length >= maxConcurrentRuns) {
+      throw new RuntimeError(`并发 Run 已达上限 ${maxConcurrentRuns}`, {
+        code: 'RUNTIME_CONCURRENCY_LIMIT', details: { maxConcurrentRuns, activeRunIds: activeRuns.map((r) => r.runId) },
+      });
     }
 
     // ---- 3) 组织快照 + 组织门禁 ----
@@ -186,6 +197,7 @@ export function createRuntimeService({
       requestId: runRequestId,
       requestFingerprint: fingerprint,
       text,
+      workId,
     };
 
     // ---- RunRequested 与 Outbox 必须在**同一事务**提交 ----
@@ -224,6 +236,24 @@ export function createRuntimeService({
     // 关键：在派发之前绑定上下文，否则 Worker 的工具请求会因找不到上下文被拒
     if (typeof onRunCreated === 'function') {
       try { onRunCreated({ runId, actorContext: context }); } catch { /* 绑定失败不阻断启动 */ }
+    }
+
+    // ---- 5.5) WorkPackage 预先绑定：必须在真实派发（produce side effects）之前 ----
+    let workBinding = null;
+    if (workId) {
+      try {
+        if (!workPackageServiceRef) throw new RuntimeError('未配置 WorkPackage 服务', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
+        workBinding = workPackageServiceRef.linkRun({ workId, runId, actorRef: `principal:${principalId}` });
+      } catch (error) {
+        runStore.updateOutboxState(commandId, 'blocked', { error: `WORK_LINK_FAILED: ${String(error?.message ?? error).slice(0, 160)}` });
+        appendRunEvent({
+          runId, eventType: 'RunFailed', adapterId: resolved.record.adapterId,
+          payload: { errorCode: 'WORK_LINK_FAILED', detail: String(error?.message ?? error).slice(0, 200) },
+        });
+        throw new RuntimeError('WorkPackage 与 Run 绑定失败，拒绝派发（无副作用）', {
+          code: 'RUNTIME_WORK_LINK_FAILED', details: { runId, workId }, cause: error,
+        });
+      }
     }
 
     // ---- 6) prepare ----
@@ -268,7 +298,10 @@ export function createRuntimeService({
         text,
         invocationContext,
         proof,
-        metadata,
+        metadata: {
+          ...(metadata ?? {}), workId,
+          deadlineAt: Date.parse(runStore.getRun(runId)?.createdAt ?? '') + Number(maxWallClockMs ?? metadata?.maxWallClockMs ?? 120000),
+        },
       });
     } catch (error) {
       // 启动异常：无法确定是否已产生副作用 → outcome_unknown，不盲目重试
@@ -303,7 +336,7 @@ export function createRuntimeService({
     await advanceFromAdapter(runId, resolved.record, externalRunId);
 
     const run = runStore.getRun(runId);
-    return { runId, status: run?.status ?? null, replay: false, run };
+    return { runId, status: run?.status ?? null, replay: false, run, workBinding };
   }
 
   /**
@@ -659,9 +692,12 @@ export function createRuntimeService({
     };
   }
 
+  function setWorkPackageService(service) { workPackageServiceRef = service; }
+
   return Object.freeze({
     createToolProxyHandler,
     startRun,
+    setWorkPackageService,
     cancelRun,
     resumeRun,
     inspectRun,

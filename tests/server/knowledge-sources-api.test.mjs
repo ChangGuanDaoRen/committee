@@ -189,14 +189,14 @@ test('SV10-9：实例状态不含路径', async (t) => {
   assert.equal(JSON.stringify(r.body).includes('C:\\\\'), false);
 });
 
-test('SV10-10：就绪度返回 11 个维度，production 不为 ok', async (t) => {
+test('SV10-10：就绪度返回 13 个维度，production 不为 ok', async (t) => {
   const { base } = await setup(t);
   const { sid } = await login(base);
   const r = await getJson(base, sid, '/api/v1/readiness');
   assert.equal(r.status, 200);
   const keys = Object.keys(r.body.dimensions);
-  // POC-11 新增 native_windows_sandbox_readiness → 12 个维度
-  assert.equal(keys.length, 12);
+  // POC-11 native_windows_sandbox_readiness + POC-12.1 agent_engine_readiness → 13 个维度
+  assert.equal(keys.length, 13);
   assert.equal(r.body.dimensions.production_readiness.status, 'not_ready');
   assert.equal(r.body.productionReady, false);
   // 明确的阻塞维度必须如实出现

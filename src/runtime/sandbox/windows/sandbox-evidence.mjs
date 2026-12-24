@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { computeExecutionBuildManifest } from '../../evidence/execution-build-manifest.mjs';
 
 export const SANDBOX_EVIDENCE_SCHEMA_VERSION = 1;
 
@@ -83,15 +84,11 @@ export function sha256File(file) {
   return hash.digest('hex');
 }
 
-/** 源码哈希：launcher + probe 两个文件的内容，顺序固定。 */
+/** 源码哈希：完整 Execution Build Manifest（所有安全相关 Runtime 文件）。 */
 export function computeSourceHash() {
+  const manifest = computeExecutionBuildManifest();
   const hash = crypto.createHash('sha256');
-  for (const file of [launcherSourcePath(), probeSourcePath()]) {
-    hash.update(path.basename(file));
-    hash.update('\0');
-    hash.update(fs.readFileSync(file));
-    hash.update('\0');
-  }
+  hash.update(`${manifest.version}\0${manifest.hash}`);
   return hash.digest('hex');
 }
 

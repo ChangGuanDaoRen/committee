@@ -82,6 +82,7 @@ import { createModelProviderRegistry } from './runtime/model/provider-registry.m
 import { createFakeModelProvider } from './runtime/model/fake-model-provider.mjs';
 import { createOpenAiCompatibleProvider } from './runtime/model/openai-compatible-provider.mjs';
 import { createModelBroker } from './runtime/model/model-broker.mjs';
+import { createFileLedgerStore } from './runtime/model/usage-ledger-store.mjs';
 import { createObsidianRequestScheduler } from './knowledge/cli/obsidian-request-scheduler.mjs';
 import { createScheduledAdapter } from './knowledge/cli/scheduled-adapter.mjs';
 import {
@@ -338,7 +339,10 @@ export function openCommittee({
         baseUrl: cfg.baseUrl,
         model: cfg.model ?? 'gpt-4o-mini',
         apiKey: cfg.apiKey ?? null,
+        credentialProvider: cfg.credentialProvider ?? null,
+        allowedHosts: cfg.allowedHosts ?? null,
         testOnly: cfg.testOnly === true,
+        requestOverride: cfg.requestOverride ?? null,
       }), { testOnly: cfg.testOnly === true });
     }
   }
@@ -360,9 +364,12 @@ export function openCommittee({
       maxAgeDays: windowsSandboxOption.maxAgeDays ?? 7,
     });
     const providerId = windowsSandboxOption.providerId ?? 'fake-model';
+    const ledgerStore = createFileLedgerStore({ dir: path.join(path.dirname(file), 'model-usage') });
     modelBroker = createModelBroker({
       registry: modelRegistry,
       getRun: (runId) => runStore.getRun(runId),
+      loadLedger: (runId) => ledgerStore.load(runId),
+      saveLedger: (runId, snapshot) => ledgerStore.save(runId, snapshot),
       mode,
       allowedProviderIds: [providerId],
       defaultBudget: windowsSandboxOption.budget ?? {},
@@ -715,6 +722,7 @@ export function openCommittee({
     getRunStatus: (runId) => runStore.getRun(runId),
     now,
   });
+  runtime.setWorkPackageService(workService);
 
   // POC-11.1：跨 Store 对账（只读扫描；apply 只记事件，不自动改状态）
   const workReconciler = createWorkReconciler({
@@ -1126,6 +1134,7 @@ export function openCommittee({
         allowedSourceIds: input.allowedSourceIds ?? [],
         createdBy: actorRef,
         workId: input.workId ?? null,
+        acceptanceCriteria: input.acceptanceCriteria ?? [],
       });
     },
     get: (actorContext, input = {}) => {
@@ -1156,6 +1165,20 @@ export function openCommittee({
     prepare: (actorContext, input = {}) => {
       workGate(actorContext, 'knowledge.work.manage', input.committeeId);
       return workService.prepare({ workId: input.workId, actorRef: `principal:${actorContext.principalId}` });
+    },
+    setAcceptanceCriteria: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      return workService.setAcceptanceCriteria({
+        workId: input.workId, criteria: input.criteria ?? [], actorRef: `principal:${actorContext.principalId}`,
+      });
+    },
+    criteria: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.read', input.committeeId);
+      return workService.getAcceptanceCriteria(input.workId);
+    },
+    evaluateCriteria: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.read', input.committeeId);
+      return workService.evaluateAcceptanceCriteria({ workId: input.workId });
     },
     linkRun: (actorContext, input = {}) => {
       workGate(actorContext, 'knowledge.work.manage', input.committeeId);
@@ -1194,7 +1217,10 @@ export function openCommittee({
     complete: (actorContext, input = {}) => {
       // POC-12：完成/复核需要独立的 review 动作，执行主体（Agent）默认没有
       workGate(actorContext, 'knowledge.work.review', input.committeeId);
-      return workService.complete({ workId: input.workId, actorRef: `principal:${actorContext.principalId}` });
+      return workService.complete({
+        workId: input.workId, actorRef: `principal:${actorContext.principalId}`,
+        reviewConfirmed: input.reviewConfirmed === true,
+      });
     },
     cancel: (actorContext, input = {}) => {
       workGate(actorContext, 'knowledge.work.manage', input.committeeId);
@@ -1264,7 +1290,7 @@ export function openCommittee({
   });
 
   /**
-   * POC-10：11 个就绪度维度。
+   * POC-10/12.1：13 个就绪度维度。
    *
    * 全部由真实探测计算：CLI 能力、已注册来源、锁状态、Root、治理激活。
    * 任何阻塞维度都会让 production_readiness 保持 not_ready。
@@ -1297,6 +1323,8 @@ export function openCommittee({
       importsLocked: true,
       externalRuntimeVerified: runtimeIntegration.status === 'valid',
       sqliteEncrypted: false,
+      agentEngineReadiness: 'not_verified',
+      agentEngineDetail: 'POC-12.1 Controlled Worker 多轮 Fixture；真实 my-agent Agent Loop 未接入（旧项目只读）',
       nativeSandboxReadiness: (() => {
         try { return probeWindowsSandbox().readiness; } catch { return 'not_verified'; }
       })(),
@@ -1715,7 +1743,10 @@ export function openCommittee({
           runActorContexts.set(pendingKey, params.actorContext);
         }
         try {
-          const result = await runtime.startRun(params);
+          const result = await runtime.startRun({
+            ...params,
+            maxWallClockMs: params?.maxWallClockMs ?? windowsSandboxOption?.budget?.maxWallClockMs ?? null,
+          });
           if (result?.runId && params?.actorContext) {
             runActorContexts.set(result.runId, params.actorContext);
           }
@@ -1893,7 +1924,7 @@ export function openCommittee({
         return dataDirLock.recover(options);
       },
     }),
-    // POC-10：11 个就绪度维度（真实探测）
+    // POC-10/12.1：13 个就绪度维度（真实探测）
     readiness: () => computeReadiness(),
     // journal / approvals 是运行期基础设施，只读能力通过 queries 暴露；
     // 不把可写对象直接交给调用方。

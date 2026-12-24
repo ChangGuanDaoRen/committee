@@ -106,3 +106,22 @@ test('WI3：Worker 只看到 AppContainer Token 与 Job（Launcher 证明）', {
   assert.equal(record.launcherProof.inJob, true);
   assert.equal(record.launcherProof.jobAssigned, true);
 });
+
+test('WI4：Worker Workspace 内的伪造 start-record 不能冒充可信启动证明', { skip: shouldSkip ? 'Windows sandbox evidence 不可用' : false }, async (t) => {
+  const { createWindowsAppContainerSandboxProvider } = await import('../../src/runtime/sandbox/providers/windows-appcontainer-sandbox-provider.mjs');
+  const dir = tmp(t);
+  const provider = createWindowsAppContainerSandboxProvider({ runRoot: path.join(dir, 'runs'), evidencePath: defaultEvidencePath() });
+  const prepared = await provider.prepareSandbox({ runId: 'run-tamper-1', nonce: 'nonce-real' });
+  // 证明文件必须在 Workspace 外；Worker 只能写 Workspace
+  assert.equal(prepared.proofPath.startsWith(path.join(dir, 'runs') + path.sep), true);
+  assert.equal(path.relative(path.dirname(prepared.workspace), prepared.proofPath).startsWith('..'), false);
+  assert.equal(path.resolve(prepared.proofPath).startsWith(path.resolve(prepared.workspace) + path.sep), false);
+  fs.writeFileSync(path.join(prepared.workspace, 'start-record.json'), JSON.stringify({
+    runId: 'run-tamper-1', nonce: 'nonce-real', appContainer: true, inJob: true, jobAssigned: true,
+  }));
+  fs.writeFileSync(prepared.proofPath, JSON.stringify({
+    runId: 'run-tamper-1', nonce: 'wrong-nonce', appContainer: true, inJob: true, jobAssigned: true,
+  }));
+  await assert.rejects(() => provider.verifyStartRecord({ sandboxId: prepared.sandboxId, timeoutMs: 1000 }), /nonce/);
+  await provider.close();
+});

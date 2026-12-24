@@ -56,7 +56,8 @@ try {
 
   c = makeInstance(rootDir, 'org', [
     { text: JSON.stringify({ type: 'tool_call', toolId: 'knowledge.read', args: { sourceId: 'vault-a', path: 'notes/a.md' } }) },
-    { text: JSON.stringify({ type: 'final', text: '任务完成：notes/a.md 的核心内容已整理。' }) },
+    { text: JSON.stringify({ type: 'tool_call', toolId: 'knowledge.read', args: { sourceId: 'vault-a', path: 'notes/a.md' } }) },
+    { text: JSON.stringify({ type: 'final', text: '任务完成：notes/a.md 的核心内容已整理（两轮工具调用）。' }) },
   ]);
 
   group('打开 Committee test_only 实例');
@@ -91,14 +92,19 @@ try {
   group('创建合成 Project');
   kv('projects', c.knowledgeSources.listProjects(agent, { committeeId: seed.committeeId }).map((p) => p.projectId).join(', '));
   group('创建 WorkPackage');
+  const criteria = [
+    { criterionId: 'ac-artifact', description: '生成 result.md 产物', verificationKind: 'artifact_exists', required: true },
+    { criterionId: 'ac-run-terminal', description: 'Run 必须终态', verificationKind: 'run_terminal', required: true },
+    { criterionId: 'ac-review', description: '独立人工复核', verificationKind: 'manual_review', required: true },
+  ];
   const work = c.workPackages.create(agent, {
     committeeId: seed.committeeId, projectId: 'proj-a', title: 'POC-12 受控执行',
     objective: '读取 notes/a.md 并总结', allowedSourceIds: ['vault-a'],
+    acceptanceCriteria: criteria,
   });
   kv('workId / 状态', `${work.workId} / ${work.status}`);
   group('填写 Objective 与 Acceptance Criteria');
-  const criteria = ['读取 notes/a.md', '生成 result.md', '进入 review_required'];
-  kv('acceptanceCriteria', criteria.join(' / '));
+  kv('acceptanceCriteria', criteria.map((c) => c.criterionId).join(' / '));
   group('生成 Context Manifest');
   const doc = await c.knowledgeSources.getDocument(agent, { committeeId: seed.committeeId, sourceId: 'vault-a', path: 'notes/a.md' });
   const manifest = c.workPackages.setContext(agent, {
@@ -136,6 +142,7 @@ try {
   group('创建 Run（双门禁 + Sandbox Evidence）');
   const run = await c.runtime.startRun({
     actorContext: agent, runRequestId: 'poc12-run-1', adapterId: 'controlled-worker', text: '读取 notes/a.md 并总结', riskLevel: 'low',
+    workId: work.workId,
   });
   kv('runId / 状态', `${run.runId} / ${run.status}`);
   group('验证 Organization Gate');
@@ -170,9 +177,11 @@ try {
   group('校验 Artifact Hash');
   kv('sha256', artifacts[0]?.sha256 ?? '—');
   group('WorkPackage 关联 Artifact');
-  c.workPackages.linkRun(agent, { committeeId: seed.committeeId, workId: work.workId, runId: run.runId });
   c.workPackages.linkArtifact(agent, { committeeId: seed.committeeId, workId: work.workId, artifactId: artifacts[0].artifactId });
-  kv('links', 'run + artifact');
+  kv('links', 'run(已预绑定) + artifact');
+  group('验收标准证据评估');
+  const evaluated = c.workPackages.evaluateCriteria(agent, { committeeId: seed.committeeId, workId: work.workId });
+  kv('criteria', evaluated.map((x) => `${x.criterionId}:${x.status}`).join(' / '));
   group('执行 Integrity Audit');
   const audit = c.__internal.integrityAudit();
   kv('audit ok / work findings', `${audit.ok} / ${audit.domains.work}`);
@@ -186,6 +195,17 @@ try {
   kv('reviewRequired', 'YES');
   group('验证 Agent 不能自行批准');
   kv('agent complete', (() => { try { c.workPackages.complete(agent, { committeeId: seed.committeeId, workId: work.workId }); return 'ALLOWED（异常）'; } catch (e) { return e.code; } })());
+  group('模拟独立人工复核');
+  const reviewMem = c.__internal.store.readSnapshot().memberships.find((m) => m.principal_id === seed.rootPrincipal && m.status === 'active');
+  c.commands.issueMandate(rootCtx, {
+    granteePrincipalId: seed.rootPrincipal, committeeId: seed.committeeId, membershipId: reviewMem.membership_id,
+    actions: ['knowledge.work.review'], toolIds: [],
+    resourceScope: { resourceTypes: ['committee'], resourceIds: [], dataDomains: [], sourceIds: [] },
+    constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
+    validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
+  });
+  const completed = c.workPackages.complete(rootCtx, { committeeId: seed.committeeId, workId: work.workId, reviewConfirmed: true });
+  kv('human review complete', completed.status);
   group('模拟 Model Broker 超时');
   const dir2 = path.join(rootDir, 'timeout');
   fs.mkdirSync(dir2, { recursive: true });

@@ -15,6 +15,7 @@ export const READINESS_DIMENSIONS = Object.freeze([
   'governance_readiness',
   'external_runtime_execution_readiness',
   'native_windows_sandbox_readiness',
+  'agent_engine_readiness',
   'production_readiness',
 ]);
 
@@ -38,6 +39,7 @@ export const DIMENSION_STATUS = Object.freeze({
   LOCK_UNHEALTHY: 'instance_lock_unhealthy',
   OS_ISOLATION_UNVERIFIED: 'os_isolation_unverified',
   SANDBOX_NOT_VERIFIED: 'native_sandbox_not_verified',
+  AGENT_ENGINE_NOT_VERIFIED: 'agent_engine_not_verified',
   NOT_READY: 'not_ready',
 });
 
@@ -59,7 +61,7 @@ function cliStateToStatus(state) {
 }
 
 /**
- * 计算 11 个就绪度维度。
+ * 计算 13 个就绪度维度。
  *
  * @param {object} facts 真实探测结果
  */
@@ -77,6 +79,8 @@ export function computeReadinessDimensions({
   externalRuntimeVerified = false,
   sqliteEncrypted = false,
   nativeSandboxReadiness = 'not_verified',
+  agentEngineReadiness = 'not_verified',
+  agentEngineDetail = 'Controlled Worker fixture；真实 my-agent Agent Loop 未接入',
 } = {}) {
   const lockHealthy = lockState === 'held' || lockState === null;
   const dims = {
@@ -129,6 +133,11 @@ export function computeReadinessDimensions({
         ? 'Windows 原生隔离已通过全部 12 项真实测试判据（未接入生产 Runtime）'
         : `Windows 原生隔离未验证（${nativeSandboxReadiness}）：仍有未验证判据，生产 Runtime 继续 fail-closed`,
       { nativeSandboxReadiness },
+    ),
+    agent_engine_readiness: dim(
+      agentEngineReadiness === 'verified' ? DIMENSION_STATUS.OK : DIMENSION_STATUS.AGENT_ENGINE_NOT_VERIFIED,
+      agentEngineDetail,
+      { agentEngineReadiness },
     ),
     external_runtime_execution_readiness: externalRuntimeVerified
       ? dim(DIMENSION_STATUS.OK, '外部执行已在 OS 级隔离下验证')
