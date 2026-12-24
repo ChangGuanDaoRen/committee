@@ -17,8 +17,8 @@
 |---|---|
 | POC-12 起始 HEAD | `2f23462ae8e84741ad19702a3564234abba019e1` |
 | POC-12.1 分支 | `feat/poc-12-1-agent-runtime-assurance` |
-| 最终 HEAD | `14fbb80dd85083228dedf1f36a5a012e89408f41`（代码/测试/CI 完成提交；报告回填提交另计） |
-| Commit 列表 | `2a46474` runtime 实现 → `dcd0e0e` 文档/ADR → `88e1cf3` CI 更新 → `14fbb80` Linux 测试 skip 修正 |
+| 最终 HEAD | `064611ec6773e9a48bc52e9e1fb7e4926d035cce`（代码/测试/CI 完成提交；报告回填提交另计） |
+| Commit 列表 | `2a46474` runtime 实现 → `dcd0e0e` 文档/ADR → `88e1cf3` CI 更新 → `14fbb80` Linux 测试 skip 修正 → `064611e` Bridge 退出竞态修复 |
 | 变更文件统计 | 59 files, +2856 / −654（至 `88e1cf3`；`14fbb80` 仅测试 skip 1 文件） |
 | 未提交文件 | 0（交付时） |
 | 推送状态 | 独立分支推送；未合并 main / POC-12 |
@@ -87,14 +87,14 @@
 
 ## E. GitHub Actions
 
-**HEAD `14fbb80` 的 POC-12.1 非 Docker Workflow：**
-https://github.com/ChangGuanDaoRen/committee/actions/runs/51577235546
+**HEAD `064611e` 的 POC-12.1 非 Docker Workflow：**
+https://github.com/ChangGuanDaoRen/committee/actions/runs/51582491964
 
 | Job | 结果 | 链接 |
 |---|---|---|
-| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51577235546/job/159410171842 |
-| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51577235546/job/159410171739 |
-| Docker scope notice | success（仅范围声明，不是 Docker 验证） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51577235546/job/159410171541 |
+| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51582491964/job/159427747130 |
+| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51582491964/job/159427746850 |
+| Docker scope notice | success（仅范围声明，不是 Docker 验证） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51582491964/job/159427747455 |
 
 Windows 关键步骤全部 success：`npm ci` → Non-docker tests（1294 项，6 项 Windows-only 在无证据首轮显式 skip）→ DPAPI → MinGW → **12 项 native sandbox tests** → sandbox status → **Runtime sandbox integration tests（6/6）** → runtime status → engine status（`my-agent NOT_INTEGRATED`）→ demos（poc10/11/11:1/11:2/poc12/poc12:1）→ `git diff --check`。
 
