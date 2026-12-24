@@ -34,6 +34,7 @@
 | POC-11.1 | 显式来源授权、跨 Store 对账与完整性、Graph partial、Profile 加固、AppContainer 实测、CI 修复 | **已实现，待验收** |
 | POC-11.2 | Windows 启动器安全加固、证据链状态、对账 Fail-Closed、Mandate 并集、Vault/项目元数据过滤 | **已实现，待验收** |
 | POC-12 | Windows AppContainer Runtime 接入、Host Model Broker、Bridge model 协议、Tool Gateway 闭环、Artifact/Review、取消/未知语义 | **已实现，待验收** |
+| POC-12.1 | RunExecutionControl、真实取消/超时清理、可信启动证明/HMAC 证据、Usage Ledger、Provider SSRF、Tool 可信参数、WorkPackage Criteria/Saga、Engine Bundle | **已实现，待验收** |
 
 ## 三、逐阶段说明
 

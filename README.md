@@ -2,9 +2,9 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**POC-01 ~ POC-12 已实现，等待用户验收。**
-POC-12 完成单 Agent 受控执行闭环：Windows AppContainer **Runtime 接入**（真实 Launcher 启动 Worker、Token/Job 证明、Workspace 隔离）、Host Model Broker（Worker 零网络、Fake Provider）、stdio Bridge 扩展（model_request/response）、Tool Gateway 唯一入口、Artifact 收集与 Hash 校验、WorkPackage → Run → Artifact → Review 关联，以及 Run 超时/取消/outcome_unknown 语义。
-Windows 原生隔离组件本机 12/12 判据 PASS（Windows 10 19044）；Runtime 接入证据 `runtime-integration.json` 记录真实 Run 经过 AppContainer（本机验证）。但：真实模型调用**未执行**（Fake Provider only）；真实 Vault 写入 `live_write_not_verified`；Root 未注册；正式治理未激活；Production Import 锁定；`production_readiness = not_ready`；SQLite 未加密；Docker 安全验证 `DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE`。POC-12 全部使用合成组织 / 合成 Vault / Fake Provider。
+当前状态：**POC-01 ~ POC-12.1 已实现，等待用户验收。**
+POC-12.1 在 POC-12 单 Agent 受控执行基础上补齐运行时可靠性：每 Run `RunExecutionControl`（独立 AbortController/Deadline/活跃请求）、Worker 取消排空与真实进程终止验证、可信启动证明（Worker 不可写 proof + nonce + Launcher PID/SID）、每 Run HMAC Runtime Evidence、Execution Build Manifest、Usage Ledger（预留/结算/恢复）、Provider SSRF/DNS Pinning/AbortSignal、Tool 可信参数绑定、WorkPackage 预绑定与 Acceptance Criteria、Artifact 进程退出后收集。
+Windows 原生隔离组件本机 12/12 判据 PASS；Runtime 接入证据 `runtime-integration.json` 本机验证 valid。但：真实模型 API **未执行**（Fake Provider only）；真实 Vault 写入 `live_write_not_verified`；Root 未注册；正式治理未激活；Production Import 锁定；`production_readiness = not_ready`；SQLite 未加密；Docker 安全验证 `DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE`；**真实 my-agent Agent Loop 未接入，`agent_engine_readiness = agent_engine_not_verified`**。POC-12.1 全部使用合成组织 / 合成 Vault / Fake Provider / deterministic engine fixture。
 
 ---
 
@@ -146,6 +146,9 @@ POC-11.1（已实现，待验收）
 | [`docs/poc/poc-11-1-stability-security-acceptance.md`](docs/poc/poc-11-1-stability-security-acceptance.md) | POC-11.1 实施报告（Windows 判据见 POC-11.2） |
 | [`docs/poc/poc-11-2-native-isolation-and-reconciliation-assurance.md`](docs/poc/poc-11-2-native-isolation-and-reconciliation-assurance.md) | POC-11.2 实施与验收报告 |
 | [`docs/poc/poc-12-single-agent-controlled-execution.md`](docs/poc/poc-12-single-agent-controlled-execution.md) | POC-12 单 Agent 受控执行报告 |
+| [`docs/poc/poc-12-1-agent-runtime-assurance.md`](docs/poc/poc-12-1-agent-runtime-assurance.md) | POC-12.1 运行时加固报告 |
+| [`docs/operations/poc-12-1-acceptance-runbook.md`](docs/operations/poc-12-1-acceptance-runbook.md) | POC-12.1 验收手册 |
+| [`docs/security/poc-12-1-security-audit.md`](docs/security/poc-12-1-security-audit.md) | POC-12.1 安全审计 |
 | [`docs/operations/poc-12-acceptance-runbook.md`](docs/operations/poc-12-acceptance-runbook.md) | POC-12 验收手册 |
 | [`docs/security/poc-12-security-audit.md`](docs/security/poc-12-security-audit.md) | POC-12 安全审计 |
 | [`docs/operations/poc-11-2-acceptance-runbook.md`](docs/operations/poc-11-2-acceptance-runbook.md) | POC-11.2 验收手册 |
@@ -154,7 +157,7 @@ POC-11.1（已实现，待验收）
 | [`docs/operations/poc-11-operations-runbook.md`](docs/operations/poc-11-operations-runbook.md) | POC-11 运维手册 |
 | [`docs/operations/poc-10-operations-runbook.md`](docs/operations/poc-10-operations-runbook.md) | POC-10 运维手册 |
 | [`docs/operations/poc-09-operations-runbook.md`](docs/operations/poc-09-operations-runbook.md) | 运维手册 |
-| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-097） |
+| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-113） |
 
 ## 六、当前正在做什么
 
@@ -350,6 +353,7 @@ npm run poc10
 | POC-11.1 | 显式来源授权、跨 Store 对账、partial 图谱、Profile 加固、CI 修复 | 已实现，待验收 |
 | POC-11.2 | Windows 启动器加固（句柄/环境/命令行/ACL/证据链）、对账 Fail-Closed、Mandate 并集、元数据过滤 | 已实现，待验收 |
 | POC-12 | Windows AppContainer Runtime 接入、Host Model Broker、Bridge model 协议、Tool Gateway 闭环、Artifact/Review、取消/未知语义 | 已实现，待验收 |
+| POC-12.1 | RunExecutionControl、真实取消/超时清理、可信启动证明/HMAC 证据、Usage Ledger、Provider SSRF、Tool 可信参数、WorkPackage Criteria/Saga、Engine Bundle | 已实现，待验收 |
 
 每一阶段开始前都需要你确认，不自动推进。
 
@@ -378,7 +382,7 @@ npm run poc10
 - 不提供一键 Apply Restore：必须人工逐参数确认。
 - 不接模型、不接 MCP、不接 Agent Runtime。
 - 不做前端管理面板。
-- 不迁移 `C:\central` 与 `C:\tools\my-agent` 的任何真实数据。
+- 不迁移旧项目目录（central / my-agent）中的任何真实数据。
 - 不引入 Paperclip、Trinity、LangGraph、Temporal、Restate、OPA、Cedar 等作为运行依赖。
 
 ## 十、许可证
