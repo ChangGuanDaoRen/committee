@@ -2,10 +2,9 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**POC-01 ~ POC-11.2 已实现，等待用户验收。**
-POC-11.2 完成 Windows AppContainer 启动器安全加固（句柄白名单、环境变量白名单、逐参数命令行转义、原生 ACL 授权与恢复、Job Object 生命周期）和 WorkPackage 对账 Fail-Closed（coverage：complete/partial/unavailable），并修复知识授权中的多 Mandate 合并与 Vault/项目元数据泄漏。
-Windows 原生隔离组件本机 **12/12 判据 PASS**（Windows 10 19044，证据链 `temp/sandbox-evidence/`），但**未接入生产 Runtime**（`external_runtime_execution_readiness = os_isolation_unverified`）。
-Root 未注册；正式治理规则未激活；未执行任何真实数据导入；真实 Vault 写入未验证（`live_write_not_verified`）；SQLite 数据库本身未加密（`sqlite_encryption_unavailable`）；本机无 Docker，Docker 安全验证 `DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE`。POC-11.2 全部使用合成 Vault / 合成 CLI / Fake Runtime。
+当前状态：**POC-01 ~ POC-12 已实现，等待用户验收。**
+POC-12 完成单 Agent 受控执行闭环：Windows AppContainer **Runtime 接入**（真实 Launcher 启动 Worker、Token/Job 证明、Workspace 隔离）、Host Model Broker（Worker 零网络、Fake Provider）、stdio Bridge 扩展（model_request/response）、Tool Gateway 唯一入口、Artifact 收集与 Hash 校验、WorkPackage → Run → Artifact → Review 关联，以及 Run 超时/取消/outcome_unknown 语义。
+Windows 原生隔离组件本机 12/12 判据 PASS（Windows 10 19044）；Runtime 接入证据 `runtime-integration.json` 记录真实 Run 经过 AppContainer（本机验证）。但：真实模型调用**未执行**（Fake Provider only）；真实 Vault 写入 `live_write_not_verified`；Root 未注册；正式治理未激活；Production Import 锁定；`production_readiness = not_ready`；SQLite 未加密；Docker 安全验证 `DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE`。POC-12 全部使用合成组织 / 合成 Vault / Fake Provider。
 
 ---
 
@@ -146,13 +145,16 @@ POC-11.1（已实现，待验收）
 | [`docs/poc/poc-11-knowledge-operations-and-native-sandbox.md`](docs/poc/poc-11-knowledge-operations-and-native-sandbox.md) | POC-11 实施报告 |
 | [`docs/poc/poc-11-1-stability-security-acceptance.md`](docs/poc/poc-11-1-stability-security-acceptance.md) | POC-11.1 实施报告（Windows 判据见 POC-11.2） |
 | [`docs/poc/poc-11-2-native-isolation-and-reconciliation-assurance.md`](docs/poc/poc-11-2-native-isolation-and-reconciliation-assurance.md) | POC-11.2 实施与验收报告 |
+| [`docs/poc/poc-12-single-agent-controlled-execution.md`](docs/poc/poc-12-single-agent-controlled-execution.md) | POC-12 单 Agent 受控执行报告 |
+| [`docs/operations/poc-12-acceptance-runbook.md`](docs/operations/poc-12-acceptance-runbook.md) | POC-12 验收手册 |
+| [`docs/security/poc-12-security-audit.md`](docs/security/poc-12-security-audit.md) | POC-12 安全审计 |
 | [`docs/operations/poc-11-2-acceptance-runbook.md`](docs/operations/poc-11-2-acceptance-runbook.md) | POC-11.2 验收手册 |
 | [`docs/security/poc-11-2-security-audit.md`](docs/security/poc-11-2-security-audit.md) | POC-11.2 安全审计 |
 | [`docs/operations/poc-11-1-acceptance-runbook.md`](docs/operations/poc-11-1-acceptance-runbook.md) | POC-11.1 验收手册 |
 | [`docs/operations/poc-11-operations-runbook.md`](docs/operations/poc-11-operations-runbook.md) | POC-11 运维手册 |
 | [`docs/operations/poc-10-operations-runbook.md`](docs/operations/poc-10-operations-runbook.md) | POC-10 运维手册 |
 | [`docs/operations/poc-09-operations-runbook.md`](docs/operations/poc-09-operations-runbook.md) | 运维手册 |
-| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-085） |
+| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-097） |
 
 ## 六、当前正在做什么
 
@@ -347,6 +349,7 @@ npm run poc10
 | POC-11 | CLI 调度、图谱、Profile、WorkPackage、多主体隔离、Windows 预研 | 已实现，待验收 |
 | POC-11.1 | 显式来源授权、跨 Store 对账、partial 图谱、Profile 加固、CI 修复 | 已实现，待验收 |
 | POC-11.2 | Windows 启动器加固（句柄/环境/命令行/ACL/证据链）、对账 Fail-Closed、Mandate 并集、元数据过滤 | 已实现，待验收 |
+| POC-12 | Windows AppContainer Runtime 接入、Host Model Broker、Bridge model 协议、Tool Gateway 闭环、Artifact/Review、取消/未知语义 | 已实现，待验收 |
 
 每一阶段开始前都需要你确认，不自动推进。
 
