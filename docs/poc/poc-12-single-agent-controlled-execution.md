@@ -93,7 +93,22 @@
 
 ## E. GitHub Actions
 
-见交付报告中的最新 run URL；Docker 原有失败单独列出、未修改。
+**代码+集成完成提交 `0814130` 的 Workflow Run：**
+https://github.com/ChangGuanDaoRen/committee/actions/runs/51512693812
+
+| Job | 结果 | 链接 |
+|---|---|---|
+| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51512693812/job/159197652062 |
+| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51512693812/job/159197652405 |
+| Docker scope notice | success（仅范围声明，不是 Docker 验证） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51512693812/job/159197652339 |
+
+Windows Job 关键步骤全部 success：`npm ci` → Non-docker tests（1249 pass / 14 skip，
+skip 为无证据时显式跳过的 Windows-only 集成测试与平台差异）→ Platform tests（DPAPI）→
+Install MinGW → Windows native sandbox tests（12 criteria）→ Windows sandbox status →
+**Runtime sandbox integration tests（真实 AppContainer）** → Runtime status → Demos（poc10/11/11:1/11:2/12）→ `git diff --check`。
+
+> 最新分支 HEAD 若为报告回填的 docs 提交，其对应 run 为同一 workflow 的 docs-only 运行；
+> 以 Actions 页面为准。Docker 原有失败（`poc09-ci.yml`）未修改、未合并。
 
 ## F. 风险清单
 
