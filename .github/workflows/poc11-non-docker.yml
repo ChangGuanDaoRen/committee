@@ -43,6 +43,9 @@ jobs:
       - name: Windows sandbox status (reads evidence)
         run: npm run sandbox:windows:status
 
+      - name: Runtime sandbox integration tests (real AppContainer)
+        run: node --test tests/runtime/windows-appcontainer-integration.test.mjs tests/runtime/workpackage-agent-loop.test.mjs
+
       - name: Runtime status (component vs runtime integration)
         run: npm run runtime:status
 

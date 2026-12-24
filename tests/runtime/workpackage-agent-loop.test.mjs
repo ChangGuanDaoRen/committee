@@ -8,10 +8,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { openCommittee, MODES } from '../../src/index.mjs';
 import { createFakeObsidianCli, createFakeVault } from '../../src/knowledge/providers/obsidian-cli/testing/fake-obsidian-cli.mjs';
-import { defaultEvidencePath } from '../../src/runtime/sandbox/windows/sandbox-evidence.mjs';
+import { defaultEvidencePath, loadSandboxEvidence } from '../../src/runtime/sandbox/windows/sandbox-evidence.mjs';
 
 const isWindows = process.platform === 'win32';
-const skip = !isWindows ? 'Windows-only integration test' : false;
+const evidence = isWindows ? loadSandboxEvidence() : null;
+const skip = !isWindows
+  ? 'Windows-only integration test'
+  : (evidence?.status !== 'valid' ? 'Windows sandbox evidence 不可用（需先运行 sandbox:windows:test）' : false);
 
 function tmp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poc12-work-'));
