@@ -20,9 +20,11 @@
 | 起始基线 SHA | `e244265d294657e7c0104ecdc79edc00f459a784` |
 | POC-11.1 HEAD SHA | `dc0243495171e87564c5e604a522f15c45533753` |
 | POC-11.2 分支 | `feat/poc-11-2-native-isolation-and-reconciliation-assurance` |
-| 提交列表 | `2766770`（sandbox 加固）、`a7a7518`（work/auth/profile）、文档提交见本节末尾 |
-| 变更文件 | 见 `git diff --stat dc02434..HEAD` |
-| 未提交文件 | 无（交付时必须为空） |
+| POC-11.2 代码+测试+报告完成提交 | `b6201fa3fe6e956d99b2f66bc0e3672936ec2cbc` |
+| 提交列表 | `2766770`（sandbox 加固）、`a7a7518`（work/auth/profile）、`b6201fa`（报告/ADR/文档）、后续回填提交在其后 |
+| 最终分支 HEAD | 以 `git rev-parse HEAD` / 远程分支顶部为准（报告回填可能产生尾随 docs 提交） |
+| 变更文件 | 代码与测试 24 个文件；文档与 ADR 20 个文件（完整列表见 `git diff --stat dc02434..HEAD`） |
+| 未提交文件 | 无 |
 
 ## B. 安全审计结果
 
