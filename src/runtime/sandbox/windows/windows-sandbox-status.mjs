@@ -1,47 +1,32 @@
-// Windows 原生执行隔离状态探测（POC-11）。
+// Windows 原生执行隔离状态（POC-11.2）。
 //
-// 事实来源：本机实际探测（平台、构建号、工具链、头文件、PoC 源码）。
-// 绝不把「看起来能编译」说成「隔离已验证」。
+// 事实来源：本机真实测试证据（temp/sandbox-evidence/sandbox-evidence.json），
+// 由 scripts/sandbox-windows-test.mjs 实际执行生成。
 //
-// 已验证判据（poc11 实测记录，见 docs/architecture/windows-native-sandbox.md）：
-//   - AppContainer 子进程读取用户目录敏感文件 → DENIED (err=5)
-//   - 未授权工作区写入 → DENIED；显式授予容器 SID 后 → ALLOWED
-//   - 默认无 network capability → connect 失败 (err=10013)
-// 未验证判据：
-//   - 子进程是否继承隔离（需要真实逃逸探针）
-//   - Job Object 资源限制（CPU/内存/PID）是否生效
-//   - DPAPI 密钥文件 / 注册表 / 浏览器资料访问拒绝
-//   - 句柄继承清单、进程退出清理
+// 硬规则：
+//   - 没有证据 → 所有判据 unknown，readiness = not_verified
+//   - 证据过期 / 源码变更 / 二进制 hash 不匹配 → 所有判据 unknown（不沿用旧 PASS）
+//   - 非 Windows → not_applicable，绝不显示 Windows 安全验证通过
+//   - 只有 12 项全部 pass 才可能是 verified；任何 fail/unknown 都阻止 verified
 //
-// 由于仍有 unknown 判据 → readiness 只能是 not_verified / partially_verified，
-// 生产 Runtime 继续 fail-closed。
+// 生产 Runtime 继续 fail-closed：本模块只报告状态，不接入执行路径。
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import {
+  SANDBOX_CRITERIA, SANDBOX_CRITERION_LABELS, CRITERION_RESULT,
+  loadSandboxEvidence, summarizeCriteria, computeReadiness, defaultEvidencePath,
+} from './sandbox-evidence.mjs';
 
 export const WINDOWS_SANDBOX_READINESS = Object.freeze({
+  NOT_APPLICABLE: 'not_applicable',
   NOT_VERIFIED: 'not_verified',
   PARTIALLY_VERIFIED: 'partially_verified',
   VERIFIED: 'verified',
 });
 
-/** 已在 POC-11 实测记录中验证的判据（人工核对后写死；不由探测推断）。 */
-/** 已在 POC-11/11.1 实测记录中验证的判据（人工核对后写死；不由探测推断）。 */
-export const VERIFIED_CRITERIA = Object.freeze({
-  sensitiveFileReadDenied: true,        // 合成 ssh / dpapi / browser / cloud 目录全部 DENIED
-  workspaceWriteOnlyAfterGrant: true,   // 未授权 DENIED；显式授予容器 SID 后 ALLOWED
-  networkDeniedByDefault: true,         // connect → WSAEACCES 10013
-  subprocessEscapeBlocked: true,        // 子进程读取同一敏感文件 → DENIED（继承容器令牌）
-  jobObjectResourceLimits: true,        // 分配 128MB → ERROR_COMMITMENT_LIMIT 1455
-  registryAccessDenied: true,           // HKCU 值查询被拒（键可打开但读不到值）
-  processTreeCleanupOnExit: true,       // 退出后无残留 ping 进程（KILL_ON_JOB_CLOSE）
-});
-
-/** 尚未验证的判据：只要还有 unknown，就不能标记为 verified。 */
-export const UNVERIFIED_CRITERIA = Object.freeze([
-  'handleInheritanceRestricted',
-]);
+export { SANDBOX_CRITERIA, SANDBOX_CRITERION_LABELS, CRITERION_RESULT };
 
 function toolchainProbe() {
   const gcc = spawnSync('gcc', ['-dumpmachine'], { encoding: 'utf8' });
@@ -53,59 +38,92 @@ function toolchainProbe() {
 }
 
 function headersProbe() {
-  // 预处理输出很大，stdout 丢弃，只看退出码与 stderr
   const r = spawnSync('gcc', ['-fsyntax-only', '-x', 'c', '-'], {
-    input: '#include <windows.h>\n#include <userenv.h>\n#include <securityappcontainer.h>\n',
+    input: '#include <windows.h>\n#include <userenv.h>\n#include <securityappcontainer.h>\n#include <aclapi.h>\n',
     stdio: ['pipe', 'ignore', 'pipe'],
     encoding: 'utf8',
   });
-  const ok = r.status === 0;
-  return { appContainerHeaders: ok };
+  return { appContainerHeaders: r.status === 0 };
+}
+
+function windowsBuild() {
+  try {
+    const release = spawnSync('cmd', ['/c', 'ver'], { encoding: 'utf8' }).stdout || '';
+    const m = String(release).match(/(\d+\.\d+\.\d+(?:\.\d+)?)/);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
- * 探测本机 Windows 原生隔离条件。
+ * 探测本机 Windows 原生隔离条件与测试证据。
  */
-export function probeWindowsSandbox({ platform = process.platform } = {}) {
+export function probeWindowsSandbox({
+  platform = process.platform,
+  evidencePath = defaultEvidencePath(),
+  maxAgeDays = 7,
+  now = () => Date.now(),
+} = {}) {
   const isWindows = platform === 'win32';
   if (!isWindows) {
+    const criteria = {};
+    for (const name of SANDBOX_CRITERIA) {
+      criteria[name] = { result: CRITERION_RESULT.UNKNOWN, detail: `平台 ${platform}：不适用`, errorCode: null };
+    }
     return Object.freeze({
-      platform,
-      isWindows: false,
-      readiness: WINDOWS_SANDBOX_READINESS.NOT_VERIFIED,
+      platform, isWindows: false, applicable: false,
+      readiness: WINDOWS_SANDBOX_READINESS.NOT_APPLICABLE,
       reason: `平台 ${platform}：Windows 原生沙箱不适用`,
-      verifiedCriteria: { ...VERIFIED_CRITERIA },
-      unverifiedCriteria: [...UNVERIFIED_CRITERIA],
+      criteria,
+      counts: { pass: 0, fail: 0, unknown: SANDBOX_CRITERIA.length },
+      verifiedCriteria: {},
+      unverifiedCriteria: [...SANDBOX_CRITERIA],
+      evidence: { status: 'not_applicable', path: evidencePath, meta: null },
     });
   }
-
-  const release = (() => {
-    try { return spawnSync('cmd', ['/c', 'ver'], { encoding: 'utf8' }).stdout || ''; } catch { return ''; }
-  })();
-  const buildMatch = String(release).match(/(\d+\.\d+\.\d+(?:\.\d+)?)/);
 
   const toolchain = toolchainProbe();
   const headers = toolchain.available ? headersProbe() : { appContainerHeaders: false };
   const pocSource = path.join(import.meta.dirname, 'native-launcher', 'sandbox-launcher.c');
+  const evidence = loadSandboxEvidence({ platform, evidencePath, maxAgeDays, now });
+  const summary = summarizeCriteria(evidence.criteria);
+  const readiness = evidence.status === 'valid'
+    ? computeReadiness(evidence.criteria)
+    : WINDOWS_SANDBOX_READINESS.NOT_VERIFIED;
+
+  const verifiedCriteria = {};
+  for (const name of summary.passing) verifiedCriteria[name] = true;
 
   return Object.freeze({
     platform,
     isWindows: true,
-    build: buildMatch ? buildMatch[1] : null,
+    build: windowsBuild(),
     toolchain,
     headers,
     pocSourcePresent: fs.existsSync(pocSource),
-    // 真实测试覆盖大部分判据，但仍有 1 项未验证 → 只能说 partially_verified
-    readiness: WINDOWS_SANDBOX_READINESS.PARTIALLY_VERIFIED,
     gateway: 'appcontainer',
-    verifiedCriteria: { ...VERIFIED_CRITERIA },
-    unverifiedCriteria: [...UNVERIFIED_CRITERIA],
-    note: 'AppContainer 文件/网络/子进程/Job/注册表/进程树已实测；句柄继承清单仍未验证',
+    readiness,
+    criteria: evidence.criteria,
+    counts: summary.counts,
+    verifiedCriteria,
+    unverifiedCriteria: [...summary.unknown, ...summary.failing],
+    failingCriteria: summary.failing,
+    evidence: {
+      status: evidence.status,
+      path: evidencePath,
+      meta: evidence.meta,
+      maxAgeDays,
+    },
+    note: evidence.status === 'valid'
+      ? `证据来自 ${evidence.meta.generatedAt}（${evidence.meta.ageDays.toFixed(1)} 天前）`
+      : `证据不可用（${evidence.status}）：${evidence.meta?.reason ?? ''}`,
   });
 }
 
-/** 只要仍有未验证判据，就不得声称 OS 级隔离成立。 */
+/** 只有 12 项全部 pass 且证据有效，才算 OS 级隔离成立。 */
 export function isNativeSandboxVerified(probe) {
   return probe?.readiness === WINDOWS_SANDBOX_READINESS.VERIFIED
-    && (probe.unverifiedCriteria ?? []).length === 0;
+    && (probe.unverifiedCriteria ?? []).length === 0
+    && probe.evidence?.status === 'valid';
 }

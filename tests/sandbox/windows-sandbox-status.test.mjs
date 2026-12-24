@@ -1,46 +1,120 @@
-// Windows 原生沙箱就绪探测测试（POC-11）。
+// Windows 原生沙箱状态测试（POC-11.2）。
 //
-// 只测「探测与判定逻辑」：真正做过的事（AppContainer 探针）写死为已验证判据，
-// 未验证判据保持 unknown → 不允许声称 verified。
+// 重点：PASS 只能来自真实测试证据，不能来自硬编码布尔值。
+// 没有证据 / 证据过期 / 源码变更 → 所有判据 unknown，绝不显示 verified。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
 import {
   probeWindowsSandbox, isNativeSandboxVerified,
-  WINDOWS_SANDBOX_READINESS, VERIFIED_CRITERIA, UNVERIFIED_CRITERIA,
+  WINDOWS_SANDBOX_READINESS, SANDBOX_CRITERIA,
 } from '../../src/runtime/sandbox/windows/windows-sandbox-status.mjs';
+import {
+  computeSourceHash, CRITERION_RESULT,
+} from '../../src/runtime/sandbox/windows/sandbox-evidence.mjs';
 
-test('WS1：非 Windows 平台返回 not_verified，不假装可用', () => {
+function tmp(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sbx-status-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } });
+  return dir;
+}
+
+function writeEvidence(dir, overrides = {}) {
+  const launcher = path.join(dir, 'launcher.exe');
+  const probe = path.join(dir, 'probe.exe');
+  fs.writeFileSync(launcher, 'fake-launcher-binary');
+  fs.writeFileSync(probe, 'fake-probe-binary');
+  const sha = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const criteria = {};
+  for (const name of SANDBOX_CRITERIA) {
+    criteria[name] = { result: CRITERION_RESULT.PASS, detail: 'synthetic evidence', errorCode: null };
+  }
+  const doc = {
+    schemaVersion: 1,
+    platform: 'win32',
+    build: '10.0.19044.7943',
+    generatedAt: new Date().toISOString(),
+    sourceHash: computeSourceHash(),
+    launcherPath: launcher,
+    probePath: probe,
+    launcherSha256: sha(launcher),
+    probeSha256: sha(probe),
+    compiler: 'test',
+    criteria,
+    ...overrides,
+  };
+  const file = path.join(dir, 'evidence.json');
+  fs.writeFileSync(file, JSON.stringify(doc, null, 2));
+  return file;
+}
+
+test('WS1：非 Windows 平台返回 not_applicable，不假装可用', () => {
   const p = probeWindowsSandbox({ platform: 'linux' });
   assert.equal(p.isWindows, false);
-  assert.equal(p.readiness, WINDOWS_SANDBOX_READINESS.NOT_VERIFIED);
+  assert.equal(p.applicable, false);
+  assert.equal(p.readiness, WINDOWS_SANDBOX_READINESS.NOT_APPLICABLE);
   assert.equal(isNativeSandboxVerified(p), false);
-});
-
-test('WS2：当前平台探测返回 real 字段', () => {
-  const p = probeWindowsSandbox();
-  assert.equal(typeof p.isWindows, 'boolean');
-  if (process.platform === 'win32') {
-    assert.equal(p.isWindows, true);
-    assert.ok(p.build, '应探测到 Windows 构建号');
-    assert.equal(typeof p.toolchain.available, 'boolean');
-    assert.equal(typeof p.pocSourcePresent, 'boolean');
+  for (const name of SANDBOX_CRITERIA) {
+    assert.equal(p.criteria[name].result, CRITERION_RESULT.UNKNOWN);
   }
 });
 
-test('WS3：只要还有未验证判据，就不得判定 verified', () => {
-  const p = probeWindowsSandbox();
-  assert.ok(Array.isArray(p.unverifiedCriteria));
-  assert.ok(UNVERIFIED_CRITERIA.length > 0);
+test('WS2：Windows 无证据文件 → 全部 unknown，readiness 不是 verified', (t) => {
+  const dir = tmp(t);
+  const p = probeWindowsSandbox({
+    platform: 'win32',
+    evidencePath: path.join(dir, 'missing.json'),
+  });
+  assert.equal(p.readiness, WINDOWS_SANDBOX_READINESS.NOT_VERIFIED);
+  assert.equal(p.evidence.status, 'missing');
+  for (const name of SANDBOX_CRITERIA) assert.equal(p.criteria[name].result, 'unknown');
   assert.equal(isNativeSandboxVerified(p), false);
-  assert.notEqual(p.readiness, WINDOWS_SANDBOX_READINESS.VERIFIED);
-  // 已实测的判据要如实标注
-  assert.equal(VERIFIED_CRITERIA.networkDeniedByDefault, true);
-  assert.equal(VERIFIED_CRITERIA.sensitiveFileReadDenied, true);
 });
 
-test('WS4：isNativeSandboxVerified 只有在 verified 且无未验证项时为真', () => {
-  assert.equal(isNativeSandboxVerified({ readiness: 'verified', unverifiedCriteria: [] }), true);
-  assert.equal(isNativeSandboxVerified({ readiness: 'verified', unverifiedCriteria: ['x'] }), false);
-  assert.equal(isNativeSandboxVerified({ readiness: 'partially_verified', unverifiedCriteria: [] }), false);
+test('WS3：证据源码 hash 不匹配 → 全部 unknown（不沿用旧 PASS）', (t) => {
+  const dir = tmp(t);
+  const file = writeEvidence(dir, { sourceHash: 'deadbeef' });
+  const p = probeWindowsSandbox({ platform: 'win32', evidencePath: file });
+  assert.equal(p.evidence.status, 'stale');
+  assert.equal(p.readiness, WINDOWS_SANDBOX_READINESS.NOT_VERIFIED);
+  for (const name of SANDBOX_CRITERIA) assert.equal(p.criteria[name].result, 'unknown');
+});
+
+test('WS4：证据过期 → 全部 unknown', (t) => {
+  const dir = tmp(t);
+  const old = new Date(Date.now() - 30 * 86400000).toISOString();
+  const file = writeEvidence(dir, { generatedAt: old });
+  const p = probeWindowsSandbox({ platform: 'win32', evidencePath: file, maxAgeDays: 7 });
+  assert.equal(p.evidence.status, 'stale');
+  assert.equal(p.readiness, WINDOWS_SANDBOX_READINESS.NOT_VERIFIED);
+});
+
+test('WS5：任一判据 fail → readiness 不能是 verified', (t) => {
+  const dir = tmp(t);
+  const file = writeEvidence(dir);
+  const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
+  doc.criteria.handleInheritanceWhitelist = { result: 'fail', detail: 'sentinel inherited', errorCode: null };
+  fs.writeFileSync(file, JSON.stringify(doc));
+  const p = probeWindowsSandbox({ platform: 'win32', evidencePath: file });
+  assert.equal(p.evidence.status, 'valid');
+  assert.notEqual(p.readiness, WINDOWS_SANDBOX_READINESS.VERIFIED);
+  assert.ok(p.unverifiedCriteria.includes('handleInheritanceWhitelist'));
+  assert.equal(isNativeSandboxVerified(p), false);
+});
+
+test('WS6：isNativeSandboxVerified 只在全部 pass 且证据有效时为真', (t) => {
+  const dir = tmp(t);
+  const file = writeEvidence(dir);
+  const p = probeWindowsSandbox({ platform: 'win32', evidencePath: file });
+  assert.equal(p.evidence.status, 'valid');
+  assert.equal(p.readiness, WINDOWS_SANDBOX_READINESS.VERIFIED);
+  assert.equal(isNativeSandboxVerified(p), true);
+
+  assert.equal(isNativeSandboxVerified({ readiness: 'verified', unverifiedCriteria: [], evidence: { status: 'valid' } }), true);
+  assert.equal(isNativeSandboxVerified({ readiness: 'verified', unverifiedCriteria: ['x'], evidence: { status: 'valid' } }), false);
+  assert.equal(isNativeSandboxVerified({ readiness: 'partially_verified', unverifiedCriteria: [], evidence: { status: 'valid' } }), false);
   assert.equal(isNativeSandboxVerified(null), false);
 });

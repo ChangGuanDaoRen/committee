@@ -1,8 +1,10 @@
-# POC-11 非 Docker CI（只用 Node，不调用 Docker）
+# POC-11.2 非 Docker CI（只用 Node + MinGW，不调用 Docker）
 #
 # 与既有 Docker workflow 互不影响：本文件不引用 docker，也不修改 Docker 相关文件。
 # POC-11.1 修复：两个 Job 之前缺少 npm ci，导致加载依赖时报 ERR_MODULE_NOT_FOUND。
-name: POC-11 non-docker CI
+# POC-11.2：Windows Job 真实编译并运行 AppContainer 隔离测试（12 项判据），
+#           生成证据后读取状态；Linux Job 明确不适用。
+name: POC-11.2 non-docker CI
 
 on:
   push:
@@ -32,7 +34,13 @@ jobs:
       - name: Platform tests (real Windows DPAPI)
         run: npm run test:platform
 
-      - name: Windows sandbox status
+      - name: Install MinGW (for real AppContainer probe build)
+        run: choco install mingw --no-progress -y
+
+      - name: Windows native sandbox tests (12 criteria)
+        run: npm run sandbox:windows:test
+
+      - name: Windows sandbox status (reads evidence)
         run: npm run sandbox:windows:status
 
       - name: Demos
@@ -40,6 +48,7 @@ jobs:
           npm run poc10
           npm run poc11
           npm run poc11:1
+          npm run poc11:2
 
       - name: Whitespace check
         run: git diff --check
@@ -60,7 +69,7 @@ jobs:
       - name: Non-docker tests
         run: npm run test:non-docker
 
-      - name: Windows sandbox status (not applicable on Linux)
+      - name: Windows sandbox status (must report not_applicable on Linux)
         run: npm run sandbox:windows:status
 
       - name: Demos
@@ -68,13 +77,17 @@ jobs:
           npm run poc10
           npm run poc11
           npm run poc11:1
+          npm run poc11:2
 
       - name: Whitespace check
         run: git diff --check
 
-  docker-status-out-of-scope:
-    name: Docker (out of scope, not run)
+  docker-scope-notice:
+    name: Docker scope notice (not a Docker verification)
     runs-on: ubuntu-latest
     steps:
-      - name: Note
-        run: echo "Docker integration is out of scope (DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE)."
+      - name: Scope statement only
+        run: |
+          echo "This job only states scope. It does NOT run Docker..."
+          echo "Docker integration remains out of scope: DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE."
+          echo "Docker safety failures in the Docker workflow are untouched and must not be read as passed."

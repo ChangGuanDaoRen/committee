@@ -1,6 +1,6 @@
 {
   "name": "committee",
-  "version": "0.11.1",
+  "version": "0.11.2",
   "private": true,
   "description": "Committee：以用户为最高治理主体、以中央委员会和多级委员会为组织结构的智能组织系统",
   "type": "module",
@@ -79,7 +79,7 @@
     "knowledge:graph": "node scripts/knowledge-graph-cli.mjs",
     "poc11": "node scripts/poc-11-demo.mjs",
     "sandbox:windows:status": "node scripts/sandbox-windows-status.mjs",
-    "sandbox:windows:verify": "node scripts/sandbox-windows-status.mjs --verify",
+    "sandbox:windows:verify": "node scripts/sandbox-windows-test.mjs",
     "knowledge:work:list": "node scripts/knowledge-work-cli.mjs list",
     "knowledge:work:status": "node scripts/knowledge-work-cli.mjs status",
     "test:graph": "node --test tests/knowledge/knowledge-graph.test.mjs",
@@ -88,7 +88,9 @@
     "test:multi-principal": "node --test tests/knowledge/multi-principal-isolation.test.mjs",
     "test:scheduler": "node --test tests/knowledge/obsidian-scheduler.test.mjs tests/knowledge/obsidian-batch.test.mjs",
     "poc11:1": "node scripts/poc-11-1-demo.mjs",
-    "test:cross-store": "node --test tests/knowledge/work-cross-store.test.mjs"
+    "test:cross-store": "node --test tests/knowledge/work-cross-store.test.mjs",
+    "sandbox:windows:test": "node scripts/sandbox-windows-test.mjs",
+    "poc11:2": "node scripts/poc-11-2-demo.mjs"
   },
   "dependencies": {
     "@simplewebauthn/server": "14.2.1"
