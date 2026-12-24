@@ -149,6 +149,13 @@ export function spawnBridgeWorker({
   }
   child.stdin.on('error', () => { /* Worker 已退出时的 EPIPE；状态由 exit 处理 */ });
 
+  function safeSend(message) {
+    try { send(message); return true; } catch (error) {
+      state.protocolViolations.push({ code: 'WORKER_GONE_WHILE_RESPONDING', message: String(error?.message ?? error).slice(0, 200) });
+      return false;
+    }
+  }
+
   const decoder = createLineDecoder({
     onMessage: async (msg) => {
       if (!msg || typeof msg !== 'object' || typeof msg.messageId !== 'string' || typeof msg.type !== 'string') {
@@ -193,7 +200,7 @@ export function spawnBridgeWorker({
         case 'bridge.tool.request': {
           state.toolRequests.push(msg);
           if (typeof onToolRequest !== 'function') {
-            send(makeMessage({
+            safeSend(makeMessage({
               type: 'bridge.tool.response',
               runId: msg.runId,
               payload: {
@@ -207,7 +214,7 @@ export function spawnBridgeWorker({
           }
           try {
             const outcome = await onToolRequest(msg);
-            send(makeMessage({
+            safeSend(makeMessage({
               type: 'bridge.tool.response',
               runId: msg.runId,
               payload: {
@@ -219,7 +226,7 @@ export function spawnBridgeWorker({
               },
             }));
           } catch (error) {
-            send(makeMessage({
+            safeSend(makeMessage({
               type: 'bridge.tool.response',
               runId: msg.runId,
               payload: {
@@ -235,7 +242,7 @@ export function spawnBridgeWorker({
         case 'bridge.model.request': {
           state.modelRequests.push(msg);
           if (typeof onModelRequest !== 'function') {
-            send(makeMessage({
+            safeSend(makeMessage({
               type: 'bridge.model.response',
               runId: msg.runId,
               payload: {
@@ -249,7 +256,7 @@ export function spawnBridgeWorker({
           }
           try {
             const outcome = await onModelRequest(msg);
-            send(makeMessage({
+            safeSend(makeMessage({
               type: 'bridge.model.response',
               runId: msg.runId,
               payload: {
@@ -258,7 +265,7 @@ export function spawnBridgeWorker({
               },
             }));
           } catch (error) {
-            send(makeMessage({
+            safeSend(makeMessage({
               type: 'bridge.model.response',
               runId: msg.runId,
               payload: {
