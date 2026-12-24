@@ -14,6 +14,8 @@
 //   Auth       Credential→Principal, Session→Credential
 //   Governance Proposal→Meeting, Vote→Proposal, Decision→Proposal, Mandate→Decision
 
+import { manifestHashOf } from '../knowledge/work/work-store.mjs';
+
 /** 审计结果级别。 */
 export const AUDIT_LEVEL = Object.freeze({
   ERROR: 'error',   // 结构性破坏，阻止使用
@@ -368,9 +370,13 @@ export function auditGovernance(snapshot) {
  * 检查：manifest 存在、run 链接指向存在的 Run、proposal 链接指向存在的提案、
  * 工单状态与关联 Run 状态是否自相矛盾。
  */
-export function auditWork({ workStore, runStore = null, knowledgeStore = null }) {
+export function auditWork({ workStore, runStore = null, knowledgeStore = null, artifactLookup = null }) {
   const out = [];
   if (!workStore || typeof workStore.listWorks !== 'function') return out;
+
+  let runLinks = 0;
+  let artifactLinks = 0;
+  let proposalLinks = 0;
 
   for (const w of workStore.listWorks({})) {
     if (w.contextManifestId) {
@@ -381,10 +387,19 @@ export function auditWork({ workStore, runStore = null, knowledgeStore = null })
           message: `WorkPackage ${w.workId} 引用了不存在的上下文清单`,
           details: { workId: w.workId },
         }));
+      } else if (manifestHashOf(m.payload) !== m.manifestHash) {
+        out.push(finding({
+          domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.ERROR, code: 'WORK_MANIFEST_HASH_MISMATCH',
+          message: `WorkPackage ${w.workId} 的上下文清单 Hash 不匹配`,
+          details: { workId: w.workId, manifestId: w.contextManifestId },
+        }));
       }
     }
     const links = typeof workStore.listLinks === 'function' ? workStore.listLinks(w.workId) : [];
     for (const link of links) {
+      if (link.linkType === 'run') runLinks += 1;
+      if (link.linkType === 'artifact') artifactLinks += 1;
+      if (link.linkType === 'proposal') proposalLinks += 1;
       if (link.linkType === 'run' && runStore && typeof runStore.getRun === 'function') {
         const run = runStore.getRun(link.refId);
         if (!run) {
@@ -408,6 +423,17 @@ export function auditWork({ workStore, runStore = null, knowledgeStore = null })
           }));
         }
       }
+      if (link.linkType === 'artifact' && typeof artifactLookup === 'function') {
+        let exists = false;
+        try { exists = artifactLookup({ workId: w.workId, artifactId: link.refId }) === true; } catch { exists = false; }
+        if (!exists) {
+          out.push(finding({
+            domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.WARN, code: 'WORK_ARTIFACT_LINK_MISSING',
+            message: `WorkPackage ${w.workId} 引用了找不到的 Artifact ${link.refId}`,
+            details: { workId: w.workId, artifactId: link.refId },
+          }));
+        }
+      }
       if (link.linkType === 'proposal' && knowledgeStore && typeof knowledgeStore.getProposal === 'function') {
         const proposal = knowledgeStore.getProposal(link.refId);
         if (!proposal) {
@@ -420,13 +446,26 @@ export function auditWork({ workStore, runStore = null, knowledgeStore = null })
       }
     }
   }
+
+  // 覆盖度：依赖缺失但确有相关链接 → 审计不完整（不能报「正常」）
+  const missing = [];
+  if (runLinks > 0 && (!runStore || typeof runStore.getRun !== 'function')) missing.push('runStore');
+  if (artifactLinks > 0 && typeof artifactLookup !== 'function') missing.push('artifactLookup');
+  if (proposalLinks > 0 && (!knowledgeStore || typeof knowledgeStore.getProposal !== 'function')) missing.push('knowledgeStore');
+  if (missing.length > 0) {
+    out.push(finding({
+      domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.ERROR, code: 'WORK_AUDIT_INCOMPLETE',
+      message: `WorkPackage 审计不完整：缺少 ${missing.join(', ')}，相关引用未检查`,
+      details: { missingDependencies: missing, runLinks, artifactLinks, proposalLinks },
+    }));
+  }
   return out;
 }
 
 export function runIntegrityAudit({
   store, runStore = null, journal = null,
   knowledgeStore = null, contentStore = null, authStore = null,
-  workStore = null,
+  workStore = null, artifactLookup = null,
   now = () => Date.now(),
 } = {}) {
   if (!store || typeof store.readSnapshot !== 'function') {
@@ -440,7 +479,7 @@ export function runIntegrityAudit({
   if (knowledgeStore) findings.push(...auditKnowledge({ knowledgeStore, contentStore }));
   if (authStore) findings.push(...auditAuth({ authStore, snapshot }));
   findings.push(...auditGovernance(snapshot));
-  if (workStore) findings.push(...auditWork({ workStore, runStore, knowledgeStore }));
+  if (workStore) findings.push(...auditWork({ workStore, runStore, knowledgeStore, artifactLookup }));
 
   const errors = findings.filter((f) => f.level === AUDIT_LEVEL.ERROR);
   const warns = findings.filter((f) => f.level === AUDIT_LEVEL.WARN);

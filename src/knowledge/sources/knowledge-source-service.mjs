@@ -257,14 +257,17 @@ export function createKnowledgeSourceService({
     return project;
   }
 
-  async function searchProjectDocuments({ projectId, query, limit = 50 }) {
+  async function searchProjectDocuments({ projectId, query, limit = 50, allowedSourceIds = null }) {
     const project = getProject(projectId);
-    const sourceIds = [project.primarySourceId, ...project.relatedSourceIds].filter(Boolean);
+    const allSourceIds = [project.primarySourceId, ...project.relatedSourceIds].filter(Boolean);
+    // 调用方必须传入当前主体被授权的来源；未传时按「无授权」处理（fail-closed）
+    const allowed = new Set(allowedSourceIds ?? []);
+    const sourceIds = allSourceIds.filter((id) => allowed.has(id));
     const out = [];
     for (const sourceId of sourceIds) {
       out.push(await searchDocuments({ sourceId, query, limit }));
     }
-    return { projectId, perSource: out };
+    return { projectId, perSource: out, skippedSourceIds: allSourceIds.filter((id) => !allowed.has(id)) };
   }
 
   // ---- 写入 ----

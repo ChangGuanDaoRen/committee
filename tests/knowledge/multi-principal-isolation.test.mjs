@@ -517,3 +517,66 @@ test('MP19：主管来源作用域为空的权限不能通过「项目范围」�
     committeeId: env.committeeId, sourceId: 'vault-a', path: '03-Projects/项目A.md',
   }));
 });
+
+// ===========================================================================
+// POC-11.2：多 Mandate 组合 / 元数据泄漏 / 缓存不跨主体
+// ===========================================================================
+
+test('MP20：多个 Mandate 的来源并集生效，但不会扩大到未授权来源', async (t) => {
+  const env = await setup(t);
+  // 给 alice 追加一条只覆盖 vault-b 的 Mandate
+  env.c.commands.issueMandate(env.root, {
+    granteePrincipalId: 'alice', committeeId: env.committeeId, membershipId: env.aliceM,
+    actions: ['knowledge.document.read'],
+    toolIds: [],
+    resourceScope: { resourceTypes: ['committee'], resourceIds: [], dataDomains: [], sourceIds: ['vault-b'] },
+    constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
+    validFrom: new Date(env.clockNow).toISOString(),
+    expiresAt: new Date(env.clockNow + 3600000).toISOString(),
+  });
+  const a = await env.c.knowledgeSources.getDocument(env.alice, {
+    committeeId: env.committeeId, sourceId: 'vault-a', path: '03-Projects/项目A.md',
+  });
+  const b = await env.c.knowledgeSources.getDocument(env.alice, {
+    committeeId: env.committeeId, sourceId: 'vault-b', path: '03-Projects/项目B.md',
+  });
+  assert.ok(a.content.includes('项目A'));
+  assert.ok(b.content.includes('项目B'));
+  // 未声明来源仍然拒绝
+  await assertDenied(() => env.c.knowledgeSources.getDocument(env.alice, {
+    committeeId: env.committeeId, sourceId: 'vault-c', path: 'x.md',
+  }));
+});
+
+test('MP21：listVaults 只返回被授权来源对应的 Vault（不泄漏其他 Vault 名）', async (t) => {
+  const env = await setup(t);
+  const vaults = await env.c.knowledgeSources.listVaults(env.alice, { committeeId: env.committeeId });
+  assert.deepEqual(vaults.vaults.map((v) => v.name ?? v.vaultName ?? v), ['Vault A']);
+  const carolVaults = await env.c.knowledgeSources.listVaults(env.carol, { committeeId: env.committeeId });
+  assert.deepEqual(carolVaults.vaults.map((v) => v.name ?? v.vaultName ?? v).sort(), ['Vault A', 'Vault B']);
+});
+
+test('MP22：项目列表与项目搜索不泄漏未授权来源', async (t) => {
+  const env = await setup(t);
+  // alice 只能看到 proj-a；proj-b 属于未授权来源
+  const projects = env.c.knowledgeSources.listProjects(env.alice, { committeeId: env.committeeId });
+  assert.deepEqual(projects.map((p) => p.projectId), ['proj-a']);
+  await assertDenied(() => env.c.knowledgeSources.getProject(env.alice, {
+    committeeId: env.committeeId, projectId: 'proj-b',
+  }));
+  const search = await env.c.knowledgeSources.searchProjectDocuments(env.alice, {
+    committeeId: env.committeeId, projectId: 'proj-a', query: '项目',
+  });
+  assert.equal(search.perSource.length, 1);
+  assert.equal(search.perSource[0].sourceId, 'vault-a');
+});
+
+test('MP23：缓存不跨主体复用授权结果（alice 读过后 bob 仍被拒）', async (t) => {
+  const env = await setup(t);
+  await env.c.knowledgeSources.getDocument(env.alice, {
+    committeeId: env.committeeId, sourceId: 'vault-a', path: '03-Projects/项目A.md',
+  });
+  await assertDenied(() => env.c.knowledgeSources.getDocument(env.bob, {
+    committeeId: env.committeeId, sourceId: 'vault-a', path: '03-Projects/项目A.md',
+  }));
+});

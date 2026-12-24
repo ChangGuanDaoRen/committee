@@ -115,18 +115,18 @@ export function createKnowledgePolicyGate({ orgStore, assertContext, now = () =>
       );
     }
 
-    // Committee Scope 精确匹配
-    if (domain === 'knowledge') {
-      for (const mandateId of decision.mandateIds ?? []) {
-        const mandate = snapshot.mandates.find((m) => m.mandate_id === mandateId);
-        if (mandate && mandate.committee_id !== committeeId) {
-          throw authError(
-            AUTH_ERROR.POLICY_DENIED,
-            `命中的 Mandate ${mandateId} 属于委员会 ${mandate.committee_id}，不是 ${committeeId}`,
-            { action, committeeId, mandateId },
-          );
-        }
-      }
+    // Committee Scope 精确匹配：只保留属于目标委员会的 Mandate。
+    // 跨委员会 Mandate 不参与知识授权（避免委员会A的授权被用于委员会B）。
+    const committeeMandateIds = (decision.mandateIds ?? []).filter((mandateId) => {
+      const mandate = snapshot.mandates.find((m) => m.mandate_id === mandateId);
+      return mandate && mandate.committee_id === committeeId;
+    });
+    if (domain === 'knowledge' && committeeMandateIds.length === 0) {
+      throw authError(
+        AUTH_ERROR.POLICY_DENIED,
+        `没有属于委员会 ${committeeId} 的有效 Mandate`,
+        { action, committeeId },
+      );
     }
 
     // POC-11.1：来源级 / 项目级作用域（resourceScope.sourceIds / projectIds）
@@ -138,7 +138,7 @@ export function createKnowledgePolicyGate({ orgStore, assertContext, now = () =>
     //     但「有 projectId」**不能**代替 sourceIds。
     const scoped = requiresExplicitSourceScope(action);
     if (scoped || sourceId !== null || projectId !== null) {
-      const scopes = (decision.mandateIds ?? []).map((mandateId) => {
+      const scopes = committeeMandateIds.map((mandateId) => {
         const m = snapshot.mandates.find((x) => x.mandate_id === mandateId);
         if (!m) return { mandateId, sourceIds: [], projectIds: [] };
         let scope = {};
@@ -238,8 +238,12 @@ export function createKnowledgePolicyGate({ orgStore, assertContext, now = () =>
       },
     }, { now: now() });
     if (decision.outcome !== 'allow') return [];
+    if (decision.outcome !== 'allow') return [];
     const ids = new Set();
-    for (const mandateId of decision.mandateIds ?? []) {
+    for (const mandateId of (decision.mandateIds ?? []).filter((id) => {
+      const m = snapshot.mandates.find((x) => x.mandate_id === id);
+      return m && m.committee_id === committeeId;
+    })) {
       const m = snapshot.mandates.find((x) => x.mandate_id === mandateId);
       if (!m) continue;
       let scope = {};

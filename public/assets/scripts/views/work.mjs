@@ -70,8 +70,20 @@ export async function render(container) {
           ['发现项', String(reconcile.findingCount ?? 0)],
           ['错误', String(reconcile.errorCount ?? 0)],
           ['需人工复核', String(reconcile.requiresManualReview ?? 0)],
-          ['结论', reconcile.ok ? '一致' : '存在不一致'],
+          ['检查覆盖', `${reconcile.coverage?.overall ?? 'unknown'}${reconcile.verificationUnavailable ? '（有未检查项）' : ''}`],
+          ['结论', reconcile.ok ? '一致（全部检查已执行）' : (reconcile.verificationUnavailable ? '无法确认：检查不完整' : '存在不一致')],
         ]),
+        reconcile.coverage?.checks
+          ? el('div', { className: 'check-list' }, Object.entries(reconcile.coverage.checks).map(([name, entry]) => el('div', {
+            className: 'check-item',
+          }, [
+            el('div', { className: 'check-head' }, [
+              badge(entry.status, entry.status === 'performed' ? 'ok' : (entry.status === 'not_applicable' ? 'dim' : 'warn')),
+              el('code', { textContent: name }),
+            ]),
+            entry.reason ? el('p', { className: 'check-reason', textContent: entry.reason }) : null,
+          ].filter(Boolean))))
+          : null,
         (reconcile.findings ?? []).length === 0
           ? el('p', { textContent: '未发现不一致。' })
           : el('div', { className: 'check-list' }, (reconcile.findings ?? []).slice(0, 20).map((f) => el('div', {
@@ -102,6 +114,9 @@ export async function render(container) {
           ['孤立节点', String(overview.orphanCount)],
           ['来源数', String(overview.sourceCount)],
           ['项目数', String(overview.projectCount)],
+          ['完整性', overview.completeness?.complete === false
+            ? `partial（截断来源 ${overview.completeness.truncatedSources?.length ?? 0}、失败来源 ${overview.completeness.failedSources?.length ?? 0}、失败文档 ${overview.completeness.failedDocuments ?? 0}）`
+            : 'complete'],
         ]),
         el('p', { className: 'hint', textContent: '只统计当前主体可见的来源；不返回无权文档数量。' }),
       ]));

@@ -197,12 +197,16 @@ test('SV10-10：就绪度返回 11 个维度，production 不为 ok', async (t) 
   const keys = Object.keys(r.body.dimensions);
   // POC-11 新增 native_windows_sandbox_readiness → 12 个维度
   assert.equal(keys.length, 12);
-  assert.ok(r.body.blockingDimensions.includes('native_windows_sandbox_readiness'));
   assert.equal(r.body.dimensions.production_readiness.status, 'not_ready');
   assert.equal(r.body.productionReady, false);
   // 明确的阻塞维度必须如实出现
   assert.ok(r.body.blockingDimensions.includes('identity_readiness'));
   assert.ok(r.body.blockingDimensions.includes('governance_readiness'));
+  // native sandbox：verified 则不得阻塞，未 verified 则必须阻塞（不允许「既没验证又不阻塞」）
+  const sandboxDim = r.body.dimensions.native_windows_sandbox_readiness;
+  const sandboxBlocked = r.body.blockingDimensions.includes('native_windows_sandbox_readiness');
+  assert.equal(sandboxBlocked, sandboxDim.status !== 'ok',
+    `native sandbox 状态=${sandboxDim.status} 但 blocking=${sandboxBlocked}`);
 });
 
 test('SV10-11：生产模式不暴露 __internal 且无知识来源', async (t) => {

@@ -45,3 +45,50 @@
 | Restore 后引用不完整 | integrity audit 报 WORK_* 错误 | 人工核对 previousDir |
 
 未知状态（outcome_unknown）永不自动改判为完成或失败。
+
+---
+
+## POC-11.2：Fail-Closed 覆盖度（覆盖 POC-11.1 的「静默跳过」）
+
+### 问题
+
+POC-11.1 的 `scan()` 在 `runStore` / `knowledgeStore` / `artifactLookup` 缺失时
+直接 `continue`，但结果仍可能是 `ok: true`。这等于把「没检查」报告成「没问题」。
+
+### 规则
+
+每次扫描返回 `coverage`：
+
+```js
+{
+  overall: 'complete' | 'partial' | 'unavailable',
+  checks: {
+    workPackages:      { status: 'performed' | 'not_applicable' | 'unavailable' | 'failed', reason },
+    contextManifest:   { ... },
+    runReferences:     { ... },
+    artifactReferences:{ ... },
+    proposalReferences:{ ... },
+  }
+}
+```
+
+- `complete`：所有**有实际链接**的检查都执行了。
+- `partial`：至少一项应检查但依赖缺失（`unavailable`）或查询异常（`failed`）。
+- `unavailable`：连 WorkPackage 列表都读不到。
+- **`ok` 只有在 `errorCount === 0` 且 `coverage.overall === 'complete'` 时才为 true。**
+- `reconcile()` 事件 payload 记录 `coverage`、`ok`、`verificationUnavailable`；
+  事件写入失败时返回 `recorded: false`，不声称已记录。
+
+### 与 Integrity Auditor 的一致性
+
+`auditWork()` 在「有 Run/Artifact/Proposal 链接但对应依赖缺失」时输出
+`WORK_AUDIT_INCOMPLETE`（ERROR），使 `runIntegrityAudit().ok === false`。
+Operations Center 同时展示 `coverage.overall` 与每个检查的状态，不再只显示一个绿色「正常」。
+
+### Run 状态语义
+
+- `run_still_active` 已删除：`running` 是正常执行状态，强制报错不合理。
+- 工单在 `review_required` / `completed` 但 Run 未终态 → `completed_with_active_run`（ERROR）。
+- `outcome_unknown` → `run_outcome_unknown`（ERROR，必须人工核实，不自动改判）。
+- 超时判断是**可选**的：只有调用方显式传入 `staleAfterMs` 才启用，
+  并使用注入的 `now`；不偷用系统时间或默认阈值。

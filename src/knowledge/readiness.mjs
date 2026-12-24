@@ -126,7 +126,7 @@ export function computeReadinessDimensions({
     native_windows_sandbox_readiness: dim(
       nativeSandboxReadiness === 'verified' ? DIMENSION_STATUS.OK : DIMENSION_STATUS.SANDBOX_NOT_VERIFIED,
       nativeSandboxReadiness === 'verified'
-        ? 'Windows 原生隔离已通过全部攻击探针'
+        ? 'Windows 原生隔离已通过全部 12 项真实测试判据（未接入生产 Runtime）'
         : `Windows 原生隔离未验证（${nativeSandboxReadiness}）：仍有未验证判据，生产 Runtime 继续 fail-closed`,
       { nativeSandboxReadiness },
     ),

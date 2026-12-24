@@ -56,6 +56,9 @@ export const FORBIDDEN_PROFILE_KEYS = Object.freeze([
   'privateKey', 'publicKey', 'credentialId', 'apiKey', 'token', 'accessToken',
   'refreshToken', 'sessionId', 'session', 'kek', 'dpapi', 'instanceId',
   'dataDir', 'dbPath', 'databasePath', 'password', 'secret',
+  // 导入 Profile 绝不产生组织授权
+  'mandates', 'mandate', 'delegations', 'delegation', 'authorization',
+  'grants', 'roles', 'memberships', 'permissions',
 ]);
 
 export const PROFILE_ERROR = Object.freeze({

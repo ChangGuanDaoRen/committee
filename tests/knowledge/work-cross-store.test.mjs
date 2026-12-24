@@ -12,7 +12,9 @@ import { openCommittee, MODES } from '../../src/index.mjs';
 import {
   createFakeObsidianCli, createFakeVault,
 } from '../../src/knowledge/providers/obsidian-cli/testing/fake-obsidian-cli.mjs';
-import { RECONCILE_FINDING } from '../../src/knowledge/work/work-reconciliation.mjs';
+import {
+  RECONCILE_FINDING, RECONCILE_COVERAGE, createWorkReconciler,
+} from '../../src/knowledge/work/work-reconciliation.mjs';
 import { auditWork, runIntegrityAudit } from '../../src/backup/integrity-auditor.mjs';
 
 function tmpDir(t, prefix) {
@@ -285,4 +287,182 @@ test('XS10：进程在跨 Store 更新之间崩溃（run 已建、链接未建�
     knowledgeStore: env.c.__internal.knowledgeStore, workStore: env.c.__internal.workStore,
   });
   assert.equal(audit.ok, true);
+});
+
+// ===========================================================================
+// POC-11.2：Fail-Closed 对账覆盖度
+// ===========================================================================
+
+test('XS11：缺少 runStore 时不得报告正常（coverage=partial, ok=false）', async (t) => {
+  const env = await setup(t);
+  await makeRunningWork(env, 'xs11');
+  const reconciler = createWorkReconciler({
+    workStore: env.c.__internal.workStore,
+    runStore: null,
+    knowledgeStore: env.c.__internal.knowledgeStore,
+  });
+  const report = reconciler.scan();
+  assert.equal(report.coverage.overall, RECONCILE_COVERAGE.PARTIAL);
+  assert.equal(report.ok, false);
+  assert.equal(report.verificationUnavailable, true);
+  assert.equal(report.coverage.checks.runReferences.status, 'unavailable');
+  assert.ok(report.findings.some((f) => f.code === RECONCILE_FINDING.VERIFICATION_UNAVAILABLE));
+});
+
+test('XS12：artifactLookup 抛异常 → check failed，不报正常', async (t) => {
+  const env = await setup(t);
+  const work = env.c.workPackages.create(env.root, {
+    committeeId: env.committeeId, projectId: 'p1', title: 'xs12',
+    allowedSourceIds: ['obsidian-main'],
+  });
+  env.c.workPackages.linkArtifact(env.root, {
+    committeeId: env.committeeId, workId: work.workId, artifactId: 'art-x',
+  });
+  const reconciler = createWorkReconciler({
+    workStore: env.c.__internal.workStore,
+    runStore: env.c.__internal.runStore,
+    knowledgeStore: env.c.__internal.knowledgeStore,
+    artifactLookup: () => { throw new Error('lookup down'); },
+  });
+  const report = reconciler.scan();
+  assert.equal(report.coverage.checks.artifactReferences.status, 'failed');
+  assert.equal(report.coverage.overall, RECONCILE_COVERAGE.PARTIAL);
+  assert.equal(report.ok, false);
+  assert.ok(report.findings.some((f) => f.code === RECONCILE_FINDING.CHECK_FAILED));
+});
+
+test('XS13：runStore.getRun 抛异常 → check failed，ok=false', async (t) => {
+  const env = await setup(t);
+  await makeRunningWork(env, 'xs13');
+  const brokenRunStore = { getRun() { throw new Error('database is closed'); }, listArtifacts: () => [] };
+  const reconciler = createWorkReconciler({
+    workStore: env.c.__internal.workStore,
+    runStore: brokenRunStore,
+    knowledgeStore: env.c.__internal.knowledgeStore,
+  });
+  const report = reconciler.scan();
+  assert.equal(report.coverage.checks.runReferences.status, 'failed');
+  assert.equal(report.ok, false);
+  assert.ok(report.findings.some((f) => f.code === RECONCILE_FINDING.CHECK_FAILED));
+});
+
+test('XS14：对账事件写入失败 → recorded=false，不声称已记录', async (t) => {
+  const env = await setup(t);
+  await makeRunningWork(env, 'xs14');
+  const store = env.c.__internal.workStore;
+  const failingStore = {
+    listWorks: (...a) => store.listWorks(...a),
+    listLinks: (...a) => store.listLinks(...a),
+    getManifest: (...a) => store.getManifest(...a),
+    appendEvent: () => { throw new Error('disk full'); },
+  };
+  const reconciler = createWorkReconciler({
+    workStore: failingStore,
+    runStore: env.c.__internal.runStore,
+    knowledgeStore: env.c.__internal.knowledgeStore,
+  });
+  const result = reconciler.reconcile({ actorRef: 'principal:root' });
+  assert.equal(result.recorded, false);
+  assert.match(result.recordError, /disk full/);
+});
+
+test('XS15：重复对账 → 两条事件，工单状态不变', async (t) => {
+  const env = await setup(t);
+  const { work } = await makeRunningWork(env, 'xs15');
+  const before = env.c.workPackages.get(env.root, { committeeId: env.committeeId, workId: work.workId });
+  env.c.workPackages.reconcile(env.root, { committeeId: env.committeeId });
+  env.c.workPackages.reconcile(env.root, { committeeId: env.committeeId });
+  const events = env.c.__internal.workStore.listEvents().filter((e) => e.eventType === 'WorkReconciliationObserved');
+  assert.equal(events.length, 2);
+  const after = env.c.workPackages.get(env.root, { committeeId: env.committeeId, workId: work.workId });
+  assert.equal(after.status, before.status);
+});
+
+test('XS16：同一工单多 Run（一终态一活跃）→ 不给 ready_for_review', async (t) => {
+  const env = await setup(t);
+  const { work } = await makeRunningWork(env, 'xs16');
+  const run2 = await env.c.runtime.startRun({
+    actorContext: env.root, runRequestId: 'req-xs16b', adapterId: 'fake', text: 'xs16b',
+  });
+  env.c.workPackages.linkRun(env.root, {
+    committeeId: env.committeeId, workId: work.workId, runId: run2.runId,
+  });
+  // 人为让第二个 Run 处于活跃状态（模拟长任务）
+  env.c.__internal.runStore.__rawDatabaseForTests.run(
+    "UPDATE run_projection SET status = 'running', started_at = ? WHERE run_id = ?",
+    new Date().toISOString(), run2.runId,
+  );
+  const report = env.c.workPackages.reconcileScan(env.root, { committeeId: env.committeeId });
+  assert.ok(!report.findings.some((f) => f.code === RECONCILE_FINDING.READY_FOR_REVIEW));
+  assert.equal(report.coverage.overall, RECONCILE_COVERAGE.COMPLETE);
+});
+
+test('XS17：Run 终态但 Artifact 未落库 → 报告 artifact_reference_missing', async (t) => {
+  const env = await setup(t);
+  const { work } = await makeRunningWork(env, 'xs17');
+  env.c.workPackages.linkArtifact(env.root, {
+    committeeId: env.committeeId, workId: work.workId, artifactId: 'art-not-yet',
+  });
+  const report = env.c.workPackages.reconcileScan(env.root, { committeeId: env.committeeId });
+  const finding = report.findings.find((f) => f.code === RECONCILE_FINDING.ARTIFACT_MISSING);
+  assert.ok(finding);
+  assert.equal(finding.requiresManualReview, true);
+});
+
+test('XS18：Manifest 内容 Hash 被篡改 → 报告 hash mismatch', async (t) => {
+  const env = await setup(t);
+  const { work } = await makeRunningWork(env, 'xs18');
+  const raw = env.c.__internal.workStore.__rawDatabaseForTests;
+  const row = raw.get('SELECT manifest_id, payload_json FROM work_context_manifest WHERE work_id = ?', work.workId);
+  const payload = JSON.parse(row.payload_json);
+  payload.queries = ['tampered'];
+  raw.run('UPDATE work_context_manifest SET payload_json = ? WHERE manifest_id = ?', JSON.stringify(payload), row.manifest_id);
+  const report = env.c.workPackages.reconcileScan(env.root, { committeeId: env.committeeId });
+  assert.ok(report.findings.some((f) => f.code === RECONCILE_FINDING.MANIFEST_HASH_MISMATCH));
+});
+
+test('XS19：恢复后 Run 投影缺失 → RUN_MISSING 且 integrity 一致', async (t) => {
+  const env = await setup(t);
+  const { work, run } = await makeRunningWork(env, 'xs19');
+  env.c.__internal.runStore.__rawDatabaseForTests.run('DELETE FROM run_projection WHERE run_id = ?', run.runId);
+  const report = env.c.workPackages.reconcileScan(env.root, { committeeId: env.committeeId });
+  assert.ok(report.findings.some((f) => f.code === RECONCILE_FINDING.RUN_MISSING));
+  const findings = auditWork({
+    workStore: env.c.__internal.workStore,
+    runStore: env.c.__internal.runStore,
+    knowledgeStore: env.c.__internal.knowledgeStore,
+  });
+  assert.ok(findings.some((f) => f.code === 'WORK_RUN_LINK_MISSING'));
+});
+
+test('XS20：Integrity Auditor 缺少依赖时报告 WORK_AUDIT_INCOMPLETE（不静默跳过）', async (t) => {
+  const env = await setup(t);
+  await makeRunningWork(env, 'xs20');
+  const findings = auditWork({
+    workStore: env.c.__internal.workStore,
+    runStore: null,
+    knowledgeStore: env.c.__internal.knowledgeStore,
+  });
+  assert.ok(findings.some((f) => f.code === 'WORK_AUDIT_INCOMPLETE'));
+});
+
+test('XS21：显式超时阈值可测试；未传阈值时不产生超时判断', async (t) => {
+  const env = await setup(t);
+  const { run } = await makeRunningWork(env, 'xs21');
+  const started = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  env.c.__internal.runStore.__rawDatabaseForTests.run(
+    "UPDATE run_projection SET status = 'running', started_at = ? WHERE run_id = ?", started, run.runId,
+  );
+  const fixedNow = Date.now();
+  const withThreshold = createWorkReconciler({
+    workStore: env.c.__internal.workStore,
+    runStore: env.c.__internal.runStore,
+    knowledgeStore: env.c.__internal.knowledgeStore,
+    staleAfterMs: 60 * 1000,
+    now: () => fixedNow,
+  }).scan();
+  assert.ok(withThreshold.findings.some((f) => f.code === RECONCILE_FINDING.RUN_EXCEEDED_DEADLINE));
+
+  const withoutThreshold = env.c.workPackages.reconcileScan(env.root, { committeeId: env.committeeId });
+  assert.ok(!withoutThreshold.findings.some((f) => f.code === RECONCILE_FINDING.RUN_EXCEEDED_DEADLINE));
 });

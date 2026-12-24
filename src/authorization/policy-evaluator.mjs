@@ -158,6 +158,7 @@ export function evaluateOrganizationPolicy(snapshot, request, { now = Date.now()
     const mandates = snapshot.mandates.map(parseMandate);
     const candidateIds = [];
     const failures = [];
+    const matchedMandateIds = [];
 
     for (const mandate of mandates) {
       if (mandate.granteePrincipalId !== principalId) continue;
@@ -239,7 +240,11 @@ export function evaluateOrganizationPolicy(snapshot, request, { now = Date.now()
         continue;
       }
 
-      // 全部通过
+      // 全部通过：收集（多 Mandate 可形成并集；任一命中即允许）
+      matchedMandateIds.push(mandate.mandateId);
+    }
+
+    if (matchedMandateIds.length > 0) {
       return decision({
         outcome: 'allow',
         reasonCodes: ['ALLOW_MANDATE_MATCH'],
@@ -247,7 +252,7 @@ export function evaluateOrganizationPolicy(snapshot, request, { now = Date.now()
         action,
         resource,
         revision: snapshot.revision,
-        mandateIds: [mandate.mandateId],
+        mandateIds: matchedMandateIds,
         now,
         fingerprint,
       });

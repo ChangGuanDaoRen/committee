@@ -708,7 +708,21 @@ export function openCommittee({
       (i) => knowledgeSourceService.getSourceStatus(i.sourceId),
     ),
     listVaults: (actorContext, input = {}) => ksCall(
-      actorContext, 'knowledge.source.read', input, () => knowledgeSourceService.listVaults(),
+      actorContext, 'knowledge.source.read', input,
+      // 只返回被授权来源对应的 Vault 名称；不泄漏 CLI 里其他 Vault
+      async () => {
+        const allowed = new Set(knowledgeGate.allowedSourceIds({
+          actorContext, action: 'knowledge.source.read', committeeId: input.committeeId,
+          classification: input.classification ?? 'confidential',
+        }));
+        const allowedVaults = new Set(sourceRegistry.list()
+          .filter((src) => allowed.has(src.sourceId) && src.vaultName)
+          .map((src) => src.vaultName));
+        const listed = await knowledgeSourceService.listVaults();
+        const all = Array.isArray(listed) ? listed : (listed.vaults ?? []);
+        const filtered = all.filter((v) => allowedVaults.has(v.name ?? v.vaultName ?? v));
+        return Array.isArray(listed) ? filtered : { ...listed, vaults: filtered };
+      },
     ),
     listDocuments: (actorContext, input = {}) => ksCall(
       actorContext, 'knowledge.document.read', input,
@@ -743,17 +757,45 @@ export function openCommittee({
       (i) => knowledgeSourceService.getOrphanDocuments({ sourceId: i.sourceId }),
     ),
     listProjects: (actorContext, input = {}) => ksCall(
-      actorContext, 'knowledge.source.read', input, () => knowledgeSourceService.listProjects(),
+      actorContext, 'knowledge.source.read', input,
+      () => {
+        const allowed = new Set(knowledgeGate.allowedSourceIds({
+          actorContext, action: 'knowledge.source.read', committeeId: input.committeeId,
+          classification: input.classification ?? 'confidential',
+        }));
+        return knowledgeSourceService.listProjects().filter((proj) => {
+          const ids = [proj.primarySourceId, ...(proj.relatedSourceIds ?? [])].filter(Boolean);
+          return ids.some((id) => allowed.has(id));
+        });
+      },
     ),
     getProject: (actorContext, input = {}) => ksCall(
       actorContext, 'knowledge.source.read', input,
-      (i) => knowledgeSourceService.getProject(i.projectId),
+      (i) => {
+        const allowed = new Set(knowledgeGate.allowedSourceIds({
+          actorContext, action: 'knowledge.source.read', committeeId: input.committeeId,
+          classification: input.classification ?? 'confidential',
+        }));
+        const project = knowledgeSourceService.getProject(i.projectId);
+        const ids = project ? [project.primarySourceId, ...(project.relatedSourceIds ?? [])].filter(Boolean) : [];
+        if (!project || !ids.some((id) => allowed.has(id))) {
+          throw authError(AUTH_ERROR.POLICY_DENIED, `无权访问项目：${String(i.projectId)}`);
+        }
+        return project;
+      },
     ),
     searchProjectDocuments: (actorContext, input = {}) => ksCall(
       actorContext, 'knowledge.document.read', input,
-      (i) => knowledgeSourceService.searchProjectDocuments({
-        projectId: i.projectId, query: i.query, limit: i.limit ?? 30,
-      }),
+      (i) => {
+        const allowed = [...knowledgeGate.allowedSourceIds({
+          actorContext, action: 'knowledge.document.read', committeeId: input.committeeId,
+          classification: input.classification ?? 'confidential',
+        })];
+        return knowledgeSourceService.searchProjectDocuments({
+          projectId: i.projectId, query: i.query, limit: i.limit ?? 30,
+          allowedSourceIds: allowed,
+        });
+      },
     ),
     createDocument: (actorContext, input = {}) => ksCall(
       actorContext, 'knowledge.document.create', input,
@@ -1254,6 +1296,8 @@ export function openCommittee({
     // 完整性审计器：只读，不修复
     integrityAuditor: () => runIntegrityAudit({
       store, runStore, journal, knowledgeStore, contentStore, authStore, workStore,
+      artifactLookup: ({ workId, artifactId }) => workStore.listLinks(workId, 'run')
+        .some((l) => (runStore.listArtifacts(l.refId) ?? []).some((a) => a.artifactId === artifactId)),
     }),
   });
 
@@ -1791,7 +1835,10 @@ export function openCommittee({
       authStore,
       authFile: authDbFile,
       integrityAudit: (opts = {}) => runIntegrityAudit({
-        store, runStore, journal, knowledgeStore, contentStore, authStore, workStore, ...opts,
+        store, runStore, journal, knowledgeStore, contentStore, authStore, workStore,
+        artifactLookup: ({ workId, artifactId }) => workStore.listLinks(workId, 'run')
+          .some((l) => (runStore.listArtifacts(l.refId) ?? []).some((a) => a.artifactId === artifactId)),
+        ...opts,
       }),
       knowledgeStore,
       workStore,

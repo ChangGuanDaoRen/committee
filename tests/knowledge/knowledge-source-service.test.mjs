@@ -257,8 +257,13 @@ test('KS9：项目与跨来源搜索', async (t) => {
   const { svc } = setup(t);
   assert.equal(svc.listProjects().length, 1);
   assert.equal(svc.getProject('proj-a').displayName, '项目A');
-  const r = await svc.searchProjectDocuments({ projectId: 'proj-a', query: '项目' });
+  // 服务层要求调用方显式传入已授权来源（fail-closed：未传 = 无授权）
+  const r = await svc.searchProjectDocuments({
+    projectId: 'proj-a', query: '项目', allowedSourceIds: ['obsidian-demo'],
+  });
   assert.equal(r.perSource.length, 1);
+  const none = await svc.searchProjectDocuments({ projectId: 'proj-a', query: '项目' });
+  assert.equal(none.perSource.length, 0, '未传授权来源时不得搜索任何来源');
   assert.throws(() => svc.getProject('ghost'), (e) => e.code === KNOWLEDGE_ERROR.SOURCE_NOT_FOUND);
 });
 

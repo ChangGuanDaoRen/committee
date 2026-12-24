@@ -265,3 +265,26 @@ test('PF22：数组过量被拒绝', () => {
   };
   assert.throws(() => validateProfile(manySources), (e) => e.code === PROFILE_ERROR.INVALID);
 });
+
+// POC-11.2：导入 Profile 不得产生任何组织授权
+test('PF23：Profile 含 mandates/delegations 字段 → 拒绝（不产生授权）', () => {
+  const base = { kind: PROFILE_KIND, schemaVersion: PROFILE_SCHEMA_VERSION, exportedAt: 'x', sources: [], projects: [] };
+  for (const key of ['mandates', 'delegations', 'authorization', 'roles']) {
+    assert.throws(() => validateProfile({ ...base, [key]: [] }),
+      (e) => e.code === PROFILE_ERROR.FORBIDDEN_FIELD, `${key} 应被拒绝`);
+  }
+});
+
+test('PF24：applyProfile 只产出 sources/projects，默认全部只读，无授权字段', () => {
+  const p = exportProfile({ sources: SOURCES, projects: PROJECTS });
+  const dry = importProfileDryRun({ profile: p, knownVaults: ['Main Vault', 'Read Vault'] });
+  const result = applyProfile({
+    profile: p, dryRun: dry, confirmSources: ['obsidian-main', 'obsidian-ro'],
+  });
+  assert.deepEqual(Object.keys(result.config).sort(), ['projects', 'sources']);
+  for (const src of result.config.sources) {
+    assert.equal(src.accessMode, 'read_only', '默认导入必须是只读');
+  }
+  const json = JSON.stringify(result.config);
+  assert.ok(!/mandate|delegation|grant|permission/i.test(json));
+});
