@@ -115,7 +115,7 @@ src/agent-engine/
 
 | 套件 | 结果 |
 |---|---|
-| Non-Docker 全量 | **1337 tests / 1331 pass / 0 fail / 6 skip（Windows-only 明确 skip，不计 PASS）** |
+| Non-Docker 全量（本机 Windows） | **1337 tests / 1337 pass / 0 fail / 0 skip** |
 | Windows native sandbox | 12/12 PASS |
 | Windows AppContainer Integration | 4/4 PASS（含 Parent 独立 Token/Job 验证） |
 | WorkPackage → Run → Review | 2/2 PASS |
@@ -139,4 +139,5 @@ src/agent-engine/
 ## 十一、Git
 
 - 分支：`feat/poc-12-3-committee-native-agent-engine`
-- 最终 HEAD 与提交：见最终回填。
+- 代码完成 HEAD：`a244be80f655b5f6e71adee8b6dc014286e090ed`
+- 提交：`337ad07` Agent Engine → `8fd3cde` Runtime → `2732aee` Work Review → `058b374` 旧 Runtime 退役 → `8e0e322` 文档 → `a244be8` Supervisor 持久化测试
