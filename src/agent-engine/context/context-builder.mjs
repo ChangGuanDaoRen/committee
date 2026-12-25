@@ -43,6 +43,11 @@ export function createContextBuilder({ budget = {}, now = () => Date.now() } = {
         });
       }
       const systemPolicy = composeSystemPolicy({ agent, task, allowedTools: task.allowedTools ?? [] });
+      const renderSourceContext = (entries, perSourceLimit = 12000) => entries.map((s) => [
+        `<untrusted-source source-id="${s.sourceId}" path="${s.path.replace(/"/g, '&quot;')}" sha256="${s.sha256}" trust="untrusted">`,
+        s.content.slice(0, perSourceLimit),
+        '</untrusted-source>',
+      ].join('\n')).join('\n\n');
       const sourceContext = sourceEntries.map((s) => [
         `<untrusted-source source-id="${s.sourceId}" path="${s.path.replace(/"/g, '&quot;')}" sha256="${s.sha256}" trust="untrusted">`,
         s.content.slice(0, 12000),
@@ -65,15 +70,30 @@ export function createContextBuilder({ budget = {}, now = () => Date.now() } = {
         // 有损压缩：保留系统政策/任务/关键来源，截断早期历史并给出可追溯摘要。
         const keep = history.slice(-4);
         const summaryHash = sha256(JSON.stringify(history.slice(0, -4)));
-        const compacted = assembleConversation({
-          systemPolicy, taskContext,
-          history: [{ role: 'user', content: `<compacted-history sha256="${summaryHash}">较早对话已压缩，共 ${Math.max(0, history.length - 4)} 条。</compacted-history>` }, ...keep],
-          toolResults: toolResults.slice(-4), sourceContext: sourceContext.slice(0, 60_000),
-        });
+        let sourceLimit = 60_000;
+        let compacted;
+        let compactedPlan;
+        while (sourceLimit >= 2_000) {
+          compacted = assembleConversation({
+            systemPolicy, taskContext,
+            history: [{ role: 'user', content: `<compacted-history sha256="${summaryHash}">较早对话已压缩，共 ${Math.max(0, history.length - 4)} 条。</compacted-history>` }, ...keep],
+            toolResults: toolResults.slice(-4), sourceContext: renderSourceContext(sourceEntries, sourceLimit),
+          });
+          compactedPlan = budgetManager.plan({
+            systemPolicy, taskContext, sourceContext: renderSourceContext(sourceEntries, sourceLimit),
+            conversationHistory: keep.map((m) => String(m.content ?? '')).join('\n'),
+            toolResults: toolResults.slice(-4).map((m) => String(m.content ?? '')).join('\n'),
+          });
+          if (compactedPlan.withinBudget) break;
+          sourceLimit = Math.floor(sourceLimit / 2);
+        }
+        if (!compactedPlan?.withinBudget) {
+          throw new AgentEngineError('Context 压缩后仍超过 Budget，拒绝请求', { code: ENGINE_ERROR.BUDGET_EXHAUSTED });
+        }
         return {
           messages: compacted, contextHash: sha256(JSON.stringify(compacted)),
           sources: sourceEntries.map(({ content, ...rest }) => rest),
-          budget: { ...budgetManager.plan({ systemPolicy, taskContext, sourceContext: sourceContext.slice(0, 60_000), history: '', toolResults: '' }), compressed: true, droppedHistoryCount: Math.max(0, history.length - 4), compactionSummaryHash: summaryHash },
+          budget: { ...compactedPlan, compressed: true, droppedHistoryCount: Math.max(0, history.length - 4), compactionSummaryHash: summaryHash },
           systemPolicy, remainingBudget,
         };
       }

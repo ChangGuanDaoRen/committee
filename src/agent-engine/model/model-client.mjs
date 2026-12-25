@@ -21,8 +21,8 @@ export function createModelClient({ generate, abort, getCapabilities } = {}) {
 /** Worker 侧：把请求转成 Bridge model.request。 */
 export function createBridgeModelClient({ request, providerId, defaultMaxOutputTokens = 1024 } = {}) {
   return createModelClient({
-    async generate({ messages, maxOutputTokens = defaultMaxOutputTokens }) {
-      const result = await request('bridge.model.request', { providerId, messages, maxOutputTokens }, 30000);
+    async generate({ messages, maxOutputTokens = defaultMaxOutputTokens, requestId = null }) {
+      const result = await request('bridge.model.request', { providerId, messages, maxOutputTokens, requestId }, 30000, requestId);
       if (!result || result.ok !== true) {
         const err = new AgentEngineError(String(result?.error ?? '模型请求失败'), { code: result?.errorCode ?? ENGINE_ERROR.MODEL_FAILED });
         throw err;

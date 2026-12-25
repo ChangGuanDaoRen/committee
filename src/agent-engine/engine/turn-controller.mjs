@@ -4,9 +4,9 @@ import { parseAction } from '../model/structured-output-parser.mjs';
 
 export function createTurnController({ now = () => Date.now() } = {}) {
   return {
-    async runTurn({ turn, modelClient, messages, maxOutputTokens, signal }) {
+    async runTurn({ turn, modelClient, messages, maxOutputTokens, signal, requestId = null }) {
       const startedAt = now();
-      const raw = await modelClient.generate({ messages, maxOutputTokens, signal, turn });
+      const raw = await modelClient.generate({ messages, maxOutputTokens, signal, turn, requestId });
       const response = normalizeModelResponse(raw);
       let action;
       try { action = parseAction(response.text); }

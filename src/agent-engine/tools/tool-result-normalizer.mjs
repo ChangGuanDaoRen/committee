@@ -6,6 +6,7 @@ export function normalizeToolResult(raw) {
   const outcome = typeof raw.outcome === 'string' ? raw.outcome : (ok ? 'succeeded' : 'failed');
   return {
     ok, outcome,
+    invocationId: typeof raw.invocationId === 'string' ? raw.invocationId : null,
     content: typeof raw.result === 'string' ? raw.result.slice(0, 8000) : JSON.stringify(raw.result ?? null).slice(0, 8000),
     reasonCodes: Array.isArray(raw.reasonCodes) ? raw.reasonCodes.map(String).slice(0, 20) : [],
     trust: 'untrusted',

@@ -32,8 +32,8 @@ export function createEngineRegistry({ entries = [] } = {}) {
         engineVersion: engine?.engineVersion ?? NATIVE_ENGINE_VERSION,
         engineRegistered: engine !== null,
         committee_native_engine_readiness: engine ? 'registered' : 'missing',
-        agent_loop_readiness: sessionCount > 0 ? 'verified_by_execution_evidence' : 'not_verified',
-        session_persistence_readiness: sessionCount > 0 && integrityOk ? 'verified' : 'not_verified',
+        agent_loop_readiness: sessionCount > 0 ? 'execution_evidence_present' : 'not_verified',
+        session_persistence_readiness: sessionCount > 0 && integrityOk ? 'store_integrity_verified' : 'not_verified',
         checkpoint_recovery_readiness: checkpointCount > 0 && checkpointRecoveryVerified ? 'verified' : 'not_verified',
         runtime_execution_readiness: runtimeVerified ? 'verified' : 'not_verified',
         production_readiness: 'not_ready',
@@ -55,8 +55,8 @@ function registerEngine(entry) {
     supportedCapabilities: Object.freeze([...(entry.supportedCapabilities ?? [])]),
     modelClientContractVersion: entry.modelClientContractVersion ?? '1.0.0',
     toolGatewayContractVersion: entry.toolGatewayContractVersion ?? '1.0.0',
-    sessionSchemaVersion: entry.sessionSchemaVersion ?? 1,
-    checkpointSchemaVersion: entry.checkpointSchemaVersion ?? 1,
+    sessionSchemaVersion: entry.sessionSchemaVersion ?? 2,
+    checkpointSchemaVersion: entry.checkpointSchemaVersion ?? 2,
     createdAt: entry.createdAt ?? new Date().toISOString(),
   }));
   return ENGINES.get(entry.engineId);

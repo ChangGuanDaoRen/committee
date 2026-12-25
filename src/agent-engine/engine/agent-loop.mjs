@@ -23,7 +23,7 @@ export function createAgentLoop({
   }
   const turnController = createTurnController({ now });
 
-  async function run({ runId, sessionId, task, agent = {}, sources = [], history = [], budget = {}, signal = null, engineBuildHash = null } = {}) {
+  async function run({ runId, sessionId, task, agent = {}, sources = [], history = [], budget = {}, signal = null, engineBuildHash = null, resumeFrom = null } = {}) {
     const state = createExecutionStateMachine();
     const startedAt = now();
     const deadlineAt = Number.isFinite(budget.deadlineAt) ? budget.deadlineAt : startedAt + Math.min(Number(budget.maxWallClockMs ?? cfg.maxWallClockMs), cfg.maxWallClockMs);
@@ -31,11 +31,16 @@ export function createAgentLoop({
     const maxModelRequests = Math.min(Number(budget.maxModelRequests ?? cfg.maxModelRequests), cfg.maxModelRequests);
     const maxToolInvocations = Math.min(Number(budget.maxToolInvocations ?? cfg.maxToolInvocations), cfg.maxToolInvocations);
     const emitted = [];
-    let turn = 0, modelRequests = 0, toolInvocations = 0;
-    const toolResults = [];
-    const completedToolCallIds = [];
-    const settledModelRequestIds = [];
-    const conversation = [...history];
+    let turn = Number(resumeFrom?.turn ?? 0);
+    let modelRequests = Array.isArray(resumeFrom?.settledModelRequestIds) ? resumeFrom.settledModelRequestIds.length : 0;
+    let toolInvocations = Array.isArray(resumeFrom?.completedToolCallIds) ? resumeFrom.completedToolCallIds.length : 0;
+    const toolResults = [...(resumeFrom?.toolResults ?? [])];
+    const completedToolCallIds = [...(resumeFrom?.completedToolCallIds ?? [])];
+    const toolInvocationRefs = [...(resumeFrom?.toolInvocationRefs ?? [])];
+    const settledModelRequestIds = [...(resumeFrom?.settledModelRequestIds ?? [])];
+    let unsettledModelRequestIds = [];
+    const pendingToolInvocationIds = [];
+    const conversation = [...(resumeFrom?.conversation ?? history)];
 
     const emit = (eventType, payload = {}) => {
       const event = { eventType, sessionId, runId, payload, sequence: emitted.length + 1, at: new Date(now()).toISOString() };
@@ -49,8 +54,11 @@ export function createAgentLoop({
       const conversationHash = crypto.createHash('sha256').update(JSON.stringify(conversation)).digest('hex');
       await checkpoint({
         sessionId, runId, turn, state: state.state, conversationHash,
-        completedToolCallIds: [...completedToolCallIds], settledModelRequestIds: [...settledModelRequestIds],
-        unsettledRequestIds: [], budgetSnapshot: { maxModelRequests, maxToolInvocations, maxAgentTurns: maxTurns, deadlineAt },
+        conversationSnapshot: conversation.slice(-40).map((m) => ({ role: m.role, content: String(m.content ?? '').slice(0, 4000) })),
+        completedToolCallIds: [...completedToolCallIds], toolInvocationRefs: [...toolInvocationRefs], toolResults: [...toolResults],
+        settledModelRequestIds: [...settledModelRequestIds], unsettledRequestIds: [...unsettledModelRequestIds],
+        pendingToolInvocationIds: [...pendingToolInvocationIds],
+        budgetSnapshot: { maxModelRequests, maxToolInvocations, maxAgentTurns: maxTurns, deadlineAt },
         deadlineAt, engineBuildHash, phase,
       });
       emit('AgentCheckpointSaved', { phase, turn });
@@ -66,23 +74,28 @@ export function createAgentLoop({
     try {
       while (turn < maxTurns) {
         ensureAlive();
-        if (modelRequests >= maxModelRequests) throw new AgentEngineError(`达到模型请求预算 ${maxModelRequests}`, { code: ENGINE_ERROR.BUDGET_EXHAUSTED });
+        if (modelRequests + 1 > maxModelRequests) throw new AgentEngineError(`达到模型请求预算 ${maxModelRequests}`, { code: ENGINE_ERROR.BUDGET_EXHAUSTED });
         turn += 1; modelRequests += 1;
+        const requestId = `mreq-${runId}-${turn}`;
         state.transition('model_requesting');
-        emit('AgentTurnStarted', { turn, modelRequests });
-        emit('AgentModelRequestDispatched', { turn, requestIndex: modelRequests });
+        unsettledModelRequestIds = [requestId];
+        await saveCheckpoint('before_model_request');
+        emit('AgentTurnStarted', { turn, modelRequests, requestId });
+        emit('AgentModelRequestDispatched', { turn, requestIndex: modelRequests, requestId });
         let result;
         try {
-          result = await turnController.runTurn({ turn, modelClient, messages: context.messages, maxOutputTokens: budget.maxOutputTokens ?? cfg.maxOutputTokens, signal });
+          result = await turnController.runTurn({ turn, modelClient, messages: context.messages, maxOutputTokens: budget.maxOutputTokens ?? cfg.maxOutputTokens, signal, requestId });
         } catch (error) {
           if (error?.code === ENGINE_ERROR.CANCELLED || signal?.aborted) throw error;
-          if (['MODEL_TIMEOUT', 'AGENT_MODEL_TIMEOUT'].includes(error?.code)) {
+          if (['MODEL_TIMEOUT', 'AGENT_MODEL_TIMEOUT', 'WORKER_REQUEST_TIMEOUT', 'BRIDGE_TIMEOUT', 'RUN_DEADLINE_EXCEEDED'].includes(error?.code)) {
             throw new AgentEngineError('模型请求超时', { code: ENGINE_ERROR.MODEL_TIMEOUT, cause: error });
           }
           throw new AgentEngineError(`模型请求失败：${error?.message ?? error}`, { code: ENGINE_ERROR.MODEL_FAILED, cause: error });
         }
-        settledModelRequestIds.push(`turn-${turn}`);
-        emit('AgentModelResponseReceived', { turn, finishReason: result.response.finishReason, usage: result.response.usage, parseError: result.parseError === true });
+        settledModelRequestIds.push(requestId);
+        unsettledModelRequestIds = [];
+        emit('AgentModelResponseReceived', { turn, requestId, finishReason: result.response.finishReason, usage: result.response.usage, parseError: result.parseError === true });
+        await saveCheckpoint('after_model_response');
         const action = result.action;
         if (action.type === 'error') {
           emit('AgentActionParsed', { turn, action: 'error', errorCode: action.errorCode });
@@ -97,9 +110,8 @@ export function createAgentLoop({
           return { status: 'completed', text: action.text, turn, modelRequests, toolInvocations, toolResults, events: emitted, stateHistory: state.history };
         }
         if (action.type === 'yield') {
-          state.transition('completed');
-          emit('AgentRunCompleted', { turn, modelRequests, toolInvocations, text: '', yielded: true, reason: action.reason ?? null });
-          return { status: 'completed', text: '', turn, modelRequests, toolInvocations, toolResults, events: emitted, stateHistory: state.history };
+          // POC-12.4：Yield 尚无安全的 Supervisor 恢复语义，明确拒绝而不是伪装 completed。
+          throw new AgentEngineError('Yield 在本阶段未开放（无安全恢复语义）', { code: 'AGENT_YIELD_UNSUPPORTED' });
         }
         if (action.type === 'continue') {
           state.transition('continuing');
@@ -116,31 +128,39 @@ export function createAgentLoop({
             emit('AgentToolCallRejected', { turn, toolId: action.toolId, errorCode: error.code ?? 'AGENT_TOOL_NOT_ALLOWED' });
             throw error;
           }
+          const toolCallId = call.callId ?? `call-${turn}`;
+          if (completedToolCallIds.includes(toolCallId)) {
+            emit('AgentToolResultReceived', { turn, toolId: call.toolId, toolCallId, ok: true, outcome: 'succeeded', replayed: true });
+            state.transition('continuing');
+            continue;
+          }
           toolInvocations += 1;
           state.transition('awaiting_tool');
-          emit('AgentToolCallRequested', { turn, toolId: call.toolId, callId: call.callId ?? `call-${turn}` });
-          emit('AgentToolCallAuthorized', { turn, toolId: call.toolId });
+          pendingToolInvocationIds.push(toolCallId);
+          await saveCheckpoint('before_tool_call');
+          emit('AgentToolCallRequested', { turn, toolId: call.toolId, callId: toolCallId });
           let raw;
           try {
-            raw = await toolInvoker({ toolId: call.toolId, args: call.args, toolCallId: call.callId ?? `call-${turn}`, signal, cancellable: call.cancellable !== false });
+            raw = await toolInvoker({ toolId: call.toolId, args: call.args, toolCallId, signal, cancellable: call.cancellable !== false });
           } catch (error) {
-            emit('AgentToolResultReceived', { turn, toolId: call.toolId, ok: false, outcome: 'outcome_unknown' });
+            emit('AgentToolResultReceived', { turn, toolId: call.toolId, toolCallId, ok: false, outcome: 'outcome_unknown' });
             throw new AgentEngineError(`工具执行结果未知：${error?.message ?? error}`, { code: ENGINE_ERROR.TOOL_OUTCOME_UNKNOWN, cause: error });
           }
           const normalized = normalizeToolResult(raw);
           state.transition('processing_tool_result');
           if (normalized.outcomeUnknown) {
-            emit('AgentToolResultReceived', { turn, toolId: call.toolId, ok: false, outcome: 'outcome_unknown' });
+            emit('AgentToolResultReceived', { turn, toolId: call.toolId, toolCallId, invocationId: normalized.invocationId ?? null, ok: false, outcome: 'outcome_unknown' });
             throw new AgentEngineError('工具执行 UNKNOWN，停止自动重试', { code: ENGINE_ERROR.TOOL_OUTCOME_UNKNOWN });
           }
           if (!normalized.ok) {
-            emit('AgentToolResultReceived', { turn, toolId: call.toolId, ok: false, outcome: normalized.outcome });
+            emit('AgentToolResultReceived', { turn, toolId: call.toolId, toolCallId, invocationId: normalized.invocationId ?? null, ok: false, outcome: normalized.outcome });
             throw new AgentEngineError(`工具调用被拒绝：${normalized.reasonCodes.join(',') || normalized.outcome}`, { code: ENGINE_ERROR.TOOL_DENIED });
           }
-          completedToolCallIds.push(call.callId ?? `call-${turn}`);
+          completedToolCallIds.push(toolCallId);
+          if (normalized.invocationId) toolInvocationRefs.push(normalized.invocationId);
+          pendingToolInvocationIds.splice(pendingToolInvocationIds.indexOf(toolCallId), 1);
           toolResults.push({ toolId: call.toolId, content: normalized.content });
-          conversation.push({ role: 'user', content: `Tool ${call.toolId} result:\n${normalized.content}` });
-          emit('AgentToolResultReceived', { turn, toolId: call.toolId, ok: true, outcome: normalized.outcome });
+          emit('AgentToolResultReceived', { turn, toolId: call.toolId, toolCallId, invocationId: normalized.invocationId ?? null, ok: true, outcome: normalized.outcome });
           state.transition('continuing');
           context = contextBuilder.build({ task, agent, allowedSources: task.allowedSources ?? [], sources, history: conversation, toolResults, remainingBudget: { maxModelRequests: maxModelRequests - modelRequests, maxToolInvocations: maxToolInvocations - toolInvocations } });
           continue;
