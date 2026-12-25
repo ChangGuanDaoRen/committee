@@ -27,7 +27,9 @@ function unitSetup(t, runStatus = {}) {
   t.after(() => { try { store.close(); } catch { /* 已关 */ } });
   const svc = createWorkService({
     store,
-    getRunStatus: (runId) => (runStatus[runId] ? { runId, status: runStatus[runId] } : null),
+    getRunStatus: (runId) => (runStatus[runId] ? { runId, principalId: 'agent-principal', status: runStatus[runId] } : null),
+    getMembership: ({ principalId, committeeId }) => (principalId === 'reviewer' ? { membershipId: 'm-reviewer', principal_id: principalId, committee_id: committeeId, status: 'active' } : null),
+    authorizeReview: () => ({ outcome: 'allow', reasonCodes: [], mandateIds: ['mandate-review'], decisionRef: 'test-review-decision' }),
   });
   return { store, svc };
 }
@@ -140,10 +142,11 @@ test('WP7：没有产出不能完成；有 artifact 可完成', (t) => {
   svc.linkRun({ workId: w.workId, runId: 'run-1' });
   svc.submitForReview({ workId: w.workId });
   assert.throws(() => svc.complete({ workId: w.workId }),
-    (e) => e.code === WORK_ERROR.OUTPUT_REQUIRED);
+    (e) => e.code === WORK_ERROR.REVIEW_REQUIRED);
 
   svc.linkArtifact({ workId: w.workId, artifactId: 'art-1' });
-  const done = svc.complete({ workId: w.workId });
+  const review = svc.submitReview({ workId: w.workId, actorContext: { principalId: 'reviewer' } });
+  const done = svc.complete({ workId: w.workId, reviewId: review.reviewId });
   assert.equal(done.status, WORK_STATUS.COMPLETED);
   // 终态不能再改
   assert.throws(() => svc.reopen({ workId: w.workId }),
@@ -175,7 +178,7 @@ test('WP9：blocked / failed 转移与 reopen', (t) => {
   assert.equal(svc.getWorkPackage(w.workId).status, WORK_STATUS.BLOCKED);
   // blocked 不能直接 complete
   assert.throws(() => svc.complete({ workId: w.workId }),
-    (e) => e.code === WORK_ERROR.INVALID_TRANSITION);
+    (e) => e.code === WORK_ERROR.REVIEW_REQUIRED);
   svc.markFailed({ workId: w.workId, reason: '无法继续' });
   assert.equal(svc.getWorkPackage(w.workId).status, WORK_STATUS.FAILED);
 });
@@ -191,7 +194,8 @@ test('WP10：事件链完整可审计（创建/清单/链接/状态）', (t) => 
   svc.linkRun({ workId: w.workId, runId: 'run-1', actorRef: 'principal:u1' });
   svc.submitForReview({ workId: w.workId, actorRef: 'principal:u1' });
   svc.linkProposal({ workId: w.workId, proposalId: 'prp-1', actorRef: 'principal:u1' });
-  svc.complete({ workId: w.workId, actorRef: 'principal:u1' });
+  const wcReview = svc.submitReview({ workId: w.workId, actorContext: { principalId: 'reviewer' } });
+  svc.complete({ workId: w.workId, reviewId: wcReview.reviewId, actorRef: 'principal:u1' });
 
   const types = store.listEvents().map((e) => e.eventType);
   assert.ok(types.includes('WorkPackageCreated'));
@@ -255,11 +259,23 @@ async function setupCommittee(t) {
     validFrom: new Date(now).toISOString(),
     expiresAt: new Date(now + 3600000).toISOString(),
   });
-  return { c, seed, root, vault, fake, committeeId: seed.committeeId };
+  // 独立复核人：不同 principal、有效 Membership、单独 review mandate
+  c.commands.registerPrincipal(root, { principalId: 'p-reviewer', kind: 'service', displayName: '独立复核人' });
+  const reviewerMembership = c.commands.grantMembership(root, { principalId: 'p-reviewer', committeeId: seed.committeeId }).payload.membershipId;
+  c.commands.issueMandate(root, {
+    granteePrincipalId: 'p-reviewer', committeeId: seed.committeeId, membershipId: reviewerMembership,
+    actions: ['knowledge.work.read', 'knowledge.work.review'],
+    toolIds: [],
+    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: [] },
+    constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
+    validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
+  });
+  const reviewer = await c.authenticator.authenticate({ principalId: 'p-reviewer' });
+  return { c, seed, root, reviewer, vault, fake, committeeId: seed.committeeId };
 }
 
 test('WP11：端到端闭环：上下文 → Run → 产出 → 提案 → 审批 → 完成', async (t) => {
-  const { c, root, committeeId, vault } = await setupCommittee(t);
+  const { c, root, reviewer, committeeId, vault } = await setupCommittee(t);
 
   // 1) 创建
   const work = c.workPackages.create(root, {
@@ -333,8 +349,9 @@ test('WP11：端到端闭环：上下文 → Run → 产出 → 提案 → 审�
   assert.equal(applied.verified, true);
   assert.ok(vault.files.get('03-Projects/项目A.md').includes('补充整理说明'));
 
-  // 11) 完成
-  const done = c.workPackages.complete(root, { committeeId, workId: work.workId });
+  // 11) 独立复核 → 完成
+  const wrev = c.workPackages.submitReview(reviewer, { committeeId, workId: work.workId, decision: 'approved', comment: '证据完整' });
+  const done = c.workPackages.complete(reviewer, { committeeId, workId: work.workId, reviewId: wrev.reviewId });
   assert.equal(done.status, WORK_STATUS.COMPLETED);
 
   // 12) 审计：事件链包含全部关键步骤

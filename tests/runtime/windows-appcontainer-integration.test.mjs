@@ -71,9 +71,10 @@ async function setup(t, { evidencePath } = {}) {
 }
 
 test('WI1：真实 AppContainer Worker 完整执行（模型 → 工具 → Artifact）', { skip: shouldSkip ? 'Windows sandbox evidence 不可用（Linux 或未生成证据）' : false }, async (t) => {
-  const { c, root } = await setup(t);
+  const { c, root, seed } = await setup(t);
   const run = await c.runtime.startRun({
     actorContext: root, runRequestId: 'wi-1', adapterId: 'controlled-worker', text: '读取 notes/a.md', riskLevel: 'low',
+    metadata: { agentContext: { allowedTools: ['knowledge.read'], sessionId: 'wi-session-1', principalId: root.principalId, committeeId: seed.committeeId } },
   });
   assert.equal(run.status, 'completed');
   const artifacts = c.runtime.collectArtifacts({ actorContext: root, runId: run.runId });
@@ -86,6 +87,9 @@ test('WI1：真实 AppContainer Worker 完整执行（模型 → 工具 → Arti
   assert.ok(integration.doc.runId, 'Runtime 证据必须绑定一个真实 runId');
   assert.equal(integration.doc.tokenVerified, true);
   assert.equal(integration.doc.jobVerified, true);
+  assert.equal(integration.doc.workerTokenVerified, true, 'Parent Native Helper 必须独立验证 Worker Token');
+  assert.equal(integration.doc.jobMembershipVerified, true, 'Parent 必须独立验证 Job 归属');
+  assert.equal(integration.doc.verificationLevel, 'parent-independent-win32');
 });
 
 test('WI2：证据路径缺失 → 拒绝启动（不降级普通进程）', { skip: shouldSkip ? 'Windows sandbox evidence 不可用' : false }, async (t) => {
@@ -97,9 +101,10 @@ test('WI2：证据路径缺失 → 拒绝启动（不降级普通进程）', { s
 });
 
 test('WI3：Worker 只看到 AppContainer Token 与 Job（Launcher 证明）', { skip: shouldSkip ? 'Windows sandbox evidence 不可用' : false }, async (t) => {
-  const { c, root } = await setup(t);
+  const { c, root, seed } = await setup(t);
   const run = await c.runtime.startRun({
     actorContext: root, runRequestId: 'wi-3', adapterId: 'controlled-worker', text: '读取 notes/a.md', riskLevel: 'low',
+    metadata: { agentContext: { allowedTools: ['knowledge.read'], sessionId: 'wi-session-3', principalId: root.principalId, committeeId: seed.committeeId } },
   });
   const record = c.__internal.adapterRegistry.get('controlled-worker').adapter.__runsForTests().get(run.runId);
   assert.equal(record.launcherProof.appContainer, true);

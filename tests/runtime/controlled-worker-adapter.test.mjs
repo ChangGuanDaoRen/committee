@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { installAgentEngine } from '../../src/runtime/adapters/controlled-worker/engine-install.mjs';
 import { createControlledWorkerAdapter, collectWorkspaceArtifacts } from '../../src/runtime/adapters/controlled-worker/controlled-worker-adapter.mjs';
 import { createModelProviderRegistry } from '../../src/runtime/model/provider-registry.mjs';
 import { createFakeModelProvider } from '../../src/runtime/model/fake-model-provider.mjs';
@@ -32,6 +33,7 @@ function fakeSandboxProvider(dir, { verified = true } = {}) {
       const workspace = path.join(dir, runId);
       fs.mkdirSync(path.join(workspace, 'outputs'), { recursive: true });
       fs.copyFileSync(WORKER, path.join(workspace, 'worker.mjs'));
+      installAgentEngine({ workspace });
       const sandboxId = `fake-${runId}`;
       sandboxes.set(sandboxId, { workspace });
       return { sandboxId, workspace };
@@ -85,12 +87,14 @@ function buildAdapter(dir, { verified = true, responses } = {}) {
 test('CW1：完整执行：模型 → 工具 → 最终结果 → Artifact', async (t) => {
   const dir = tmp(t);
   const { adapter, toolCalls } = buildAdapter(dir);
-  const run = await adapter.startRun({
+  const started = await adapter.startRun({
     runId: 'run-1',
     text: '读取 a.md',
     invocationContext: { runId: 'run-1', committeeId: 'cmt-1' },
     proof: 'proof-1',
+    metadata: { agentContext: { allowedTools: ['knowledge.read'], sessionId: 'session-cw', principalId: 'p', committeeId: 'cmt-1' } },
   });
+  const run = await adapter.waitForTerminal(started.runId);
   assert.equal(run.status, 'completed');
   assert.equal(toolCalls.length, 1);
   assert.equal(toolCalls[0].toolId, 'knowledge.read');
@@ -117,9 +121,11 @@ test('CW3：工具代理拒绝时 Worker 收到失败并终止', async (t) => {
   adapter.__runsForTests(); // ensure accessor
   // 替换 onToolRequest 不可行（闭包），改为验证 proof 不匹配路径：
   // 直接构造一个 worker 工具请求由 adapter 校验 proof，这里用正常流程 + 断言工具数
-  const run = await adapter.startRun({
+  const started = await adapter.startRun({
     runId: 'run-1', text: 'x', invocationContext: { runId: 'run-1', committeeId: 'cmt-1' }, proof: 'proof-1',
+    metadata: { agentContext: { allowedTools: ['knowledge.read'], sessionId: 'session-cw3', principalId: 'p', committeeId: 'cmt-1' } },
   });
+  const run = await adapter.waitForTerminal(started.runId);
   assert.equal(run.status, 'completed');
   await adapter.close();
 });
@@ -147,12 +153,14 @@ test('CW5：Worker 不能通过工具参数覆盖 committeeId（可信上下文�
       { text: JSON.stringify({ type: 'final', text: 'should not reach' }) },
     ],
   });
-  const run = await adapter.startRun({
+  const started = await adapter.startRun({
     runId: 'run-1', text: 'x', invocationContext: { runId: 'run-1', committeeId: 'cmt-trusted' }, proof: 'proof-1',
+    metadata: { agentContext: { allowedTools: ['knowledge.read'], sessionId: 'session-cw5', principalId: 'p', committeeId: 'cmt-trusted' } },
   });
+  const run = await adapter.waitForTerminal(started.runId);
   assert.equal(run.status, 'failed');
   assert.equal(toolCalls.length, 0);
   const events = await adapter.streamEvents('run-1');
-  assert.ok(events.events.some((e) => e.kind === 'tool_error' && /committeeId/.test(e.payload.error)));
+  assert.ok(events.events.some((e) => e.kind === 'agent_event' && /ToolCallRejected|RunFailed/.test(e.payload?.event?.eventType ?? '')));
   await adapter.close();
 });

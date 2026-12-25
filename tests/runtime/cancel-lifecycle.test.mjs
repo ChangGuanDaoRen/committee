@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { installAgentEngine } from '../../src/runtime/adapters/controlled-worker/engine-install.mjs';
 import { createControlledWorkerAdapter } from '../../src/runtime/adapters/controlled-worker/controlled-worker-adapter.mjs';
 import { createModelProviderRegistry } from '../../src/runtime/model/provider-registry.mjs';
 import { createFakeModelProvider } from '../../src/runtime/model/fake-model-provider.mjs';
@@ -19,6 +20,7 @@ function fakeSandbox(dir, { terminationUnknown = false } = {}) {
       const workspace = path.join(dir, runId);
       fs.mkdirSync(path.join(workspace, 'outputs'), { recursive: true });
       fs.copyFileSync(WORKER, path.join(workspace, 'worker.mjs'));
+      installAgentEngine({ workspace });
       const sandboxId = `fake-${runId}`;
       sandboxes.set(sandboxId, { workspace });
       return { sandboxId, workspace };
@@ -100,7 +102,7 @@ test('CL3：不可取消 Tool 已派发 → 取消后 outcome_unknown', async (t
       return { ok: true, result: 'side-effect', signalAborted: signal.aborted };
     },
   });
-  const promise = adapter.startRun({ runId: 'run-c3', text: 'x', invocationContext: { runId: 'run-c3', committeeId: 'c1' }, proof: 'p' });
+  const promise = adapter.startRun({ runId: 'run-c3', text: 'x', invocationContext: { runId: 'run-c3', committeeId: 'c1' }, proof: 'p', metadata: { agentContext: { allowedTools: ['knowledge.read'], sessionId: 'session-cl3', principalId: 'p', committeeId: 'c1' } } });
   await toolStartedPromise;
   const record = adapter.__runsForTests().get('run-c3');
   // 覆盖 Worker 的取消确认，制造不可取消 Tool 进行中的场景

@@ -79,6 +79,7 @@ test('WP-RUN1：WorkPackage 准备 → Run → Artifact → Review；Agent 不�
   const run = await c.runtime.startRun({
     actorContext: root, runRequestId: 'wp-run-1', adapterId: 'controlled-worker', text: '读取并总结', riskLevel: 'low',
     workId: work.workId,
+    metadata: { agentContext: { allowedTools: ['knowledge.read'], sessionId: 'wp-session-1', principalId: root.principalId, committeeId: seed.committeeId, workId: work.workId } },
   });
   assert.equal(run.status, 'completed');
   assert.equal(c.workPackages.get(root, { committeeId: seed.committeeId, workId: work.workId }).status, 'running');
@@ -93,15 +94,19 @@ test('WP-RUN1：WorkPackage 准备 → Run → Artifact → Review；Agent 不�
   assert.throws(() => c.workPackages.complete(root, { committeeId: seed.committeeId, workId: work.workId }),
     (e) => e.code === 'AUTH_POLICY_DENIED' || e.code === 'AUTH_MANDATE_ACTION_NOT_COVERED');
 
-  // 人工复核角色（同 Root 的另一条显式 review Mandate）才能完成
+  // 独立复核人：不同 Principal + 独立 review Mandate，绑定 Review Record
+  c.commands.registerPrincipal(root, { principalId: 'p-reviewer', kind: 'service', displayName: '独立复核人' });
+  const rmem = c.commands.grantMembership(root, { principalId: 'p-reviewer', committeeId: seed.committeeId }).payload.membershipId;
   c.commands.issueMandate(root, {
-    granteePrincipalId: seed.rootPrincipal, committeeId: seed.committeeId, membershipId: mem.membership_id,
-    actions: ['knowledge.work.review'], toolIds: [],
-    resourceScope: { resourceTypes: ['committee'], resourceIds: [], dataDomains: [], sourceIds: ['vault-a'] },
+    granteePrincipalId: 'p-reviewer', committeeId: seed.committeeId, membershipId: rmem,
+    actions: ['knowledge.work.read', 'knowledge.work.review'], toolIds: [],
+    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: [] },
     constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
   });
-  const done = c.workPackages.complete(root, { committeeId: seed.committeeId, workId: work.workId });
+  const reviewer = await c.authenticator.authenticate({ principalId: 'p-reviewer' });
+  const wrev = c.workPackages.submitReview(reviewer, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved' });
+  const done = c.workPackages.complete(reviewer, { committeeId: seed.committeeId, workId: work.workId, reviewId: wrev.reviewId });
   assert.equal(done.status, 'completed');
 });
 

@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import { openDatabase } from '../../persistence/database-adapter.mjs';
 import { canonicalJson } from '../../persistence/canonical-json.mjs';
 
-export const WORK_DB_SCHEMA_VERSION = 2;
+export const WORK_DB_SCHEMA_VERSION = 3;
 
 export const WORK_STATUS = Object.freeze({
   DRAFT: 'draft',
@@ -49,6 +49,13 @@ export const WORK_ERROR = Object.freeze({
   ACCEPTANCE_CRITERIA_INVALID: 'WORK_ACCEPTANCE_CRITERIA_INVALID',
   ACCEPTANCE_CRITERIA_FROZEN: 'WORK_ACCEPTANCE_CRITERIA_FROZEN',
   ACCEPTANCE_CRITERIA_UNMET: 'WORK_ACCEPTANCE_CRITERIA_UNMET',
+  REVIEW_REQUIRED: 'WORK_REVIEW_REQUIRED',
+  REVIEW_NOT_FOUND: 'WORK_REVIEW_NOT_FOUND',
+  REVIEW_REJECTED: 'WORK_REVIEW_REJECTED',
+  REVIEW_STALE: 'WORK_REVIEW_STALE',
+  REVIEW_UNAUTHORIZED: 'WORK_REVIEW_UNAUTHORIZED',
+  REVIEWER_NOT_MEMBER: 'WORK_REVIEWER_NOT_MEMBER',
+  REVIEWER_IS_AGENT: 'WORK_REVIEWER_IS_AGENT',
   DB_SCHEMA_TOO_NEW: 'WORK_DB_SCHEMA_TOO_NEW',
 });
 
@@ -115,6 +122,24 @@ function schemaStatements() {
        meta_json TEXT NOT NULL DEFAULT '{}',
        UNIQUE (work_id, link_type, ref_id)
      )`,
+    `CREATE TABLE IF NOT EXISTS work_review (
+       review_id TEXT PRIMARY KEY,
+       work_id TEXT NOT NULL,
+       reviewer_principal_id TEXT NOT NULL,
+       committee_id TEXT NOT NULL,
+       membership_id TEXT NOT NULL,
+       criteria_snapshot_hash TEXT NOT NULL,
+       evidence_snapshot_hash TEXT NOT NULL,
+       decision TEXT NOT NULL,
+       comment TEXT,
+       authorization_decision_ref TEXT NOT NULL,
+       created_at TEXT NOT NULL
+     )`,
+    `CREATE INDEX IF NOT EXISTS idx_work_review_work ON work_review(work_id, created_at)`,
+    `CREATE TRIGGER IF NOT EXISTS work_review_no_update BEFORE UPDATE ON work_review
+       BEGIN SELECT RAISE(ABORT, 'work_review is append-only'); END`,
+    `CREATE TRIGGER IF NOT EXISTS work_review_no_delete BEFORE DELETE ON work_review
+       BEGIN SELECT RAISE(ABORT, 'work_review is append-only'); END`,
     `CREATE TABLE IF NOT EXISTS work_event_no_update BEFORE UPDATE ON work_event`,
     `CREATE INDEX IF NOT EXISTS idx_work_package_project ON work_package (project_id)`,
     `CREATE INDEX IF NOT EXISTS idx_work_package_status ON work_package (status)`,
@@ -192,6 +217,33 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
       w.createdAt, w.updatedAt, canonicalJson(w.acceptanceCriteria ?? []),
     );
     return getWork(w.workId);
+  }
+
+  function insertReview(review) {
+    db.run(
+      `INSERT INTO work_review
+       (review_id, work_id, reviewer_principal_id, committee_id, membership_id,
+        criteria_snapshot_hash, evidence_snapshot_hash, decision, comment,
+        authorization_decision_ref, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      review.reviewId, review.workId, review.reviewerPrincipalId, review.committeeId,
+      review.membershipId, review.criteriaSnapshotHash, review.evidenceSnapshotHash,
+      review.decision, review.comment ?? null, review.authorizationDecisionRef, review.createdAt,
+    );
+    return getReview(review.reviewId);
+  }
+  function getReview(reviewId) {
+    const r = db.get('SELECT * FROM work_review WHERE review_id = ?', reviewId);
+    return r ? {
+      reviewId: r.review_id, workId: r.work_id, reviewerPrincipalId: r.reviewer_principal_id,
+      committeeId: r.committee_id, membershipId: r.membership_id,
+      criteriaSnapshotHash: r.criteria_snapshot_hash, evidenceSnapshotHash: r.evidence_snapshot_hash,
+      decision: r.decision, comment: r.comment, authorizationDecisionRef: r.authorization_decision_ref,
+      createdAt: r.created_at,
+    } : null;
+  }
+  function listReviews(workId) {
+    return db.all('SELECT review_id FROM work_review WHERE work_id = ? ORDER BY created_at ASC, rowid ASC', workId).map((r) => getReview(r.review_id));
   }
 
   function getWork(workId) {
@@ -342,6 +394,7 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
     insertWork, getWork, listWorks, updateWorkStatus, setManifestId, setAcceptanceCriteria,
     insertManifest, getManifest, listManifests,
     addLink, listLinks,
+    insertReview, getReview, listReviews,
     rebuildProjection, checkIntegrity, backupTo, close,
     __rawDatabaseForTests: db,
   });

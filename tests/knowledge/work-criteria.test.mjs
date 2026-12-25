@@ -10,7 +10,11 @@ function setup(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'work-criteria-'));
   const store = openWorkStore({ file: path.join(dir, 'work.db') });
   const runs = new Map();
-  const service = createWorkService({ store, getRunStatus: (id) => runs.get(id) ?? null, now: () => 1700000000000 });
+  const service = createWorkService({
+    store, getRunStatus: (id) => runs.get(id) ?? null, now: () => 1700000000000,
+    getMembership: ({ principalId, committeeId }) => (principalId === 'reviewer' ? { membershipId: 'm-reviewer', principal_id: principalId, committee_id: committeeId, status: 'active' } : null),
+    authorizeReview: () => ({ outcome: 'allow', reasonCodes: [], mandateIds: ['m-1'], decisionRef: 'test' }),
+  });
   t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
   return { store, service, runs };
 }
@@ -71,8 +75,9 @@ test('WC4：人工复核确认后 complete；未确认不能完成', (t) => {
   runs.set('run-1', { status: 'completed' });
   service.linkArtifact({ workId: work.workId, artifactId: 'art-1' });
   service.submitForReview({ workId: work.workId });
-  assert.throws(() => service.complete({ workId: work.workId }), /Acceptance Criteria/);
-  assert.equal(service.complete({ workId: work.workId, reviewConfirmed: true }).status, WORK_STATUS.COMPLETED);
+  assert.throws(() => service.complete({ workId: work.workId }), /reviewId/);
+  const review = service.submitReview({ workId: work.workId, actorContext: { principalId: 'reviewer' } });
+  assert.equal(service.complete({ workId: work.workId, reviewId: review.reviewId }).status, WORK_STATUS.COMPLETED);
 });
 
 test('WC5：WorkLinkAdded 事件的 linkId 与 Store 关系记录一致', (t) => {

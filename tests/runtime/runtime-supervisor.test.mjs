@@ -26,10 +26,10 @@ test('RS1：requestRun 与 dispatchRun 解耦；waitForRun 返回终态', async 
   });
   assert.equal(req.status, 'requested');
   const dispatched = await c.runtimeExecution.supervisor.dispatchRun({ runId: req.runId });
-  assert.equal(dispatched.status, 'dispatching');
+  assert.equal(dispatched.status, 'accepted');
   const waited = await c.runtimeExecution.supervisor.waitForRun({ runId: req.runId });
   assert.equal(waited.status, 'completed');
-  const rec = c.runtimeExecution.supervisor.reconcileRun();
+  const rec = await c.runtimeExecution.supervisor.reconcileRun();
   assert.equal(rec.scanned, 1);
-  assert.equal(rec.recovered.length, 0);
+  assert.equal(rec.actions.length, 0);
 });

@@ -143,6 +143,7 @@ try {
   const run = await c.runtime.startRun({
     actorContext: agent, runRequestId: 'poc12-run-1', adapterId: 'controlled-worker', text: '读取 notes/a.md 并总结', riskLevel: 'low',
     workId: work.workId,
+    metadata: { agentContext: { allowedTools: ['knowledge.read'], sessionId: 'poc12-demo-session', principalId: agent.principalId, committeeId: seed.committeeId, workId: work.workId } },
   });
   kv('runId / 状态', `${run.runId} / ${run.status}`);
   group('验证 Organization Gate');
@@ -204,7 +205,8 @@ try {
     constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
   });
-  const completed = c.workPackages.complete(rootCtx, { committeeId: seed.committeeId, workId: work.workId, reviewConfirmed: true });
+  const independentReview = c.workPackages.submitReview(rootCtx, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved', comment: 'demo independent review' });
+  const completed = c.workPackages.complete(rootCtx, { committeeId: seed.committeeId, workId: work.workId, reviewId: independentReview.reviewId });
   kv('human review complete', completed.status);
   group('模拟 Model Broker 超时');
   const dir2 = path.join(rootDir, 'timeout');
