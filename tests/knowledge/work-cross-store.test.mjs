@@ -5,6 +5,7 @@
 //   Obsidian 写入失败 / 备份与恢复
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -82,7 +83,7 @@ async function makeRunningWork(env, title = 'w') {
   });
   env.c.workPackages.setContext(env.root, {
     committeeId: env.committeeId, workId: work.workId,
-    sources: [{ sourceId: 'obsidian-main', relativePath: '03-Projects/项目A.md', contentHash: 'h1' }],
+    sources: [{ sourceId: 'obsidian-main', relativePath: '03-Projects/项目A.md', contentHash: crypto.createHash('sha256').update('---\ntags: [project]\n---\n# 项目A\n正文', 'utf8').digest('hex') }],
   });
   env.c.workPackages.prepare(env.root, { committeeId: env.committeeId, workId: work.workId });
   const run = await env.c.runtime.startRun({
@@ -107,7 +108,7 @@ test('XS1：Run 为 outcome_unknown 时对账标记人工复核，并阻止提�
   const report = env.c.workPackages.reconcileScan(env.root, { committeeId: env.committeeId });
   assert.ok(report.findings.some((f) => f.code === RECONCILE_FINDING.RUN_OUTCOME_UNKNOWN));
   assert.equal(report.ok, false);
-  assert.throws(() => env.c.workPackages.submitForReview(env.root, {
+  await assert.rejects(async () => env.c.workPackages.submitForReview(env.root, {
     committeeId: env.committeeId, workId: work.workId,
   }), (e) => e.code === 'WORK_RUN_OUTCOME_UNKNOWN');
 });

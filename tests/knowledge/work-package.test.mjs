@@ -264,9 +264,9 @@ async function setupCommittee(t) {
   const reviewerMembership = c.commands.grantMembership(root, { principalId: 'p-reviewer', committeeId: seed.committeeId }).payload.membershipId;
   c.commands.issueMandate(root, {
     granteePrincipalId: 'p-reviewer', committeeId: seed.committeeId, membershipId: reviewerMembership,
-    actions: ['knowledge.work.read', 'knowledge.work.review'],
+    actions: ['knowledge.work.read', 'knowledge.work.review', 'knowledge.source.read', 'knowledge.document.read'],
     toolIds: [],
-    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: [] },
+    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: ['obsidian-main'] },
     constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
   });
@@ -339,10 +339,15 @@ test('WP11：端到端闭环：上下文 → Run → 产出 → 提案 → 审�
   });
 
   // 9) 提交评审
-  const review = c.workPackages.submitForReview(root, { committeeId, workId: work.workId });
+  const review = await c.workPackages.submitForReview(root, { committeeId, workId: work.workId });
   assert.equal(review.status, WORK_STATUS.REVIEW_REQUIRED);
 
-  // 10) 审批提案并应用（CAS + 写后校验）
+  // 10) 独立复核 → 完成（此时来源内容尚未变化，证据与 Manifest 一致）
+  const wrev = await c.workPackages.submitReview(reviewer, { committeeId, workId: work.workId, decision: 'approved', comment: '证据完整' });
+  const done = await c.workPackages.complete(reviewer, { committeeId, workId: work.workId, reviewId: wrev.reviewId });
+  assert.equal(done.status, WORK_STATUS.COMPLETED);
+
+  // 11) 审批提案并应用（CAS + 写后校验）——完成后来源变化不影响已完成的 WorkPackage
   c.knowledgeSources.approveProposal(root, {
     committeeId, proposalId: proposal.proposalId, approvedBy: 'principal:root',
   });
@@ -351,11 +356,6 @@ test('WP11：端到端闭环：上下文 → Run → 产出 → 提案 → 审�
   });
   assert.equal(applied.verified, true);
   assert.ok(vault.files.get('03-Projects/项目A.md').includes('补充整理说明'));
-
-  // 11) 独立复核 → 完成
-  const wrev = c.workPackages.submitReview(reviewer, { committeeId, workId: work.workId, decision: 'approved', comment: '证据完整' });
-  const done = c.workPackages.complete(reviewer, { committeeId, workId: work.workId, reviewId: wrev.reviewId });
-  assert.equal(done.status, WORK_STATUS.COMPLETED);
 
   // 12) 审计：事件链包含全部关键步骤
   const events = c.__internal.workStore.listEvents().map((e) => e.eventType);

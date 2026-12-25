@@ -86,12 +86,12 @@ test('WP-RUN1：WorkPackage 准备 → Run → Artifact → Review；Agent 不�
   const arts = c.runtime.collectArtifacts({ actorContext: root, runId: run.runId });
   assert.equal(arts.length, 1);
   c.workPackages.linkArtifact(root, { committeeId: seed.committeeId, workId: work.workId, artifactId: arts[0].artifactId });
-  c.workPackages.submitForReview(root, { committeeId: seed.committeeId, workId: work.workId });
+  await c.workPackages.submitForReview(root, { committeeId: seed.committeeId, workId: work.workId });
   const review = c.workPackages.get(root, { committeeId: seed.committeeId, workId: work.workId });
   assert.equal(review.status, 'review_required');
 
   // 执行主体的 Mandate 没有 knowledge.work.review → 不能自行完成
-  assert.throws(() => c.workPackages.complete(root, { committeeId: seed.committeeId, workId: work.workId }),
+  await assert.rejects(async () => c.workPackages.complete(root, { committeeId: seed.committeeId, workId: work.workId }),
     (e) => e.code === 'AUTH_POLICY_DENIED' || e.code === 'AUTH_MANDATE_ACTION_NOT_COVERED');
 
   // 独立复核人：不同 Principal + 独立 review Mandate，绑定 Review Record
@@ -99,14 +99,14 @@ test('WP-RUN1：WorkPackage 准备 → Run → Artifact → Review；Agent 不�
   const rmem = c.commands.grantMembership(root, { principalId: 'p-reviewer', committeeId: seed.committeeId }).payload.membershipId;
   c.commands.issueMandate(root, {
     granteePrincipalId: 'p-reviewer', committeeId: seed.committeeId, membershipId: rmem,
-    actions: ['knowledge.work.read', 'knowledge.work.review'], toolIds: [],
-    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: [] },
+    actions: ['knowledge.work.read', 'knowledge.work.review', 'knowledge.source.read', 'knowledge.document.read'], toolIds: [],
+    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: ['vault-a'] },
     constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
   });
   const reviewer = await c.authenticator.authenticate({ principalId: 'p-reviewer' });
-  const wrev = c.workPackages.submitReview(reviewer, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved' });
-  const done = c.workPackages.complete(reviewer, { committeeId: seed.committeeId, workId: work.workId, reviewId: wrev.reviewId });
+  const wrev = await c.workPackages.submitReview(reviewer, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved' });
+  const done = await c.workPackages.complete(reviewer, { committeeId: seed.committeeId, workId: work.workId, reviewId: wrev.reviewId });
   assert.equal(done.status, 'completed');
 });
 

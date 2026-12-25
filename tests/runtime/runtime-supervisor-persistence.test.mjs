@@ -80,5 +80,5 @@ test('SP5：相同 Request ID 并发只创建一个 Run；不同 Fingerprint 拒
   const [a, b] = await Promise.all([c.runtimeExecution.supervisor.requestRun(params), c.runtimeExecution.supervisor.requestRun(params)]);
   assert.equal(a.runId, b.runId);
   assert.equal(c.__internal.runStore.listRuns().filter((r) => r.requestId === 'sp-5').length, 1);
-  await assert.rejects(() => c.runtimeExecution.supervisor.requestRun({ ...params, text: 'different' }), (e) => e.code === 'RUNTIME_RUN_STATE_CONFLICT');
+  await assert.rejects(() => c.runtimeExecution.supervisor.requestRun({ ...params, text: 'different' }), (e) => e.code === 'RUNTIME_RUN_IDEMPOTENCY_CONFLICT');
 });

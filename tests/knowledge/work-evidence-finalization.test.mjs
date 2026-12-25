@@ -1,0 +1,160 @@
+// POC-12.5：WorkPackage 来源实时重验证与异步 Evidence Finalization。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { openCommittee, MODES } from '../../src/index.mjs';
+import { createFakeObsidianCli, createFakeVault } from '../../src/knowledge/providers/obsidian-cli/testing/fake-obsidian-cli.mjs';
+
+const DOC_PATH = '03-Projects/项目A.md';
+const DOC_CONTENT = '---\ntags: [project]\n---\n# 项目A\n正文';
+
+function tmp(t, prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } });
+  return dir;
+}
+
+async function setup(t, { criteria = [] } = {}) {
+  const dir = tmp(t, 'work-evidence-');
+  const vault = createFakeVault({ name: 'Demo Vault', files: { [DOC_PATH]: DOC_CONTENT } });
+  const fake = createFakeObsidianCli({ vaults: [vault] });
+  const c = openCommittee({
+    file: path.join(dir, 'org.db'), mode: MODES.TEST_ONLY, instanceLock: false,
+    obsidianCli: { runner: fake.createRunner() },
+    knowledgeSources: {
+      sources: [{ sourceId: 'obsidian-main', vaultName: 'Demo Vault', displayName: '演示库', accessMode: 'agent_write', capabilities: { read: true, search: true, backlinks: true } }],
+      projects: [{ projectId: 'p1', displayName: '项目一', primarySourceId: 'obsidian-main' }],
+    },
+  });
+  t.after(() => { try { c.close(); } catch { /* ignore */ } });
+  const seed = c.bootstrap.seedSyntheticOrganization();
+  const root = await c.authenticator.authenticate({ principalId: seed.rootPrincipal });
+  const now = Date.now();
+  const membership = c.__internal.store.readSnapshot().memberships.find((m) => m.principal_id === seed.rootPrincipal && m.status === 'active');
+  const actions = [
+    'knowledge.source.read', 'knowledge.document.read', 'knowledge.work.read', 'knowledge.work.create',
+    'knowledge.work.manage', 'knowledge.work.review',
+    'runtime.run.start', 'runtime.run.read', 'runtime.run.result.read', 'runtime.run.artifact.read', 'runtime.run.inspect',
+  ];
+  c.commands.issueMandate(root, {
+    granteePrincipalId: seed.rootPrincipal, committeeId: seed.committeeId, membershipId: membership.membership_id,
+    actions, toolIds: [],
+    resourceScope: { resourceTypes: ['committee', 'runtime_adapter', 'runtime_run', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: ['obsidian-main'] },
+    constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
+    validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
+  });
+  c.commands.registerPrincipal(root, { principalId: 'p-reviewer', kind: 'service', displayName: '独立复核人' });
+  const rmem = c.commands.grantMembership(root, { principalId: 'p-reviewer', committeeId: seed.committeeId }).payload.membershipId;
+  c.commands.issueMandate(root, {
+    granteePrincipalId: 'p-reviewer', committeeId: seed.committeeId, membershipId: rmem,
+    actions: ['knowledge.work.read', 'knowledge.work.review', 'knowledge.source.read', 'knowledge.document.read'], toolIds: [],
+    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: ['obsidian-main'] },
+    constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
+    validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
+  });
+  const reviewer = await c.authenticator.authenticate({ principalId: 'p-reviewer' });
+  return { c, seed, root, reviewer, vault, dir, committeeId: seed.committeeId, criteria };
+}
+
+async function makeReadyWork(env, title = 'w', criteria = []) {
+  const { c, root, committeeId } = env;
+  const work = c.workPackages.create(root, {
+    committeeId, projectId: 'p1', title, allowedSourceIds: ['obsidian-main'], acceptanceCriteria: criteria,
+  });
+  const doc = await c.knowledgeSources.getDocument(root, { committeeId, sourceId: 'obsidian-main', path: DOC_PATH });
+  c.workPackages.setContext(root, {
+    committeeId, workId: work.workId,
+    sources: [{ sourceId: 'obsidian-main', relativePath: DOC_PATH, contentHash: doc.contentHash, title: doc.title }],
+  });
+  c.workPackages.prepare(root, { committeeId, workId: work.workId });
+  const run = await c.runtime.startRun({ actorContext: root, runRequestId: `ev-req-${title}`, adapterId: 'fake', text: title });
+  c.workPackages.linkRun(root, { committeeId, workId: work.workId, runId: run.runId });
+  const artifacts = c.runtime.collectArtifacts({ actorContext: root, runId: run.runId });
+  if (artifacts[0]) c.workPackages.linkArtifact(root, { committeeId, workId: work.workId, artifactId: artifacts[0].artifactId });
+  return { work, run, artifacts };
+}
+
+test('EV1：来源验证后内容变化 → 当前验证失败，不能提交评审', async (t) => {
+  const env = await setup(t);
+  const { work } = await makeReadyWork(env, 'ev1');
+  const ok = await env.c.workPackages.verifySources(env.root, { committeeId: env.committeeId, workId: work.workId });
+  assert.equal(ok.verified, true);
+  env.vault.files.set(DOC_PATH, `${DOC_CONTENT}\n\n（被修改）`);
+  await assert.rejects(() => env.c.workPackages.verifySources(env.root, { committeeId: env.committeeId, workId: work.workId }),
+    (e) => /WORK_SOURCE_UNVERIFIED/.test(String(e.message)));
+  await assert.rejects(() => env.c.workPackages.submitForReview(env.root, { committeeId: env.committeeId, workId: work.workId }),
+    (e) => e.code === 'WORK_SOURCE_UNVERIFIED');
+  const ev = await env.c.workPackages.finalizeEvidence(env.root, { committeeId: env.committeeId, workId: work.workId });
+  assert.equal(ev.snapshot.sources[0].verified, false);
+  assert.equal(ev.snapshot.sources[0].reason, 'SOURCE_HASH_MISMATCH');
+});
+
+test('EV2：Review 后来源变化 → Complete 拒绝，旧 Review 保留但失效', async (t) => {
+  const env = await setup(t);
+  const { work } = await makeReadyWork(env, 'ev2');
+  await env.c.workPackages.submitForReview(env.root, { committeeId: env.committeeId, workId: work.workId });
+  const review = await env.c.workPackages.submitReview(env.reviewer, { committeeId: env.committeeId, workId: work.workId, decision: 'approved' });
+  env.vault.files.set(DOC_PATH, `${DOC_CONTENT}\n\n（Review 后被修改）`);
+  await assert.rejects(() => env.c.workPackages.complete(env.reviewer, { committeeId: env.committeeId, workId: work.workId, reviewId: review.reviewId }),
+    (e) => e.code === 'WORK_SOURCE_UNVERIFIED' || e.code === 'WORK_REVIEW_STALE');
+  assert.equal(env.c.workPackages.get(env.root, { committeeId: env.committeeId, workId: work.workId }).status, 'review_required');
+  assert.equal(env.c.workPackages.reviews(env.root, { committeeId: env.committeeId, workId: work.workId }).length, 1, '旧 Review 记录必须保留');
+});
+
+test('EV3：Artifact 内容被篡改/删除 → Evidence 标记 invalid，Complete 拒绝', async (t) => {
+  const env = await setup(t, { criteria: [{ criterionId: 'ac-art', description: 'artifact hash', verificationKind: 'artifact_hash_valid', required: true }] });
+  const { work, artifacts } = await makeReadyWork(env, 'ev3', [{ criterionId: 'ac-art', description: 'artifact hash', verificationKind: 'artifact_hash_valid', required: true }]);
+  assert.ok(artifacts[0]);
+  await env.c.workPackages.submitForReview(env.root, { committeeId: env.committeeId, workId: work.workId });
+  const review = await env.c.workPackages.submitReview(env.reviewer, { committeeId: env.committeeId, workId: work.workId, decision: 'approved' });
+  const artifactFile = path.join(env.dir, 'artifacts', `${artifacts[0].artifactId}.bin`);
+  const candidates = [artifactFile, path.join(env.dir, 'artifacts', artifacts[0].artifactId)];
+  const target = candidates.find((f) => fs.existsSync(f));
+  assert.ok(target, '找到 Artifact 文件');
+  fs.writeFileSync(target, 'tampered-content');
+  await assert.rejects(() => env.c.workPackages.complete(env.reviewer, { committeeId: env.committeeId, workId: work.workId, reviewId: review.reviewId }),
+    (e) => e.code === 'WORK_EVIDENCE_INVALID' || e.code === 'WORK_REVIEW_STALE');
+});
+
+test('EV4：Tool Journal 不可用 → tool_invocation_evidence Criteria 不通过（fail-closed）', async (t) => {
+  const env = await setup(t);
+  const { work } = await makeReadyWork(env, 'ev4', [{ criterionId: 'ac-tool', description: 'tool evidence', verificationKind: 'tool_invocation_evidence', required: true }]);
+  const work4 = env.c.workPackages.get(env.root, { committeeId: env.committeeId, workId: work.workId });
+  assert.ok(work4);
+  // fake adapter 没有真实 Tool Invocation → Criteria unmet
+  await assert.rejects(() => env.c.workPackages.submitForReview(env.root, { committeeId: env.committeeId, workId: work.workId }),
+    (e) => e.code === 'WORK_ACCEPTANCE_CRITERIA_UNMET');
+});
+
+test('EV5：Reviewer Membership 撤销后旧 Review 不能用于 Complete', async (t) => {
+  const env = await setup(t);
+  const { work } = await makeReadyWork(env, 'ev5');
+  await env.c.workPackages.submitForReview(env.root, { committeeId: env.committeeId, workId: work.workId });
+  const review = await env.c.workPackages.submitReview(env.reviewer, { committeeId: env.committeeId, workId: work.workId, decision: 'approved' });
+  // 撤销复核人 Membership（直接走组织命令）
+  const mem = env.c.__internal.store.readSnapshot().memberships.find((m) => m.principal_id === 'p-reviewer');
+  env.c.commands.revokeMembership(env.root, { membershipId: mem.membership_id, reason: 'revoked for test' });
+  await assert.rejects(() => env.c.workPackages.complete(env.reviewer, { committeeId: env.committeeId, workId: work.workId, reviewId: review.reviewId }),
+    (e) => e.code === 'WORK_REVIEWER_NOT_MEMBER' || e.code === 'AUTH_POLICY_DENIED' || e.code === 'WORK_REVIEW_UNAUTHORIZED');
+});
+
+test('EV6：Evidence Snapshot 包含来源/Artifact/Run/Tool/Criteria 完整事实', async (t) => {
+  const env = await setup(t);
+  const { work } = await makeReadyWork(env, 'ev6');
+  const ev = await env.c.workPackages.finalizeEvidence(env.root, { committeeId: env.committeeId, workId: work.workId });
+  assert.equal(ev.snapshot.schemaVersion, 2);
+  assert.equal(ev.snapshot.sources.length, 1);
+  assert.equal(ev.snapshot.sources[0].verified, true);
+  assert.match(ev.snapshot.sources[0].actualHash, /^[0-9a-f]{64}$/);
+  assert.ok(ev.snapshot.sources[0].verificationId);
+  assert.ok(ev.snapshot.sources[0].verifiedAt);
+  assert.equal(ev.snapshot.artifacts[0].valid, true);
+  assert.equal(ev.snapshot.runs[0].available, true);
+  assert.equal(ev.snapshot.runs[0].status, 'completed');
+  assert.equal(ev.snapshot.manifest.valid, true);
+  assert.ok(ev.snapshot.criteria.definitionHash);
+  assert.equal(ev.snapshot.toolEvidenceAvailable, true);
+  assert.match(ev.evidenceHash, /^[0-9a-f]{64}$/);
+});

@@ -105,7 +105,7 @@ test('RT5：同 runRequestId 不同内容被拒绝', async (t) => {
   await c.runtime.startRun({ actorContext: ctx, runRequestId: 'req-1', adapterId: 'fake', text: 'hi' });
   await assert.rejects(() => c.runtime.startRun({
     actorContext: ctx, runRequestId: 'req-1', adapterId: 'fake', text: 'DIFFERENT',
-  }), (e) => e.code === 'RUNTIME_RUN_STATE_CONFLICT');
+  }), (e) => e.code === 'RUNTIME_RUN_IDEMPOTENCY_CONFLICT');
 });
 
 test('RT6：Run 事件不写入 Org 事件流', async (t) => {
