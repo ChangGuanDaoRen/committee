@@ -80,7 +80,7 @@ export function computeReadinessDimensions({
   sqliteEncrypted = false,
   nativeSandboxReadiness = 'not_verified',
   agentEngineReadiness = 'not_verified',
-  agentEngineDetail = 'Controlled Worker fixture；真实 my-agent Agent Loop 未接入',
+  agentEngineDetail = 'Committee Native Agent Engine 未验证（运行证据不足）',
 } = {}) {
   const lockHealthy = lockState === 'held' || lockState === null;
   const dims = {

@@ -1,15 +1,14 @@
 #!/usr/bin/env node
-// Committee Controlled Worker（POC-12.1）。
+// Committee Controlled Worker：Committee Native Agent Engine 的隔离执行载体。
 //
-// 只使用 Node 内建模块；不访问网络；不执行 Shell；只读写 Workspace。
+// 只使用 Node 内建模块与随包复制到 Workspace 的 Committee Agent Engine；
+// 不访问网络、不执行 Shell、只读写 Workspace。
 // 与宿主通过 stdout/stdin 严格 JSONL Bridge 通信。
-//
-// POC-12.1：真正的多轮 Agent 循环；取消时停止接受新请求，等待活跃请求排空；
-// 不能排空则明确 reported confirmed=false（Parent 转 outcome_unknown）。
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import crypto from 'node:crypto';
+import vm from 'node:vm';
 
 const PROTOCOL_VERSION = 1;
 const workspace = process.argv[2];
@@ -18,11 +17,60 @@ if (!workspace || !path.isAbsolute(workspace)) {
   process.exit(2);
 }
 
+/**
+ * 在 AppContainer 内加载 Committee Native Agent Engine。
+ *
+ * 直接用 ESM 相对 import 会让 Node loader 对盘符根（C:\）做 realpath，
+ * AppContainer 无权 lstat 根目录。这里用 vm.SourceTextModule 从 Workspace
+ * 内的白名单源码加载，既保留独立模块结构，也不触碰根目录。
+ */
+async function loadAgentEngine() {
+  if (typeof vm.SourceTextModule !== 'function') {
+    // 非 AppContainer（本地/测试子进程）可直接动态 import；不会触碰根目录限制。
+    const mod = await import(new URL('./agent-engine/index.mjs', import.meta.url));
+    return { createAgentEngine: mod.createAgentEngine, createBridgeModelClient: mod.createBridgeModelClient };
+  }
+  const context = vm.createContext({ console, Buffer, process, setTimeout, clearTimeout, URL, TextEncoder, TextDecoder });
+  const cache = new Map();
+  const builtinCache = new Map();
+  async function builtin(specifier) {
+    if (builtinCache.has(specifier)) return builtinCache.get(specifier);
+    const ns = await import(specifier);
+    const names = Object.keys(ns).filter((k) => k !== 'default');
+    const mod = new vm.SyntheticModule([...names, 'default'], function () {
+      for (const name of names) this.setExport(name, ns[name]);
+      this.setExport('default', ns.default ?? ns);
+    }, { context, identifier: specifier });
+    await mod.link(() => {});
+    await mod.evaluate();
+    builtinCache.set(specifier, mod);
+    return mod;
+  }
+  async function load(file) {
+    const abs = path.resolve(file);
+    if (cache.has(abs)) return cache.get(abs);
+    const source = fs.readFileSync(abs, 'utf8');
+    const mod = new vm.SourceTextModule(source, { context, identifier: `file:///${abs.replace(/\\/g, '/')}` });
+    cache.set(abs, mod);
+    await mod.link(async (specifier) => {
+      if (specifier.startsWith('node:')) return builtin(specifier);
+      const resolved = path.resolve(path.dirname(abs), specifier);
+      return load(resolved);
+    });
+    await mod.evaluate();
+    return mod;
+  }
+  const engine = await load(path.join(workspace, 'agent-engine', 'engine', 'agent-engine.mjs'));
+  const modelClient = await load(path.join(workspace, 'agent-engine', 'model', 'model-client.mjs'));
+  return { createAgentEngine: engine.namespace.createAgentEngine, createBridgeModelClient: modelClient.namespace.createBridgeModelClient };
+}
+
 let messageCounter = 0;
 const pending = new Map();
 const activeRequests = new Set();
 let activeRun = null;
 let cancelRequested = false;
+let cancelController = new AbortController();
 
 function send(type, { runId = activeRun?.runId ?? null, requestId = null, payload = {} } = {}) {
   messageCounter += 1;
@@ -53,23 +101,6 @@ function request(type, payload, timeoutMs = 30000) {
   });
 }
 
-async function askModel({ providerId, messages, maxOutputTokens = 512 }) {
-  const result = await request('bridge.model.request', { providerId, messages, maxOutputTokens }, 30000);
-  if (!result || result.ok !== true) {
-    throw Object.assign(new Error(String(result?.error ?? '模型请求失败')), {
-      code: result?.errorCode ?? 'MODEL_REQUEST_FAILED', outcomeUnknown: result?.outcomeUnknown === true,
-    });
-  }
-  return result.response;
-}
-
-function tryParsePlan(text) {
-  const trimmed = String(text ?? '').trim();
-  if (!trimmed.startsWith('{')) return null;
-  try { const parsed = JSON.parse(trimmed); return parsed && typeof parsed === 'object' ? parsed : null; }
-  catch { return null; }
-}
-
 function writeArtifact(name, content) {
   const outputsDir = path.join(workspace, 'outputs');
   fs.mkdirSync(outputsDir, { recursive: true });
@@ -91,60 +122,63 @@ function writeArtifact(name, content) {
 
 async function executeRun(payload) {
   const text = String(payload?.text ?? '');
+  const agentContext = payload?.agentContext && typeof payload.agentContext === 'object' ? payload.agentContext : {};
   const providerId = String(payload?.providerId ?? payload?.modelConfig?.providerId ?? '');
   if (!providerId) throw Object.assign(new Error('缺少 providerId'), { code: 'PROVIDER_REQUIRED' });
-  const maxModelRequests = Math.max(1, Math.min(Number(payload?.budget?.maxModelRequests ?? 8) || 8, 32));
-  const maxToolInvocations = Math.max(0, Math.min(Number(payload?.budget?.maxToolInvocations ?? 32) || 32, 64));
-  const messages = [
-    { role: 'system', content: '你是 Committee 受控 Worker。只能使用 committee_tool_invoke 工具；返回 JSON 计划。' },
-    { role: 'user', content: text },
-  ];
-  const toolResults = [];
-  let modelCalls = 0;
-  let toolCalls = 0;
-  let finalText = '';
-
-  while (modelCalls < maxModelRequests) {
-    if (cancelRequested) throw Object.assign(new Error('RUN_CANCELLED'), { code: 'RUN_CANCELLED' });
-    send('run.event', { payload: { kind: 'progress', stage: 'model_request', modelCall: modelCalls + 1 } });
-    modelCalls += 1;
-    const model = await askModel({ providerId, messages, maxOutputTokens: 512 });
-    if (cancelRequested) throw Object.assign(new Error('RUN_CANCELLED'), { code: 'RUN_CANCELLED' });
-    const plan = tryParsePlan(model.text);
-    if (plan && plan.type === 'tool_call') {
-      if (toolCalls >= maxToolInvocations) {
-        throw Object.assign(new Error('工具调用次数超过预算'), { code: 'TOOL_BUDGET_EXCEEDED' });
-      }
-      toolCalls += 1;
-      send('run.event', { payload: { kind: 'progress', stage: 'tool_request', toolId: plan.toolId } });
-      const toolResponse = await request('bridge.tool.request', {
-        toolId: String(plan.toolId ?? ''),
-        // 只提交模型参数；committeeId/resource/proof 由 Parent 决定并拒绝覆盖
-        args: plan.args ?? {},
-        ...(plan.cancellable === false ? { cancellable: false } : {}),
-      }, 30000);
-      if (cancelRequested) throw Object.assign(new Error('RUN_CANCELLED'), { code: 'RUN_CANCELLED' });
-      if (!toolResponse || toolResponse.ok !== true) {
-        throw Object.assign(new Error(`工具调用被拒绝：${toolResponse?.error ?? 'unknown'}`), {
-          code: 'TOOL_CALL_DENIED', outcomeUnknown: toolResponse?.outcomeUnknown === true,
-        });
-      }
-      toolResults.push(toolResponse.result ?? null);
-      messages.push({ role: 'assistant', content: JSON.stringify(plan) });
-      messages.push({ role: 'tool', content: JSON.stringify(toolResponse.result ?? null).slice(0, 4000) });
-      continue;
-    }
-    finalText = plan && plan.type === 'final' ? String(plan.text ?? '') : String(model.text ?? '');
-    break;
-  }
-  if (!finalText) finalText = `达到最大模型请求数 ${maxModelRequests}，停止循环。`;
-
+  const budget = payload?.budget ?? {};
+  const tools = Array.isArray(agentContext.allowedTools) ? agentContext.allowedTools.map((toolId) => ({ toolId })) : [];
+  const { createAgentEngine, createBridgeModelClient } = await loadAgentEngine();
+  const modelClient = createBridgeModelClient({ request, providerId });
+  const toolInvoker = async ({ toolId, args, cancellable }) => {
+    const toolResponse = await request('bridge.tool.request', {
+      toolId, args: args ?? {}, ...(cancellable === false ? { cancellable: false } : {}),
+    }, 30000);
+    return toolResponse;
+  };
+  const engine = createAgentEngine({
+    modelClient, toolInvoker, tools,
+    limits: {
+      maxAgentTurns: budget.maxAgentTurns,
+      maxModelRequests: budget.maxModelRequests,
+      maxToolInvocations: budget.maxToolInvocations,
+      maxWallClockMs: budget.maxWallClockMs,
+      maxOutputTokens: budget.maxOutputTokens,
+    },
+    onEvent: (event) => send('run.event', { payload: { kind: 'agent_event', event } }),
+    checkpoint: async (checkpoint) => send('run.event', { payload: { kind: 'agent_checkpoint', checkpoint } }),
+    engineBuildHash: agentContext.engineBuildHash ?? null,
+  });
+  const result = await engine.run({
+    runId: activeRun?.runId ?? null,
+    sessionId: agentContext.sessionId ?? null,
+    task: {
+      objective: text,
+      workId: agentContext.workId ?? null,
+      allowedSources: Array.isArray(agentContext.allowedSources) ? agentContext.allowedSources : [],
+      allowedTools: tools.map((t) => t.toolId),
+    },
+    agent: {
+      principalId: agentContext.principalId ?? null,
+      committeeId: agentContext.committeeId ?? null,
+      membershipId: agentContext.membershipId ?? null,
+      mandateIds: agentContext.mandateIds ?? [],
+    },
+    sources: Array.isArray(agentContext.sources) ? agentContext.sources : [],
+    history: Array.isArray(agentContext.history) ? agentContext.history : [],
+    budget: { ...budget, deadlineAt: budget.deadlineAt ?? null },
+    signal: cancelController.signal,
+  });
   const artifact = writeArtifact('result.md', [
-    '# Controlled Worker Result', '', finalText, '',
-    `modelCalls: ${modelCalls}`, `toolCalls: ${toolCalls}`,
-    `toolResults: ${JSON.stringify(toolResults).slice(0, 4000)}`,
+    '# Committee Native Agent Result', '', result.text ?? '',
+    '', '---',
+    `status: ${result.status}`,
+    `turns: ${result.turn ?? 0}`,
+    `modelRequests: ${result.modelRequests ?? 0}`,
+    `toolInvocations: ${result.toolInvocations ?? 0}`,
   ].join('\n'));
-  return { text: finalText, usage: null, toolCalls, modelCalls, artifacts: [artifact] };
+  return result.status === 'completed'
+    ? { status: 'completed', text: result.text ?? '', usage: null, toolCalls: result.toolInvocations ?? 0, modelCalls: result.modelRequests ?? 0, artifacts: [artifact], engineStatus: result.status }
+    : { ...result, status: result.status, artifacts: [artifact], engineStatus: result.status };
 }
 
 function finish(status, payload) {
@@ -171,7 +205,7 @@ rl.on('line', async (line) => {
   }
   switch (message.type) {
     case 'bridge.hello':
-      send('bridge.ready', { payload: { workerVersion: 'poc12.1-controlled-worker-v2', pid: process.pid } });
+      send('bridge.ready', { payload: { workerVersion: 'poc12.3-native-agent-engine-v1', pid: process.pid } });
       return;
     case 'run.start': {
       if (activeRun) { send('run.failed', { payload: { errorCode: 'WORKER_ALREADY_RUNNING' } }); return; }
@@ -179,15 +213,23 @@ rl.on('line', async (line) => {
         runId: message.payload?.runId ?? message.runId, proof: message.payload?.proof ?? null,
         committeeId: message.payload?.invocationContext?.committeeId ?? null,
       };
-      send('run.accepted', { payload: { workerPid: process.pid } });
+      cancelRequested = false; cancelController = new AbortController();
+      send('run.accepted', { payload: { workerPid: process.pid, engine: 'committee-native-agent-engine' } });
       try {
         const result = await executeRun(message.payload ?? {});
-        finish('run.completed', { result: { text: result.text, usage: null, toolCalls: result.toolCalls, modelCalls: result.modelCalls }, artifacts: result.artifacts });
-      } catch (error) {
-        if (cancelRequested || error?.code === 'RUN_CANCELLED') {
-          // 取消由 run.cancel 处理；这里只确保不把取消伪装成 failure
-          return;
+        if (result.status === 'completed') {
+          finish('run.completed', { result: { text: result.text, usage: null, toolCalls: result.toolCalls, modelCalls: result.modelCalls }, artifacts: result.artifacts });
+        } else if (result.status === 'cancelled') {
+          // cancel 已由 run.cancel 处理
+        } else {
+          finish('run.failed', {
+            errorCode: result.errorCode ?? 'WORKER_EXECUTION_FAILED',
+            message: String(result.message ?? '').slice(0, 500),
+            outcomeUnknown: result.status === 'outcome_unknown',
+          });
         }
+      } catch (error) {
+        if (cancelRequested || error?.code === 'RUN_CANCELLED' || error?.code === 'AGENT_CANCELLED') return;
         finish('run.failed', {
           errorCode: error?.code ?? 'WORKER_EXECUTION_FAILED',
           message: String(error?.message ?? error).slice(0, 500),
@@ -198,6 +240,7 @@ rl.on('line', async (line) => {
     }
     case 'run.cancel': {
       cancelRequested = true;
+      try { cancelController.abort(new Error('RUN_CANCELLED')); } catch { /* ignore */ }
       send('run.event', { payload: { kind: 'progress', stage: 'cancelling' } });
       const deadline = Date.now() + 2000;
       while (activeRequests.size > 0 && Date.now() < deadline) {
@@ -219,4 +262,3 @@ rl.on('line', async (line) => {
 });
 
 rl.on('close', () => process.exit(0));
-send('bridge.ready', { payload: { workerVersion: 'poc12.1-controlled-worker-v2', pid: process.pid } });

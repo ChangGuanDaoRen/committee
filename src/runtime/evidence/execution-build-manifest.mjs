@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { ENGINE_FILES } from '../adapters/controlled-worker/engine-bundle.mjs';
 
 const ROOT = path.resolve(import.meta.dirname, '..', '..', '..');
 
@@ -46,6 +47,10 @@ export const EXECUTION_BUILD_FILES = Object.freeze([
   'src/knowledge/work/work-store.mjs',
   'src/runtime/model/usage-ledger-store.mjs',
   'src/runtime/adapters/controlled-worker/engine-bundle.mjs',
+  'src/runtime/adapters/controlled-worker/engine-install.mjs',
+  'src/runtime/sandbox/providers/process-sandbox-provider.mjs',
+  'src/agent-engine/index.mjs',
+  ...ENGINE_FILES,
 ]);
 
 function sha256File(file) {

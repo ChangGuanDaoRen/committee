@@ -49,7 +49,7 @@ function runRequestFingerprint({ principalId, membershipId, committeeId, adapter
  * @param {function} [deps.now]
  * @param {string} deps.artifactDir
  */
-export function createRuntimeService({
+export function createRuntimeService({ onAgentEvent = null,
   runStore,
   registry,
   orgStore,
@@ -224,7 +224,7 @@ export function createRuntimeService({
           commandId,
           runId,
           adapterId: resolved.record.adapterId,
-          payload: { runId, text, requestFingerprint: fingerprint },
+          payload: { runId, text, requestFingerprint: fingerprint, metadata: metadata ?? null, agentContext: metadata?.agentContext ?? null },
           state: 'pending',
           requestFingerprint: fingerprint,
         },
@@ -239,6 +239,9 @@ export function createRuntimeService({
     }
 
     requestIndex.set(runRequestId, runId);
+    runStore.upsertObservation(runId, {
+      adapterId: resolved.record.adapterId, phase: 'requested', dispatchState: 'pending', lastObservedAt: nowIso(),
+    });
     // 关键：在派发之前绑定上下文，否则 Worker 的工具请求会因找不到上下文被拒
     if (typeof onRunCreated === 'function') {
       try {
@@ -281,7 +284,8 @@ export function createRuntimeService({
     if (!run) throw new RuntimeError(`Run 不存在：${runId}`, { code: 'RUNTIME_ERROR.RUN_NOT_FOUND' });
     if (isTerminal(run.status)) return { runId, status: run.status, replay: false, run };
     const resolved = await registry.resolveForRun(run.adapterId);
-    const commandId = runStore.listOutbox().find((o) => o.runId === runId)?.commandId;
+    const outbox = runStore.listOutbox().find((o) => o.runId === runId);
+    const commandId = outbox?.commandId;
     const invocationContext = createInvocationContext({
       runId, principalId: run.principalId, membershipId: run.membershipId,
       committeeId: run.committeeId, mandateIds: run.mandateIds,
@@ -303,7 +307,7 @@ export function createRuntimeService({
     try {
       startResult = await resolved.record.adapter.startRun({
         runId, text: run.requestText ?? '', invocationContext, proof,
-        metadata: { workId: run.requestPayload?.workId ?? null },
+        metadata: { workId: run.requestPayload?.workId ?? outbox?.payload?.agentContext?.workId ?? null, agentContext: outbox?.payload?.agentContext ?? null },
       });
     } catch (error) {
       runStore.updateOutboxState(commandId, 'outcome_unknown', { error: String(error?.message ?? error).slice(0, 200), bumpAttempts: true });
@@ -317,8 +321,99 @@ export function createRuntimeService({
     appendRunEvent({ runId, eventType: 'RunAccepted', adapterId: run.adapterId,
       externalRunId: startResult.externalRunId ?? null,
       payload: { externalRunId: startResult.externalRunId ?? null, runtimeIdentity: resolved.attested } });
-    await advanceFromAdapter(runId, resolved.record, startResult.externalRunId ?? null);
-    return { runId, status: runStore.getRun(runId)?.status ?? null, replay: false, run: runStore.getRun(runId) };
+    runStore.upsertObservation(runId, {
+      adapterId: run.adapterId, externalRunId: startResult.externalRunId ?? null,
+      phase: 'accepted', dispatchState: 'accepted', lastObservedAt: nowIso(),
+      worker: { workerPid: startResult.workerPid ?? null, progress: 0 },
+    });
+    // 关键：立即返回 Accepted；后台 Event Pump 持续观察，不阻塞调用方。
+    startRunPump(runId);
+    return { runId, status: 'accepted', replay: false, run: runStore.getRun(runId) };
+  }
+
+  const pumpPromises = new Map();
+  let serviceClosed = false;
+  function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+  /** 有界 Event Pump：从持久化 cursor 继续，幂等落库，终态后停止。 */
+  function startRunPump(runId) {
+    if (pumpPromises.has(runId)) return pumpPromises.get(runId);
+    const promise = (async () => {
+      try {
+        const startedAt = now();
+        while (!serviceClosed) {
+          let run;
+          try { run = runStore.getRun(runId); } catch { return null; }
+          if (!run || isTerminal(run.status)) return run;
+          if (now() - startedAt > 30 * 60 * 1000) {
+            appendRunEvent({ runId, eventType: 'RunOutcomeUnknown', adapterId: run.adapterId, payload: { errorCode: 'SUPERVISOR_OBSERVE_TIMEOUT' } });
+            runStore.upsertObservation(runId, { phase: 'outcome_unknown', outcomeUnknown: true, lastObservedAt: nowIso() });
+            return runStore.getRun(runId);
+          }
+          try { await observeRun(runId); } catch { /* 观察失败不猜，下一轮继续 */ }
+          await sleep(30);
+        }
+        return null;
+      } catch { return null; }
+    })().finally(() => { pumpPromises.delete(runId); });
+    pumpPromises.set(runId, promise);
+    return promise;
+  }
+
+  /** 单次观察：消费 Adapter 事件 + 持久化 cursor + 终态判定。 */
+  async function observeRun(runId) {
+    const run = runStore.getRun(runId);
+    if (!run || isTerminal(run.status)) return run;
+    const record = registry.get(run.adapterId);
+    if (!record) return run;
+    const observation = runStore.getObservation(runId) ?? { eventCursor: 0 };
+    const advanced = await advanceFromAdapter(runId, record, run.externalRunId ?? null, { cursor: observation.eventCursor ?? 0 });
+    const statusInfo = typeof record.adapter.inspectRunStatus === 'function'
+      ? await record.adapter.inspectRunStatus(runId).catch(() => null) : null;
+    const patch = {
+      lastObservedAt: nowIso(),
+      eventCursor: advanced.cursor,
+      ...(statusInfo?.workerPid ? { worker: { workerPid: statusInfo.workerPid } } : {}),
+      ...(statusInfo?.cancellation ? { cancellationState: statusInfo.cancellation } : {}),
+    };
+    const latest = runStore.getRun(runId);
+    if (latest && isTerminal(latest.status)) {
+      patch.phase = latest.status; patch.dispatchState = 'terminal';
+      patch.terminationState = latest.status === 'outcome_unknown' ? 'termination_unknown' : (latest.status === 'completed' ? 'terminated' : latest.status);
+      patch.outcomeUnknown = latest.status === 'outcome_unknown';
+    } else if (statusInfo && statusInfo.observable === false) {
+      patch.phase = 'outcome_unknown'; patch.dispatchState = 'outcome_unknown'; patch.outcomeUnknown = true;
+      patch.terminationState = 'termination_unknown';
+      if (latest) appendRunEvent({ runId, eventType: 'RunOutcomeUnknown', adapterId: latest.adapterId,
+        payload: { errorCode: 'SUPERVISOR_LOST_WORKER' }, idempotencyKey: `observe:lost:${runId}` });
+    } else if (statusInfo?.status) {
+      patch.phase = statusInfo.status === 'running' ? 'running' : statusInfo.status;
+    }
+    runStore.upsertObservation(runId, patch);
+    return runStore.getRun(runId);
+  }
+
+  async function waitForRun({ runId, timeoutMs = 120000 } = {}) {
+    const deadline = now() + Math.max(1, timeoutMs);
+    startRunPump(runId);
+    while (now() < deadline) {
+      const run = runStore.getRun(runId);
+      if (run && isTerminal(run.status)) {
+        const adapterRecord = registry.get(run.adapterId);
+        if (adapterRecord && typeof adapterRecord.adapter.waitForTerminal === 'function') {
+          try { await adapterRecord.adapter.waitForTerminal(runId); } catch { /* ignore */ }
+        }
+        return runStore.getRun(runId);
+      }
+      await sleep(25);
+    }
+    return runStore.getRun(runId);
+  }
+
+  async function inspectRunDetailed({ runId } = {}) {
+    const run = runStore.getRun(runId);
+    if (!run) return null;
+    return { run, observation: runStore.getObservation(runId) };
   }
 
 
@@ -327,20 +422,33 @@ export function createRuntimeService({
    * 从 Adapter 拉事件并推进 Run 状态。
    * 这是「观察事实」，不是「猜测事实」。
    */
-  async function advanceFromAdapter(runId, record, externalRunId) {
+  async function advanceFromAdapter(runId, record, externalRunId, { cursor = 0 } = {}) {
     const run = runStore.getRun(runId);
-    if (!run || isTerminal(run.status)) return;
+    if (!run || isTerminal(run.status)) return { cursor, terminal: true };
 
     let stream;
     try {
-      stream = await record.adapter.streamEvents(runId, { cursor: 0 });
+      stream = await record.adapter.streamEvents(runId, { cursor });
     } catch {
-      // 拉不到事件：保持当前状态，不猜
-      return;
+      return { cursor, terminal: false };
     }
     const events = Array.isArray(stream?.events) ? stream.events : [];
+    let nextCursor = Number(stream?.nextCursor ?? cursor);
 
     for (const raw of events) {
+      nextCursor = Math.max(nextCursor, Number(raw.sequence ?? 0));
+      if (raw.kind === 'agent_event' && typeof onAgentEvent === 'function') {
+        try {
+          onAgentEvent({ runId, sessionId: raw.payload?.event?.sessionId ?? null, event: raw.payload?.event ?? null });
+        } catch { /* Session 记录失败不改变 Run 事实，但会在 Agent Journal 缺失中体现 */ }
+        continue;
+      }
+      if (raw.kind === 'agent_checkpoint' && typeof onAgentEvent === 'function') {
+        try {
+          onAgentEvent({ runId, sessionId: raw.payload?.checkpoint?.sessionId ?? null, checkpoint: raw.payload?.checkpoint ?? null });
+        } catch { /* ignore */ }
+        continue;
+      }
       if (!shouldPersistToRunStore(raw.kind)) continue;
       const normalized = normalizeAdapterEvent(raw, {
         runId,
@@ -369,12 +477,15 @@ export function createRuntimeService({
         adapterId: record.adapterId,
         externalRunId,
         payload: buildRunPayload(normalized, eventType),
+        idempotencyKey: `adapter:${record.adapterId}:${runId}:${raw.sequence}`,
       });
 
       if (eventType === 'RunCompleted') {
         await attachResultArtifact(runId, record);
       }
     }
+    const latest = runStore.getRun(runId);
+    return { cursor: nextCursor, terminal: latest ? isTerminal(latest.status) : false };
   }
 
   /** 把 Adapter 事件 payload 转成 Run Store payload（只保留必要字段）。 */
@@ -400,6 +511,10 @@ export function createRuntimeService({
   /** 完成时把结果存为 Artifact（先存内容，再记 RunCompleted 的引用）。 */
   async function attachResultArtifact(runId, record) {
     try {
+      // 先等 Adapter 的 monitor 完成两阶段收集（已完成 Run 不提前验收 Artifact）
+      if (typeof record.adapter.waitForTerminal === 'function') {
+        try { await record.adapter.waitForTerminal(runId); } catch { /* 以 collect 结果为准 */ }
+      }
       const collected = await record.adapter.collectArtifacts(runId);
       const list = Array.isArray(collected?.artifacts) ? collected.artifacts : [];
       for (const item of list) {
@@ -689,15 +804,26 @@ export function createRuntimeService({
     try {
       const req = await requestRun(params);
       if (req.replay) return req;
-      return await dispatchRun({ runId: req.runId });
+      await dispatchRun({ runId: req.runId });
+      const finished = await waitForRun({ runId: req.runId, timeoutMs: Math.max(1000, Number(params?.maxWallClockMs ?? 300000)) });
+      return { runId: req.runId, status: finished?.status ?? null, replay: false, run: finished };
     } finally { admittedCount = Math.max(0, admittedCount - 1); }
   }
 
+  function close() {
+    serviceClosed = true;
+    pumpPromises.clear();
+  }
+
   return Object.freeze({
+    close,
     createToolProxyHandler,
     startRun,
     requestRun,
     dispatchRun,
+    observeRun,
+    waitForRun,
+    inspectRunDetailed,
     setWorkPackageService,
     cancelRun,
     resumeRun,

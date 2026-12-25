@@ -457,6 +457,83 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
     return (state === null ? db.all(sql) : db.all(sql, state)).map(rowToOutbox);
   }
 
+  // ---- Supervisor 持久化观察状态（POC-12.3）----
+  const OBSERVATION_COLUMNS = Object.freeze({
+    adapterId: 'adapter_id', externalRunId: 'external_run_id', phase: 'phase',
+    dispatchState: 'dispatch_state', eventCursor: 'event_cursor',
+    lastObservedAt: 'last_observed_at', lastEventAt: 'last_event_at',
+    worker: 'worker_json', activeModelRequests: 'active_model_requests_json',
+    activeToolInvocations: 'active_tool_invocations_json', cancellationState: 'cancellation_state',
+    terminationState: 'termination_state', outcomeUnknown: 'outcome_unknown',
+  });
+  function upsertObservation(runId, patch = {}) {
+    const existing = getObservation(runId);
+    const at = nowIso();
+    if (!existing) {
+      db.run(
+        `INSERT INTO run_observation
+         (run_id, adapter_id, external_run_id, phase, dispatch_state, event_cursor,
+          last_observed_at, last_event_at, worker_json, active_model_requests_json,
+          active_tool_invocations_json, cancellation_state, termination_state, outcome_unknown, updated_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        runId, String(patch.adapterId ?? 'unknown'), patch.externalRunId ?? null,
+        String(patch.phase ?? 'requested'), String(patch.dispatchState ?? 'pending'),
+        Number(patch.eventCursor ?? 0), patch.lastObservedAt ?? null, patch.lastEventAt ?? null,
+        patch.worker === undefined || patch.worker === null ? null : canonicalJson(patch.worker),
+        canonicalJson(patch.activeModelRequests ?? []), canonicalJson(patch.activeToolInvocations ?? []),
+        patch.cancellationState ?? null, patch.terminationState ?? null,
+        patch.outcomeUnknown === true ? 1 : 0, at,
+      );
+      return getObservation(runId);
+    }
+    const sets = [];
+    const values = [];
+    for (const [key, column] of Object.entries(OBSERVATION_COLUMNS)) {
+      if (!(key in patch)) continue;
+      sets.push(`${column} = ?`);
+      const value = patch[key];
+      if (key === 'worker' || key === 'activeModelRequests' || key === 'activeToolInvocations') {
+        values.push(value === null || value === undefined ? null : canonicalJson(value));
+      } else if (key === 'outcomeUnknown') values.push(value === true ? 1 : 0);
+      else values.push(value ?? null);
+    }
+    if (sets.length > 0) {
+      sets.push('updated_at = ?');
+      values.push(at, runId);
+      db.run(`UPDATE run_observation SET ${sets.join(', ')} WHERE run_id = ?`, ...values);
+    }
+    return getObservation(runId);
+  }
+  function getObservation(runId) {
+    const row = db.get('SELECT * FROM run_observation WHERE run_id = ?', runId);
+    if (!row) return null;
+    return {
+      runId: row.run_id, adapterId: row.adapter_id, externalRunId: row.external_run_id,
+      phase: row.phase, dispatchState: row.dispatch_state, eventCursor: row.event_cursor,
+      lastObservedAt: row.last_observed_at, lastEventAt: row.last_event_at,
+      worker: row.worker_json ? JSON.parse(row.worker_json) : null,
+      activeModelRequests: JSON.parse(row.active_model_requests_json),
+      activeToolInvocations: JSON.parse(row.active_tool_invocations_json),
+      cancellationState: row.cancellation_state, terminationState: row.termination_state,
+      outcomeUnknown: row.outcome_unknown === 1, updatedAt: row.updated_at,
+    };
+  }
+  function listObservations({ phase = null } = {}) {
+    const rows = phase === null
+      ? db.all('SELECT * FROM run_observation ORDER BY updated_at ASC')
+      : db.all('SELECT * FROM run_observation WHERE phase = ? ORDER BY updated_at ASC', phase);
+    return rows.map((row) => ({
+      runId: row.run_id, adapterId: row.adapter_id, externalRunId: row.external_run_id,
+      phase: row.phase, dispatchState: row.dispatch_state, eventCursor: row.event_cursor,
+      lastObservedAt: row.last_observed_at, lastEventAt: row.last_event_at,
+      worker: row.worker_json ? JSON.parse(row.worker_json) : null,
+      activeModelRequests: JSON.parse(row.active_model_requests_json),
+      activeToolInvocations: JSON.parse(row.active_tool_invocations_json),
+      cancellationState: row.cancellation_state, terminationState: row.termination_state,
+      outcomeUnknown: row.outcome_unknown === 1, updatedAt: row.updated_at,
+    }));
+  }
+
   // ---- Artifact 元数据 ----
   function attachArtifact({ artifactId, runId, kind, mediaType, sha256: hash, size, storageRef, classification }) {
     db.run(
@@ -552,6 +629,9 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
     updateOutboxState,
     getOutbox,
     listOutbox,
+    upsertObservation,
+    getObservation,
+    listObservations,
     attachArtifact,
     getArtifact,
     listArtifacts,

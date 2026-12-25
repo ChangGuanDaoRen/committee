@@ -8,7 +8,7 @@
 // 本文件只定义 runtime.db 的结构与版本。不引用 org 或 journal 的任何表。
 
 /** 数据库结构版本。变更必须提升并写迁移。 */
-export const RUN_DB_SCHEMA_VERSION = 2;
+export const RUN_DB_SCHEMA_VERSION = 3;
 
 /** Run 事件结构版本。 */
 export const RUN_EVENT_SCHEMA_VERSION = 1;
@@ -179,6 +179,26 @@ export function runSchemaStatements() {
      )`,
 
     `CREATE INDEX IF NOT EXISTS idx_run_artifact_run ON run_artifact (run_id)`,
+
+    // POC-12.3：Supervisor 持久化观察状态（不是内存 Map）
+    `CREATE TABLE IF NOT EXISTS run_observation (
+       run_id TEXT PRIMARY KEY,
+       adapter_id TEXT NOT NULL,
+       external_run_id TEXT,
+       phase TEXT NOT NULL,
+       dispatch_state TEXT NOT NULL,
+       event_cursor INTEGER NOT NULL DEFAULT 0,
+       last_observed_at TEXT,
+       last_event_at TEXT,
+       worker_json TEXT,
+       active_model_requests_json TEXT NOT NULL DEFAULT '[]',
+       active_tool_invocations_json TEXT NOT NULL DEFAULT '[]',
+       cancellation_state TEXT,
+       termination_state TEXT,
+       outcome_unknown INTEGER NOT NULL DEFAULT 0,
+       updated_at TEXT NOT NULL
+     )`,
+    `CREATE INDEX IF NOT EXISTS idx_run_observation_phase ON run_observation (phase)`,
   ];
 }
 

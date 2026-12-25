@@ -21,6 +21,7 @@ if (integration.doc) {
   console.log(`  Evidence 验证级别         ${integration.doc.verificationLevel ?? 'unknown'}`);
 }
 console.log(`  Agent Engine             ${engine.engineId} ${engine.engineVersion}（${engine.engineKind}）`);
-console.log(`  真实 my-agent Engine     ${engine.realMyAgentEngineIntegrated ? 'integrated' : 'NOT_INTEGRATED（not_verified）'}`);
+console.log(`  Legacy Runtime           ${engine.legacyRuntimeIntegrated ? 'integrated' : 'retired / not integrated'}`);
+console.log(`  External Runtime deps    ${engine.externalRuntimeDependencies.length === 0 ? 'none' : engine.externalRuntimeDependencies.join(', ')}`);
 console.log(`  Build Manifest Hash      ${integration.doc?.buildManifestHash ?? '—'}`);
 console.log('  说明：组件级 verified 不等于生产 Runtime 已接入；生产就绪仍为 not_ready。');

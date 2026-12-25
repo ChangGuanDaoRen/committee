@@ -164,7 +164,7 @@ export function createControlledWorkerAdapter({
       const isolation = await sandboxProvider.verifyIsolation();
       return {
         adapterId: CONTROLLED_WORKER_ADAPTER_ID, adapterVersion: '1.1.0',
-        identityKind: 'windows-appcontainer', sandboxProviderId: sandboxProvider.providerId,
+        identityKind: sandboxProvider.providerId === 'process-sandbox' ? 'process-sandbox-test-only' : 'windows-appcontainer', sandboxProviderId: sandboxProvider.providerId,
         sandboxVerified: isolation.verified === true,
       };
     },
@@ -262,8 +262,8 @@ export function createControlledWorkerAdapter({
         recordEvent(record, 'failed', { errorCode: 'BRIDGE_HANDSHAKE_FAILED' }, 'failed');
         await this.stop(record);
         await this.finalize(record, { retainDiagnostics: true });
-        throw new RuntimeError(`Worker 握手失败：${error?.message ?? error}`, {
-          code: RUNTIME_ERROR.BRIDGE_TIMEOUT, details: { runId }, cause: error,
+        throw new RuntimeError(`Worker 握手失败：${error?.message ?? error}；stderr=${String(bridge?.state?.stderrTail ?? '').slice(-1000)}`, {
+          code: RUNTIME_ERROR.BRIDGE_TIMEOUT, details: { runId, stderrTail: String(bridge?.state?.stderrTail ?? '').slice(-2000) }, cause: error,
         });
       }
 
@@ -289,10 +289,10 @@ export function createControlledWorkerAdapter({
       });
       recordEvent(record, 'started', { workerPid: launcherProof.pid ?? null }, 'started');
 
-      const remaining = Math.max(1, Math.min(timeoutMs, control.deadlineAt - now()));
       try {
         await bridge.startRun({
           runId, text, proof, invocationContext,
+          agentContext: metadata?.agentContext ?? null,
           modelConfig: { providerId }, memberDir: prepared.workspace, budget: record.budget,
         });
       } catch (error) {
@@ -304,11 +304,25 @@ export function createControlledWorkerAdapter({
           code: RUNTIME_ERROR.OUTCOME_UNKNOWN, details: { runId }, cause: error,
         });
       }
+      record.status = 'running';
+      // 关键：startRun 只负责启动到 Worker Accepted，不等待 Agent Loop 终态。
+      record.terminalPromise = this.monitor(record, prepared);
+      return {
+        accepted: true, runId, externalRunId, status: 'accepted', launcherProof,
+        workerPid: launcherProof?.pid ?? null,
+      };
+    },
 
+    /** 持续观察已 Accepted 的 Run，直到真实终态并完成两阶段清理。 */
+    async monitor(record, prepared) {
+      const control = record.control;
+      const remaining = Math.max(1, Math.min(timeoutMs, control.deadlineAt - now()));
       try {
-        await bridge.waitForTerminal(remaining, { signal: control.signal });
+        await record.bridge.waitForTerminal(remaining, { signal: control.signal });
       } catch {
-        if (control.cancelled) {
+        if (record.status === 'cancelled') {
+          // 取消路径已由 cancelRun 定案，不覆盖。
+        } else if (control.cancelled) {
           record.status = 'outcome_unknown';
           recordEvent(record, 'outcome_unknown', { errorCode: 'RUN_CANCELLED_DURING_WAIT' }, 'outcome_unknown');
         } else {
@@ -321,8 +335,6 @@ export function createControlledWorkerAdapter({
         record.status = 'outcome_unknown';
         recordEvent(record, 'outcome_unknown', { errorCode: 'WORKER_EXITED_WITHOUT_TERMINAL' }, 'outcome_unknown');
       }
-
-      // 阶段 A：停止并验证进程树；阶段 B：仅确认退出后收集 Artifact，最后销毁 Workspace。
       const stop = await this.stop(record);
       record.termination = stop;
       control.termination = stop;
@@ -330,7 +342,8 @@ export function createControlledWorkerAdapter({
         const term = await this.finalize(record, { retainDiagnostics: false });
         record.cleanup = { ...stop, ...term };
         control.cleanup = record.cleanup;
-        return { accepted: true, runId, externalRunId, status: record.status, launcherProof, termination: record.cleanup };
+        control.markTerminal(record.status);
+        return { accepted: true, runId: record.runId, externalRunId: record.externalRunId, status: record.status, launcherProof: record.launcherProof, termination: record.cleanup };
       }
       if (!stop.processTerminated || !stop.pidGone || stop.terminationUnknown) {
         record.status = 'outcome_unknown';
@@ -351,10 +364,31 @@ export function createControlledWorkerAdapter({
       record.cleanup = { ...stop, ...term };
       control.cleanup = record.cleanup;
       control.markTerminal(record.status);
-      return { accepted: true, runId, externalRunId, status: record.status, launcherProof, termination: record.cleanup };
+      return { accepted: true, runId: record.runId, externalRunId: record.externalRunId, status: record.status, launcherProof: record.launcherProof, termination: record.cleanup };
     },
 
-    /** 阶段 A：停止 Bridge + 进程树，保留 Workspace/Proof/所有权。 */
+    /** 等待 Adapter 内部 monitor 完成（不用于 Supervisor 的快速派发）。 */
+    async waitForTerminal(runIdOrObject) {
+      const runId = runIdOf(runIdOrObject);
+      const record = runs.get(runId);
+      if (!record) throw new RuntimeError(`Run 不存在：${runId}`, { code: RUNTIME_ERROR.RUN_NOT_FOUND });
+      if (!record.terminalPromise) return { runId, status: record.status };
+      return record.terminalPromise;
+    },
+
+    /** 供 Supervisor/对账读取的持久化外观。 */
+    async inspectRunStatus(runIdOrObject) {
+      const runId = runIdOf(runIdOrObject);
+      const record = runs.get(runId);
+      if (!record) return { runId, observable: false, status: null };
+      return {
+        runId, observable: true, status: record.status, externalRunId: record.externalRunId,
+        sandboxId: record.sandboxId, workerPid: record.control?.workerPid ?? null,
+        cancellation: record.control?.snapshot?.()?.cancellationState ?? null,
+      };
+    },
+
+    /** 阶段 A：停止 Bridge + 进程树，保留 Workspace/Proof/所有权。 */    /** 阶段 A：停止 Bridge + 进程树，保留 Workspace/Proof/所有权。 */
     async stop(record) {
       if (record.stopPromise) return record.stopPromise;
       record.stopPromise = (async () => {
@@ -463,11 +497,12 @@ export function createControlledWorkerAdapter({
       };
     },
 
-    async streamEvents(runIdOrObject) {
+    async streamEvents(runIdOrObject, { cursor = 0 } = {}) {
       const runId = runIdOf(runIdOrObject);
       const record = runs.get(runId);
       if (!record) throw new RuntimeError(`Run 不存在：${runId}`, { code: RUNTIME_ERROR.RUN_NOT_FOUND });
-      return { events: [...record.events] };
+      const events = record.events.filter((e) => e.sequence > Number(cursor ?? 0));
+      return { events: [...events], nextCursor: record.events.at(-1)?.sequence ?? 0 };
     },
 
     async collectArtifacts(runIdOrObject) {

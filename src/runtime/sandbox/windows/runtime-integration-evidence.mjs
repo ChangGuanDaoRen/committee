@@ -77,11 +77,11 @@ export function recordRuntimeIntegration({
     tokenVerified, jobVerified,
     launcherTokenReported: tokenVerified === true,
     launcherJobReported: jobVerified === true,
-    // Parent 尚未通过独立 Native Helper 查询 Worker Token/SID 与精确 Job 归属
-    workerTokenVerified: false,
-    jobMembershipVerified: false,
-    independentVerification: false,
-    verificationLevel: 'launcher-reported',
+    workerTokenVerified: workerTokenVerified === true,
+    jobMembershipVerified: jobMembershipVerified === true,
+    independentVerificationReason,
+    independentVerification: workerTokenVerified === true && jobMembershipVerified === true,
+    verificationLevel: workerTokenVerified === true && jobMembershipVerified === true ? 'parent-independent-win32' : 'launcher-reported',
     engineId: 'controlled-worker', engineVersion: '1.1.0',
     engineHash: build.files['src/runtime/adapters/controlled-worker/worker-entry.mjs'] ?? null,
     modelBrokerHash: build.files['src/runtime/model/model-broker.mjs'] ?? null,
@@ -126,6 +126,8 @@ export function loadRuntimeIntegration({
   if (now() - at > maxAgeHours * 3600000) return { status: 'stale', reason: `Runtime 证据超过 ${maxAgeHours} 小时`, doc: null };
   if (doc.networkMode !== 'none') return { status: 'invalid', reason: 'Runtime 证据记录的网络模式不是 none', doc: null };
   if (doc.tokenVerified !== true || doc.jobVerified !== true) return { status: 'invalid', reason: '缺少 Worker Token / Job Object 验证', doc: null };
+  if (doc.workerTokenVerified === true && doc.jobMembershipVerified !== true) return { status: 'invalid', reason: '独立 Token 验证成立但 Job 归属未验证', doc: null };
+  if (doc.jobMembershipVerified === true && doc.workerTokenVerified !== true) return { status: 'invalid', reason: '独立 Job 验证成立但 Token 未验证', doc: null };
   if (!doc.runId || !doc.workerPid || !doc.appContainerSid) return { status: 'invalid', reason: '证据缺少 PID/SID/runId 身份', doc: null };
   return { status: 'valid', reason: null, doc };
 }

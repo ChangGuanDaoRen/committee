@@ -20,10 +20,9 @@
     "poc02": "node scripts/poc-02-demo.mjs",
     "poc03": "node scripts/poc-03-demo.mjs",
     "test:runtime": "node --test tests/runtime/",
-    "test:runtime-adapters": "node --test tests/runtime/contracts-and-policy.test.mjs tests/runtime/my-agent-worker.test.mjs",
-    "test:runtime-bridge": "node --test tests/runtime/my-agent-worker.test.mjs",
+    "test:runtime-adapters": "node --test tests/runtime/contracts-and-policy.test.mjs tests/runtime/controlled-worker-adapter.test.mjs",
+    "test:runtime-bridge": "node --test tests/runtime/controlled-worker-adapter.test.mjs tests/runtime/bridge-failclosed.test.mjs",
     "poc04": "node scripts/poc-04-demo.mjs",
-    "poc04:my-agent": "node scripts/poc-04-my-agent-demo.mjs",
     "test:governance": "node --test tests/governance/",
     "poc05": "node scripts/poc-05-demo.mjs",
     "test:knowledge": "node --test tests/knowledge/",
@@ -96,7 +95,8 @@
     "poc12:2": "node scripts/poc-12-2-demo.mjs",
     "runtime:status": "node scripts/runtime-status.mjs",
     "engine:status": "node scripts/engine-status.mjs",
-    "model:status": "node scripts/model-status.mjs"
+    "model:status": "node scripts/model-status.mjs",
+    "poc12:3": "node scripts/poc-12-3-demo.mjs"
   },
   "dependencies": {
     "@simplewebauthn/server": "14.2.1"

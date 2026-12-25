@@ -335,11 +335,11 @@ export function spawnBridgeWorker({
   }
 
   /** 派发 Run。 */
-  async function startRun({ runId, text, proof, invocationContext, modelConfig, memberDir, sessionId, budget = null }) {
+  async function startRun({ runId, text, proof, invocationContext, modelConfig, memberDir, sessionId, budget = null, agentContext = null }) {
     send(makeMessage({
       type: 'run.start',
       runId,
-      payload: { runId, text, proof, invocationContext, modelConfig, memberDir, sessionId, budget },
+      payload: { runId, text, proof, invocationContext, agentContext, modelConfig, memberDir, sessionId, budget },
     }));
     return waitFor('run.accepted', handshakeTimeoutMs);
   }

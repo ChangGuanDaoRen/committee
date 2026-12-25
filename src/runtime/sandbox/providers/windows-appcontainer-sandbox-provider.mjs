@@ -19,6 +19,7 @@ import { sandboxError, SANDBOX_ERROR } from '../sandbox-errors.mjs';
 import { validateSandboxRequest, DEFAULT_RESOURCE_LIMITS } from '../sandbox-policy.mjs';
 import { loadSandboxEvidence, SANDBOX_CRITERIA, sha256File } from '../windows/sandbox-evidence.mjs';
 import { recordRuntimeIntegration } from '../windows/runtime-integration-evidence.mjs';
+import { installAgentEngine } from '../../adapters/controlled-worker/engine-install.mjs';
 import { independentlyVerifyWorker } from '../windows/verify-worker-token.mjs';
 
 export const WINDOWS_APPCONTAINER_PROVIDER_ID = 'windows-appcontainer';
@@ -67,6 +68,7 @@ export function createWindowsAppContainerSandboxProvider({
   workerEntryPath = path.join(import.meta.dirname, '..', '..', 'adapters', 'controlled-worker', 'worker-entry.mjs'),
   nodeExecutable = process.execPath,
   evidencePath = undefined,
+  appContainerProfileName = process.env.COMMITTEE_APPCONTAINER_PROFILE ?? 'committee.poc11.sandbox',
   maxAgeDays = 7,
   now = () => Date.now(),
   spawnImpl = spawn,
@@ -181,6 +183,7 @@ export function createWindowsAppContainerSandboxProvider({
       }
       const workerTarget = path.join(workspace, 'worker.mjs');
       fs.copyFileSync(workerEntryPath, workerTarget);
+      installAgentEngine({ workspace });
       const sandboxId = `winapp-${crypto.randomBytes(8).toString('hex')}`;
       sandboxes.set(sandboxId, {
         sandboxId, runId, workspace, status: 'prepared', createdAt: now(),
@@ -207,6 +210,7 @@ export function createWindowsAppContainerSandboxProvider({
         '--start-run-id', s.runId,
         '--',
         path.join(s.workspace, 'node.exe'),
+        '--experimental-vm-modules',
         '--preserve-symlinks-main',
         path.join(s.workspace, 'worker.mjs'),
         s.workspace,
@@ -266,7 +270,7 @@ export function createWindowsAppContainerSandboxProvider({
       s.workerPid = Number(proof.pid);
       s.launcherProof = proof;
       s.status = 'running';
-      const independent = independentlyVerifyWorker({ proof, expectedSid: s.launcherProfileSid ?? proof.appContainerSid ?? null });
+      const independent = independentlyVerifyWorker({ proof, profileName: appContainerProfileName });
       s.independentVerification = independent;
       recordRuntimeIntegration({
         runId: s.runId,
@@ -310,6 +314,7 @@ export function createWindowsAppContainerSandboxProvider({
         '--start-run-id', s.runId,
         '--',
         path.join(s.workspace, 'node.exe'),
+        '--experimental-vm-modules',
         '--preserve-symlinks-main',
         path.join(s.workspace, 'worker.mjs'),
         s.workspace,
@@ -371,7 +376,7 @@ export function createWindowsAppContainerSandboxProvider({
       s.workerPid = Number(proof.pid);
       s.launcherProof = proof;
       s.status = 'running';
-      const independent = independentlyVerifyWorker({ proof, expectedSid: s.launcherProfileSid ?? proof.appContainerSid ?? null });
+      const independent = independentlyVerifyWorker({ proof, profileName: appContainerProfileName });
       s.independentVerification = independent;
       recordRuntimeIntegration({
         runId: s.runId,

@@ -16,6 +16,7 @@ import { openOrgStore, inspectOrgStore } from './persistence/org-store.mjs';
 import { createOrganizationService } from './domain/organization-service.mjs';
 import { createAuthorizationService } from './domain/mandate-service.mjs';
 import { createAuthorizedOrganizationService } from './authorization/organization-policy-gate.mjs';
+import { evaluateOrganizationPolicy } from './authorization/policy-evaluator.mjs';
 import { createUnavailableAuthenticator, createTestAuthenticator, isSystemAuthenticator } from './authorization/authenticator.mjs';
 import { createBootstrapChannel } from './authorization/bootstrap-channel.mjs';
 // 注意：这些内部签发/校验函数只在本模块内部使用，不再对外导出。
@@ -35,6 +36,8 @@ import { openRunStore } from './runtime/run-store.mjs';
 import { createAdapterRegistry } from './runtime/adapter-registry.mjs';
 import { createRuntimeService } from './runtime/runtime-service.mjs';
 import { createRuntimeSupervisor } from './runtime/execution/runtime-supervisor.mjs';
+import { computeEngineBundle } from './runtime/adapters/controlled-worker/engine-bundle.mjs';
+import { openAgentSessionStore, createAgentSession, createCheckpointManager, createEngineRegistry, NATIVE_ENGINE_ID, NATIVE_ENGINE_VERSION } from './agent-engine/index.mjs';
 import { createGovernanceService } from './governance/governance-service.mjs';
 import { createGovernancePolicyGate } from './authorization/governance-policy-gate.mjs';
 import { openKnowledgeStore } from './knowledge/knowledge-store.mjs';
@@ -51,7 +54,6 @@ import {
 } from './knowledge/knowledge-backup.mjs';
 import { createTestGovernanceRuleRegistry, createGovernanceRuleRegistry } from './governance/policy/governance-rule-registry.mjs';
 import { createFakeRuntimeAdapter } from './runtime/adapters/fake-runtime-adapter.mjs';
-import { createMyAgentRuntimeAdapter } from './runtime/adapters/my-agent/my-agent-adapter.mjs';
 import fs from 'node:fs';
 import { RUNTIME_POLICY_VERSION } from './runtime/runtime-policy-gate.mjs';
 import { RUN_DB_SCHEMA_VERSION, RUN_EVENT_SCHEMA_VERSION, RUN_EVENT_TYPES } from './runtime/run-store-schema.mjs';
@@ -79,6 +81,7 @@ import { buildKnowledgeGraph } from './knowledge/graph/knowledge-graph.mjs';
 import { probeWindowsSandbox } from './runtime/sandbox/windows/windows-sandbox-status.mjs';
 import { loadRuntimeIntegration } from './runtime/sandbox/windows/runtime-integration-evidence.mjs';
 import { createWindowsAppContainerSandboxProvider } from './runtime/sandbox/providers/windows-appcontainer-sandbox-provider.mjs';
+import { createProcessSandboxProvider } from './runtime/sandbox/providers/process-sandbox-provider.mjs';
 import { createControlledWorkerAdapter } from './runtime/adapters/controlled-worker/controlled-worker-adapter.mjs';
 import { createModelProviderRegistry } from './runtime/model/provider-registry.mjs';
 import { createFakeModelProvider } from './runtime/model/fake-model-provider.mjs';
@@ -113,7 +116,8 @@ export function openCommittee({
   file, journalFile = null, mode = MODES.PRODUCTION_LOCKED,
   authenticator = null, approvalProvider = null, now = () => Date.now(), busyTimeoutMs = 5000,
   runtimeFile: runtimeFileOption = null, artifactDir: artifactDirOption = null,
-  myAgent: myAgentOption = null,
+  agentSessionFile: agentSessionFileOption = null,
+  processSandbox: processSandboxOption = null,
   knowledgeFile: knowledgeFileOption = null,
   knowledgeContentDir: knowledgeContentDirOption = null,
   // POC-08
@@ -249,6 +253,17 @@ export function openCommittee({
   const runtimeFile = runtimeFileOption ?? path.join(path.dirname(file), 'runtime.db');
   const artifactDir = artifactDirOption ?? path.join(path.dirname(file), 'artifacts');
   const runStore = openRunStore({ file: runtimeFile, busyTimeoutMs });
+  const agentSessionFile = agentSessionFileOption ?? path.join(path.dirname(file), 'agent-sessions.db');
+  const agentSessionStore = openAgentSessionStore({ file: agentSessionFile, busyTimeoutMs });
+  const agentCheckpointManager = createCheckpointManager({ store: agentSessionStore });
+  const agentEngineRegistry = createEngineRegistry();
+  try {
+    const engineBundle = computeEngineBundle();
+    agentEngineRegistry.register({
+      engineId: NATIVE_ENGINE_ID, engineVersion: NATIVE_ENGINE_VERSION, engineKind: 'committee_native',
+      engineBuildHash: engineBundle.bundleHash, supportedCapabilities: engineBundle.capabilities,
+    });
+  } catch { /* Bundle 缺失时 Registry 为空，不伪造 */ }
   const adapterRegistry = createAdapterRegistry({ allowTestAdapters: mode === MODES.TEST_ONLY });
 
   // 测试模式默认注册 Fake Adapter（作为合同参考实现）
@@ -268,6 +283,36 @@ export function openCommittee({
   // Worker 自报的 principalId 一律不采纳。
   const runActorContexts = new Map();
 
+  function recordAgentEvent({ runId, sessionId, event, checkpoint }) {
+    if (!sessionId) return;
+    let session = agentSessionStore.getSession(sessionId);
+    if (!session) {
+      const run = runStore.getRun(runId);
+      session = agentSessionStore.upsertSession(createAgentSession({
+        sessionId, agentPrincipalId: run?.principalId ?? 'unknown', committeeId: run?.committeeId ?? 'unknown',
+        workId: run?.requestPayload?.workId ?? null, now,
+      }));
+    }
+    if (checkpoint) {
+      const saved = agentSessionStore.saveCheckpoint({
+        sessionId, runId, turn: checkpoint.turn ?? 0, state: checkpoint.state ?? 'unknown',
+        contextManifestRef: checkpoint.contextManifestRef ?? null, conversationHash: checkpoint.conversationHash ?? null,
+        completedToolCallIds: checkpoint.completedToolCallIds ?? [], settledModelRequestIds: checkpoint.settledModelRequestIds ?? [],
+        unsettledRequestIds: checkpoint.unsettledRequestIds ?? [], budgetSnapshot: checkpoint.budgetSnapshot ?? {},
+        deadlineAt: checkpoint.deadlineAt ?? null, engineBuildHash: checkpoint.engineBuildHash ?? null, phase: checkpoint.phase ?? null,
+      });
+      agentSessionStore.upsertSession({ ...session, lastCheckpointId: saved.checkpointId, currentRunId: runId });
+    }
+    if (event) {
+      const eventId = `aev-${runId}-${event.sequence ?? 0}-${event.eventType}`;
+      agentSessionStore.appendEvent({ eventId, sessionId, runId, eventType: event.eventType, payload: event.payload ?? {} });
+      const terminalMap = { AgentRunCompleted: 'completed', AgentRunFailed: 'failed', AgentRunCancelled: 'cancelled', AgentRunOutcomeUnknown: 'outcome_unknown' };
+      if (terminalMap[event.eventType]) {
+        agentSessionStore.upsertSession({ ...session, status: terminalMap[event.eventType], currentRunId: runId });
+      }
+    }
+  }
+
   const runtime = createRuntimeService({
     runStore,
     registry: adapterRegistry,
@@ -276,48 +321,10 @@ export function openCommittee({
     mode,
     now,
     artifactDir,
+    onAgentEvent: recordAgentEvent,
     // Run 一落库就绑定身份上下文：Worker 可能在 startRun 返回前就发工具请求
     onRunCreated: ({ runId, actorContext }) => { runActorContexts.set(runId, actorContext); },
   });
-
-  // ---- my-agent Adapter（可选，需显式配置 myAgent 选项）----
-
-  if (myAgentOption && myAgentOption.root) {
-    const myAgentRunRoot = myAgentOption.runRoot
-      ?? path.join(path.dirname(file), 'my-agent-runs');
-    fs.mkdirSync(myAgentRunRoot, { recursive: true });
-
-    const proxyHandler = runtime.createToolProxyHandler({
-      gateway,
-      actorContextOf: (runId) => runActorContexts.get(runId) ?? null,
-    });
-
-    const myAgentAdapter = createMyAgentRuntimeAdapter({
-      myAgentRoot: myAgentOption.root,
-      runRoot: myAgentRunRoot,
-      modelConfig: myAgentOption.modelConfig,
-      onToolRequest: proxyHandler,
-    });
-
-    // 身份核验失败则不注册（fail-closed，不注册一个不可信的执行引擎）。
-    // attestMyAgent 是同步函数，因此这里不需要 async。
-    let myAgentAttested = null;
-    try {
-      myAgentAttested = myAgentAdapter.attestIdentitySync
-        ? myAgentAdapter.attestIdentitySync()
-        : null;
-    } catch { /* 保持未注册 */ }
-
-    if (myAgentAttested) {
-      adapterRegistry.register({
-        adapter: myAgentAdapter,
-        manifest: myAgentAdapter.describeCapabilities(),
-        enabled: true,
-        testOnly: myAgentOption.testOnly !== false,
-        identity: { adapterId: 'my-agent', identityKind: 'source-attested' },
-      });
-    }
-  }
 
   // ---- POC-12：Controlled Worker / Model Broker（仅 test_only） ----
 
@@ -397,6 +404,39 @@ export function openCommittee({
       enabled: true,
       testOnly: true,
       identity: { adapterId: 'controlled-worker', identityKind: 'windows-appcontainer' },
+    });
+  }
+
+  // ---- POC-12.3：Process Sandbox（test_only；Linux/本地 Native Engine 端到端）----
+  if (!controlledWorkerAdapter && processSandboxOption && processSandboxOption.enabled !== false) {
+    if (mode !== MODES.TEST_ONLY) {
+      throw new RuntimeError('Process Sandbox 只允许 test_only 模式注册', { code: RUNTIME_ERROR.POLICY_DENIED });
+    }
+    const providerId = processSandboxOption.providerId ?? 'fake-model';
+    if (!modelRegistry.list().some((p) => p.providerId === providerId)) {
+      modelRegistry.register(createFakeModelProvider({ providerId: 'fake-model' }), { testOnly: true });
+    }
+    const provider = createProcessSandboxProvider({
+      runRoot: processSandboxOption.runRoot ?? path.join(path.dirname(file), 'process-sandbox-runs'),
+    });
+    const ledgerStore = createFileLedgerStore({ dir: path.join(path.dirname(file), 'model-usage') });
+    modelBroker = createModelBroker({
+      registry: modelRegistry,
+      getRun: (runId) => runStore.getRun(runId),
+      loadLedger: (runId) => ledgerStore.load(runId),
+      saveLedger: (runId, snapshot) => ledgerStore.save(runId, snapshot),
+      mode, allowedProviderIds: [providerId], defaultBudget: processSandboxOption.budget ?? {}, now,
+    });
+    const proxyHandler = runtime.createToolProxyHandler({ gateway, actorContextOf: (runId) => runActorContexts.get(runId) ?? null });
+    controlledWorkerAdapter = createControlledWorkerAdapter({
+      sandboxProvider: provider, modelBroker, providerId,
+      budget: processSandboxOption.budget ?? null,
+      timeoutMs: processSandboxOption.timeoutMs ?? 120000,
+      onToolRequest: proxyHandler, now,
+    });
+    adapterRegistry.register({
+      adapter: controlledWorkerAdapter, manifest: controlledWorkerAdapter.describeCapabilities(),
+      enabled: true, testOnly: true, identity: { adapterId: 'controlled-worker', identityKind: 'process-sandbox-test-only' },
     });
   }
 
@@ -734,6 +774,18 @@ export function openCommittee({
     },
     toolInvocationLookup: ({ runId }) => {
       try { return journal.listInvocations({ runId, limit: 1000 }); } catch { return []; }
+    },
+    getMembership: ({ principalId, committeeId }) => {
+      const snap = store.readSnapshot();
+      const m = snap.memberships.find((x) => x.principal_id === principalId && x.committee_id === committeeId);
+      return m ? { ...m, membershipId: m.membership_id } : null;
+    },
+    authorizeReview: ({ actorContext, work, action }) => {
+      const decision = evaluateOrganizationPolicy(store.readSnapshot(), {
+        actorContext, action,
+        resource: { type: 'work_package', id: work.workId, dataDomains: ['knowledge'] },
+      }, { now: now() });
+      return decision;
     },
     now,
   });
@@ -1229,12 +1281,22 @@ export function openCommittee({
       workGate(actorContext, 'knowledge.work.manage', input.committeeId);
       return workService.reopen({ workId: input.workId, actorRef: `principal:${actorContext.principalId}` });
     },
+    submitReview: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.review', input.committeeId);
+      return workService.submitReview({
+        workId: input.workId, actorContext, decision: input.decision ?? 'approved', comment: input.comment ?? '',
+      });
+    },
+    reviews: (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.read', input.committeeId);
+      return workService.listReviews(input.workId);
+    },
     complete: (actorContext, input = {}) => {
-      // POC-12：完成/复核需要独立的 review 动作，执行主体（Agent）默认没有
+      // POC-12.3：完成必须绑定独立 Review Record，不再接受布尔审批
       workGate(actorContext, 'knowledge.work.review', input.committeeId);
       return workService.complete({
-        workId: input.workId, actorRef: `principal:${actorContext.principalId}`,
-        reviewConfirmed: input.reviewConfirmed === true,
+        workId: input.workId, reviewId: input.reviewId ?? null,
+        actorRef: `principal:${actorContext.principalId}`,
       });
     },
     cancel: (actorContext, input = {}) => {
@@ -1325,6 +1387,8 @@ export function openCommittee({
     const activeRules = ruleRegistry.list().filter((r) => r.status === 'active').length;
     const lockState = dataDirLock ? (dataDirLock.held ? INSTANCE_LOCK_STATE.HELD : 'released') : 'disabled';
     const runtimeIntegration = loadRuntimeIntegration({ now });
+    let agentSessionCount = 0;
+    try { agentSessionCount = agentSessionStore.checkIntegrity().sessionCount; } catch { /* 未初始化 */ }
 
     return computeReadinessDimensions({
       cliState,
@@ -1338,8 +1402,10 @@ export function openCommittee({
       importsLocked: true,
       externalRuntimeVerified: runtimeIntegration.status === 'valid' && runtimeIntegration.doc?.workerTokenVerified === true && runtimeIntegration.doc?.jobMembershipVerified === true,
       sqliteEncrypted: false,
-      agentEngineReadiness: 'not_verified',
-      agentEngineDetail: 'POC-12.1 Controlled Worker 多轮 Fixture；真实 my-agent Agent Loop 未接入（旧项目只读）',
+      agentEngineReadiness: agentSessionCount > 0 ? 'verified' : 'not_verified',
+      agentEngineDetail: agentSessionCount > 0
+        ? `Committee Native Agent Engine 已有 ${agentSessionCount} 个 Session 执行证据`
+        : 'Committee Native Agent Engine 尚无 Session 执行证据',
       nativeSandboxReadiness: (() => {
         try { return probeWindowsSandbox().readiness; } catch { return 'not_verified'; }
       })(),
@@ -1777,6 +1843,8 @@ export function openCommittee({
           dispatchRun: sup.dispatchRun,
           watchRun: sup.watchRun,
           waitForRun: sup.waitForRun,
+          cancelRun: sup.cancelRun,
+          inspectRun: sup.inspectRun,
           reconcileRun: sup.reconcileRun,
         });
       })(),
@@ -1922,6 +1990,23 @@ export function openCommittee({
         capabilities: p.capabilities,
       })),
       budgetStatus: (runId) => (modelBroker ? modelBroker.getBudgetStatus(runId) : null),
+      engineReadiness: () => {
+        const bundle = (() => { try { return computeEngineBundle(); } catch { return null; } })();
+        let sessionCount = 0; let checkpointCount = 0; let integrityOk = false;
+        try { const i = agentSessionStore.checkIntegrity(); sessionCount = i.sessionCount; integrityOk = i.ok; checkpointCount = agentSessionStore.listSessions({ limit: 1000 }).filter((x) => x.lastCheckpointId).length; } catch { /* ignore */ }
+        return {
+          engineId: bundle?.engineId ?? 'committee-native-agent-engine',
+          engineVersion: bundle?.engineVersion ?? '1.0.0',
+          engineKind: bundle?.engineKind ?? 'committee_native',
+          engineBuildHash: bundle?.bundleHash ?? null,
+          committee_native_engine_readiness: bundle ? 'registered' : 'missing',
+          agent_loop_readiness: sessionCount > 0 ? 'verified_by_execution_evidence' : 'not_verified',
+          session_persistence_readiness: sessionCount > 0 && integrityOk ? 'verified' : 'not_verified',
+          checkpoint_recovery_readiness: checkpointCount > 0 ? 'evidence_available' : 'not_verified',
+          runtime_execution_readiness: (() => { const ri = loadRuntimeIntegration({ now }); return ri.status === 'valid' && ri.doc?.workerTokenVerified === true && ri.doc?.jobMembershipVerified === true ? 'verified' : 'not_verified'; })(),
+          production_readiness: 'not_ready',
+        };
+      },
       supervisor: (() => {
         const sup = createRuntimeSupervisor({ runtimeService: runtime, runStore, now });
         return Object.freeze({
@@ -1929,9 +2014,28 @@ export function openCommittee({
           dispatchRun: sup.dispatchRun,
           watchRun: sup.watchRun,
           waitForRun: sup.waitForRun,
+          cancelRun: sup.cancelRun,
+          inspectRun: sup.inspectRun,
           reconcileRun: sup.reconcileRun,
         });
       })(),
+    }),
+    agentEngines: Object.freeze({
+      list: () => agentEngineRegistry.list(),
+      get: (engineId) => agentEngineRegistry.get(engineId),
+      readiness: (options = {}) => agentEngineRegistry.readiness({
+        sessionStore: agentSessionStore,
+        runtimeEvidence: loadRuntimeIntegration({ now }),
+        checkpointRecoveryVerified: options.checkpointRecoveryVerified === true,
+      }),
+    }),
+    agentSessions: Object.freeze({
+      get: (sessionId) => agentSessionStore.getSession(sessionId),
+      list: (options) => agentSessionStore.listSessions(options),
+      events: (sessionId, options) => agentSessionStore.listEvents(sessionId, options),
+      latestCheckpoint: (sessionId) => agentCheckpointManager.latest(sessionId),
+      evaluateResume: (input) => agentCheckpointManager.evaluate(input),
+      integrity: () => agentSessionStore.checkIntegrity(),
     }),
     // POC-10：受控外部知识来源（每个方法都过 Knowledge Policy Gate）
     knowledgeSources,
@@ -1971,9 +2075,11 @@ export function openCommittee({
             .catch(() => { /* 忽略 */ });
         }
       } catch { /* 已关闭 */ }
+      try { agentSessionStore.close(); } catch { /* 已关闭 */ }
       try { authStore.close(); } catch { /* 已关闭 */ }
       try { workStore.close(); } catch { /* 已关闭 */ }
       try { knowledgeStore.close(); } catch { /* 已关闭 */ }
+      try { runtime.close(); } catch { /* 已关闭 */ }
       try { adapterRegistry.close(); } catch { /* 已关闭 */ }
       try { runStore.close(); } catch { /* 已关闭 */ }
       try { journal.close(); } catch { /* 已关闭 */ }

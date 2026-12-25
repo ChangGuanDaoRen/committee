@@ -108,7 +108,7 @@ async function main() {
     [LAUNCHER_SRC, launcherExe, ['-ladvapi32', '-luserenv', '-lkernel32']],
     [PROBE_SRC, probeExe, ['-lws2_32', '-ladvapi32']],
     [PARENT_SRC, parentExe, []],
-    [TOKEN_HELPER_SRC, path.join(BIN_DIR, 'verify-worker-token.exe'), ['-ladvapi32', '-lkernel32']],
+    [TOKEN_HELPER_SRC, path.join(BIN_DIR, 'verify-worker-token.exe'), ['-ladvapi32', '-luserenv', '-lkernel32']],
   ]) {
     const compile = run('gcc', ['-O2', '-municode', '-o', out, src, ...libs], { timeout: 180000 });
     if (compile.status !== 0) {
