@@ -52,6 +52,9 @@ jobs:
       - name: Agent engine status (Committee Native Agent Engine)
         run: npm run engine:status
 
+      - name: Legacy runtime static audit
+        run: npm run audit:legacy
+
       - name: Demos
         run: |
           npm run poc10
@@ -62,6 +65,7 @@ jobs:
           npm run poc12:1
           npm run poc12:2
           npm run poc12:3
+          npm run poc12:4
 
       - name: Whitespace check
         run: git diff --check
@@ -91,6 +95,9 @@ jobs:
       - name: Agent engine status (Committee Native Agent Engine)
         run: npm run engine:status
 
+      - name: Legacy runtime static audit
+        run: npm run audit:legacy
+
       - name: Demos
         run: |
           npm run poc10
@@ -99,6 +106,7 @@ jobs:
           npm run poc11:2
           npm run poc12
           npm run poc12:3
+          npm run poc12:4
 
       - name: Whitespace check
         run: git diff --check

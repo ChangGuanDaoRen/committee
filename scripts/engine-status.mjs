@@ -6,6 +6,7 @@ console.log(`  Engine                 ${b.engineId} ${b.engineVersion}`);
 console.log(`  Kind                   ${b.engineKind}`);
 console.log(`  Protocol               ${b.protocolVersion}`);
 console.log(`  Bundle hash            ${b.bundleHash}`);
+console.log(`  Files                  ${Object.keys(b.files).length}`);
 console.log(`  Missing files          ${b.missingFiles}`);
 console.log(`  External Runtime deps  ${b.externalRuntimeDependencies.length === 0 ? 'none' : b.externalRuntimeDependencies.join(', ')}`);
 console.log(`  Legacy Runtime         ${b.legacyRuntimeIntegrated ? 'integrated' : 'NOT_INTEGRATED（retired）'}`);

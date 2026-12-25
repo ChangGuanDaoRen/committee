@@ -1,6 +1,6 @@
 {
   "name": "committee",
-  "version": "0.12.2",
+  "version": "0.12.4",
   "private": true,
   "description": "Committee：以用户为最高治理主体、以中央委员会和多级委员会为组织结构的智能组织系统",
   "type": "module",
@@ -96,7 +96,9 @@
     "runtime:status": "node scripts/runtime-status.mjs",
     "engine:status": "node scripts/engine-status.mjs",
     "model:status": "node scripts/model-status.mjs",
-    "poc12:3": "node scripts/poc-12-3-demo.mjs"
+    "poc12:3": "node scripts/poc-12-3-demo.mjs",
+    "audit:legacy": "node scripts/audit-legacy-runtime.mjs",
+    "poc12:4": "node scripts/poc-12-4-demo.mjs"
   },
   "dependencies": {
     "@simplewebauthn/server": "14.2.1"

@@ -2,9 +2,9 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**POC-01 ~ POC-12.3 已实现，等待用户验收。**
+当前状态：**POC-01 ~ POC-12.4 已实现，等待用户验收。**
 POC-12.3 建立 **Committee Native Agent Engine**：`src/agent-engine/` 自有 Agent Loop、Context Builder、Action Schema、Model Client、Tool Registry、Session/Event Journal/Checkpoint；旧 my-agent Runtime Adapter、专属测试/Demo 已退役；Runtime Supervisor 改为持久化异步（requestRun/dispatchRun/watchRun/waitForRun/cancelRun/inspectRun/reconcileRun）；WorkPackage 完成必须绑定独立 Review Record；Windows Parent 已用 Native Helper 独立验证 Worker Token/SID 与 Job 归属。
-Windows 原生隔离组件本机 12/12 判据 PASS；`runtime-integration.json` 本机 `verificationLevel=parent-independent-win32`。但：真实模型商业 API **未调用**（Fake Provider only）；真实 Vault 写入 `live_write_not_verified`；Root 未注册；正式治理未激活；Production Import 锁定；`production_readiness = not_ready`；SQLite 未加密；Docker 安全验证 `DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE`。POC-12.3 全部使用合成组织 / 合成 Vault / Fake Provider / Process Sandbox test_only。
+Windows 原生隔离组件本机 12/12 判据 PASS；`runtime-integration.json` 本机 `verificationLevel=parent-independent-win32`。但：真实模型商业 API **未调用**（Fake Provider only）；真实 Vault 写入 `live_write_not_verified`；Root 未注册；正式治理未激活；Production Import 锁定；`production_readiness = not_ready`；SQLite 未加密；Docker 安全验证 `DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE`。POC-12.4 在 POC-12.3 基础上补齐 Parent-owned Agent Context、Model/Tool Invocation 事实关联、Checkpoint 真实恢复计划、原子 Admission/Dispatch Claim、WorkPackage Evidence Snapshot 与 Engine Bundle 白名单安装。全部使用合成组织 / 合成 Vault / Fake Provider / Process Sandbox test_only。
 
 ---
 
@@ -149,6 +149,7 @@ POC-11.1（已实现，待验收）
 | [`docs/poc/poc-12-1-agent-runtime-assurance.md`](docs/poc/poc-12-1-agent-runtime-assurance.md) | POC-12.1 运行时加固报告 |
 | [`docs/poc/poc-12-2-runtime-truth-and-engine-closure.md`](docs/poc/poc-12-2-runtime-truth-and-engine-closure.md) | POC-12.2 运行时事实闭环报告 |
 | [`docs/poc/poc-12-3-committee-native-agent-engine.md`](docs/poc/poc-12-3-committee-native-agent-engine.md) | POC-12.3 Committee Native Agent Engine 报告 |
+| [`docs/poc/poc-12-4-agent-truth-and-recovery-closure.md`](docs/poc/poc-12-4-agent-truth-and-recovery-closure.md) | POC-12.4 Agent 执行事实与恢复闭环报告 |
 | [`docs/operations/poc-12-1-acceptance-runbook.md`](docs/operations/poc-12-1-acceptance-runbook.md) | POC-12.1 验收手册 |
 | [`docs/security/poc-12-1-security-audit.md`](docs/security/poc-12-1-security-audit.md) | POC-12.1 安全审计 |
 | [`docs/operations/poc-12-acceptance-runbook.md`](docs/operations/poc-12-acceptance-runbook.md) | POC-12 验收手册 |
@@ -159,7 +160,7 @@ POC-11.1（已实现，待验收）
 | [`docs/operations/poc-11-operations-runbook.md`](docs/operations/poc-11-operations-runbook.md) | POC-11 运维手册 |
 | [`docs/operations/poc-10-operations-runbook.md`](docs/operations/poc-10-operations-runbook.md) | POC-10 运维手册 |
 | [`docs/operations/poc-09-operations-runbook.md`](docs/operations/poc-09-operations-runbook.md) | 运维手册 |
-| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-124） |
+| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-130） |
 
 ## 六、当前正在做什么
 
@@ -355,6 +356,7 @@ npm run poc10
 | POC-12.1 | RunExecutionControl、真实取消/超时清理、可信启动证明/HMAC 证据、Usage Ledger、Provider SSRF、Tool 可信参数、WorkPackage Criteria/Saga、Engine Bundle | 已实现，待验收 |
 | POC-12.2 | Parent 取消状态机、两阶段终止与 Artifact 收集、Model 请求幂等、Bridge fail-closed、Criteria 真实验证、Evidence 验证级别拆分 | 已实现，待验收 |
 | POC-12.3 | Committee Native Agent Engine、Runtime Supervisor 持久化、旧 my-agent 退役、Worker Token/Job 独立验证、Independent Review | 已实现，待验收 |
+| POC-12.4 | Parent-owned Agent Context、Model/Tool Invocation 事实、Checkpoint 恢复、原子 Admission/Dispatch Claim、WorkPackage Evidence Snapshot、Engine Bundle 白名单 | 已实现，待验收 |
 
 每一阶段开始前都需要你确认，不自动推进。
 

@@ -92,13 +92,12 @@ try {
   c.workPackages.prepare(agent, { committeeId: seed.committeeId, workId: work.workId });
   record('WorkPackage + Context Manifest', work.workId);
 
-  const sessionId = 'session-poc12-3-demo';
   const req = await c.runtimeExecution.supervisor.requestRun({
     actorContext: agent, runRequestId: 'poc12-3-demo-run', adapterId: 'controlled-worker',
     committeeId: seed.committeeId, text: '阅读合成材料，整理问题、关联资料、结论与不确定性。',
     workId: work.workId, riskLevel: 'low',
     metadata: { agentContext: {
-      sessionId, principalId: agent.principalId, committeeId: seed.committeeId, membershipId: agentMembership,
+      principalId: agent.principalId, committeeId: seed.committeeId, membershipId: agentMembership,
       workId: work.workId, allowedTools: ['knowledge.search', 'knowledge.read', 'knowledge.list'],
       allowedSources: ['vault-a'], sources: [{ sourceId: 'vault-a', path: doc.path, content: doc.content }],
       engineBuildHash: 'demo-engine-build',
@@ -121,8 +120,10 @@ try {
   const done = c.workPackages.complete(reviewer, { committeeId: seed.committeeId, workId: work.workId, reviewId: review.reviewId });
   record('WorkPackage 完成', done.status);
 
-  const session = c.agentSessions.get(sessionId);
-  const events = c.agentSessions.events(sessionId);
+  const sessionList = c.agentSessions.list();
+  const session = sessionList[0];
+  const sessionId = session?.sessionId;
+  const events = sessionId ? c.agentSessions.events(sessionId) : [];
   const checkpoint = c.agentSessions.latestCheckpoint(sessionId);
   const modelRequests = events.filter((e) => e.eventType === 'AgentModelRequestDispatched').length;
   const toolResults = events.filter((e) => e.eventType === 'AgentToolResultReceived' && e.payload?.ok === true).length;

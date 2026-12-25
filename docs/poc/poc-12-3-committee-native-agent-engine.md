@@ -1,3 +1,5 @@
+> **POC-12.4 审计补充**：POC-12.3 报告中“Checkpoint 可恢复”仅指存储/计划能力；真实 Conversation Snapshot、跨进程恢复与 `resumeFrom` 已在 POC-12.4 补齐。POC-12.3 的 `AgentToolCallAuthorized` 事件已废弃，授权事实改由 Parent Tool Journal 记录。
+
 # POC-12.3：Committee Native Agent Engine 与执行内核收口
 
 > 状态：实施完成，待用户验收（Runtime Assurance / Native Engine 分开判定）
