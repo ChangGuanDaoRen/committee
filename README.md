@@ -70,10 +70,10 @@ POC-02（已实现）
 POC-03（已实现）
   └─ Mandate / Delegation、可信 ActorContext、默认拒绝组织策略、
      独立技术门禁、Tool Gateway 双门禁、精确指纹审批、独立执行日志
-POC-04（已实现）
+POC-04（历史阶段，已退役）
   └─ Runtime Adapter 合同与 Registry、Runtime Policy Gate、独立 Run 事实域
-     （事件/投影/Outbox/Artifact）、Run Proof、Fake Adapter、
-     my-agent 独立 Worker + Bridge + Gateway-only Tool Proxy
+     （事件/投影/Outbox/Artifact）、Run Proof、Fake Adapter
+     （my-agent Worker 已被 POC-12.3 Committee Native Agent Engine 取代）
 POC-05（已实现）
   └─ Meeting / Attendance / Proposal / Vote / Decision / Minutes、
      确定性计票、候选规则版本体系、Governance Policy Gate、
@@ -165,7 +165,7 @@ POC-11.1（已实现，待验收）
 
 POC-01 ~ POC-09 已完成；POC-10、POC-11 已实现，**等待你验收**。
 
-已能做的事：注册主体、建立多级委员会（含环检测）、授予与撤销成员资格、定义与任命职务、级联撤销、签发与撤销 Mandate、建立受限委派、通过双门禁执行模拟工具、精确指纹审批、执行审计与重建、启动受控 Run、运行真实 my-agent Worker、召开会议、登记出席、提交与修订提案、开启表决、确定性计票、生成决议、起草与批准纪要、从决议签发带溯源的授权、**通过浏览器操作本地控制台（8 视图）、管理六类知识空间（含版本与内容寻址 Blob）、对旧项目做只读 dry-run 盘点**。
+已能做的事：注册主体、建立多级委员会（含环检测）、授予与撤销成员资格、定义与任命职务、级联撤销、签发与撤销 Mandate、建立受限委派、通过双门禁执行模拟工具、精确指纹审批、执行审计与重建、启动受控 Run、运行 Committee Native Agent Engine、召开会议、登记出席、提交与修订提案、开启表决、确定性计票、生成决议、起草与批准纪要、从决议签发带溯源的授权、**通过浏览器操作本地控制台（8 视图）、管理六类知识空间（含版本与内容寻址 Blob）、对旧项目做只读 dry-run 盘点**。
 
 还不能做的事：没有真实 Root 身份与凭据、没有真实模型调用、没有真实工具（全部是模拟工具）、**Worker 没有 OS 级沙箱**、**正式治理制度未激活**、**知识库无静态加密**、**未执行任何真实数据导入**、无 TLS。
 

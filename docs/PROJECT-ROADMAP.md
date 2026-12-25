@@ -135,8 +135,7 @@ POC-03 前置修复：领域服务原先分两步读状态（readProjection 再 
 - **Run Proof**：32 字节随机、Parent 只存 hash、`timingSafeEqual`、一次性。
 - **Artifact Store**：artifactId 白名单、路径越界检查、原子 rename、SHA-256 校验。
 - **Fake Adapter**：完整合同参考实现（含 Resume），故障注入。
-- **my-agent Adapter**：独立 Worker 进程直接调用 `runCoordinator`，
-  显式 `runtime={tools:[proxy]}` 与 `childRunManager:null`。
+- **Committee Native Agent Engine**：`src/agent-engine/` 自有 Agent Loop，经 Host Model Broker 调模型、经 Tool Gateway 调工具；旧 my-agent Adapter 已退役（ADR-124）。
 - **Bridge Protocol**：16 种消息、1MB 上限、严格校验、分片解码。
 - **Gateway-only Tool Proxy**：Worker 工具请求 → Parent → Tool Gateway → 模拟工具。
 
