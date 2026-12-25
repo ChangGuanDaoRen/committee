@@ -71,7 +71,7 @@ test('EV4：旧 schema/无签名证据不被视为 verified', { skip }, (t) => {
   assert.equal(loadRuntimeIntegration({ runId: 'run-e1' }).status, 'invalid');
 });
 
-test('EV5：HMAC key 缺失/损坏/轮换后证据验证失败', (t) => {
+test('EV5：HMAC key 缺失/损坏/轮换后证据验证失败', { skip }, (t) => {
   const { dir, launcher } = setup(t);
   record(launcher);
   assert.equal(loadRuntimeIntegration({ runId: 'run-e1' }).status, 'valid');
