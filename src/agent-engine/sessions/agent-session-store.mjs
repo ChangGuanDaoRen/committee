@@ -1,14 +1,27 @@
-// Agent Session Store（SQLite / node:sqlite，POC-12.4 schema v2）。
+// Agent Session Store（SQLite / node:sqlite，POC-12.5 schema v3）。
 //
-// 分工：Session（长期上下文）/ Event（追加式执行事实）/ Checkpoint（恢复快照）。
-// 数据库级约束：event/checkpoint 禁止 UPDATE/DELETE；事件 sequence 事务内分配；
-// Checkpoint 与 Session.lastCheckpointId 同事务更新。
+// 分工：
+//   agent_session        —— 长期上下文
+//   agent_event          —— 追加式执行事实
+//   agent_checkpoint     —— 恢复快照（不可变、Append-only）
+//   agent_action_snapshot—— 模型返回的 Action Envelope（不可变、Append-only）
+//   agent_model_turn     —— 每次 Model Request 的持久化状态机
+//
+// 数据库级约束：event/checkpoint/action_snapshot 禁止 UPDATE/DELETE；
+// 事件 sequence 事务内分配；Checkpoint 与 Session.lastCheckpointId 同事务更新。
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { canonicalJson } from '../contracts/canonical-json.mjs';
 
-export const AGENT_SESSION_SCHEMA_VERSION = 2;
+export const AGENT_SESSION_SCHEMA_VERSION = 3;
+export const MAX_CONVERSATION_SNAPSHOT_BYTES = 512 * 1024;
+export const MODEL_TURN_STATES = Object.freeze([
+  'prepared', 'dispatch_started', 'response_received', 'action_persisted',
+  'action_applied', 'settled', 'outcome_unknown', 'failed',
+]);
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS agent_session (
   session_id TEXT PRIMARY KEY,
@@ -38,10 +51,11 @@ CREATE TABLE IF NOT EXISTS agent_event (
 CREATE INDEX IF NOT EXISTS idx_agent_event_session ON agent_event(session_id, sequence);
 CREATE TABLE IF NOT EXISTS agent_checkpoint (
   checkpoint_id TEXT PRIMARY KEY,
-  schema_version INTEGER NOT NULL DEFAULT 2,
+  schema_version INTEGER NOT NULL DEFAULT 3,
   session_id TEXT NOT NULL,
   run_id TEXT NOT NULL,
   agent_principal_id TEXT,
+  membership_id TEXT,
   committee_id TEXT,
   work_id TEXT,
   turn INTEGER NOT NULL,
@@ -51,12 +65,20 @@ CREATE TABLE IF NOT EXISTS agent_checkpoint (
   context_snapshot_hash TEXT,
   conversation_hash TEXT,
   conversation_snapshot_json TEXT,
+  snapshot_hash TEXT,
   completed_tool_ids_json TEXT NOT NULL,
   tool_invocation_refs_json TEXT NOT NULL DEFAULT '[]',
+  tool_call_invocations_json TEXT NOT NULL DEFAULT '[]',
   tool_results_json TEXT NOT NULL DEFAULT '[]',
   settled_model_request_ids_json TEXT NOT NULL,
   unsettled_model_request_ids_json TEXT NOT NULL DEFAULT '[]',
   pending_tool_invocation_ids_json TEXT NOT NULL DEFAULT '[]',
+  pending_action_json TEXT,
+  pending_action_hash TEXT,
+  pending_action_turn INTEGER,
+  action_snapshot_id TEXT,
+  action_hash TEXT,
+  response_hash TEXT,
   budget_json TEXT NOT NULL,
   deadline_at INTEGER,
   engine_build_hash TEXT,
@@ -64,6 +86,37 @@ CREATE TABLE IF NOT EXISTS agent_checkpoint (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_agent_checkpoint_session ON agent_checkpoint(session_id, created_at);
+CREATE TABLE IF NOT EXISTS agent_action_snapshot (
+  snapshot_id TEXT PRIMARY KEY,
+  request_id TEXT NOT NULL UNIQUE,
+  session_id TEXT NOT NULL,
+  run_id TEXT,
+  turn INTEGER NOT NULL,
+  action_type TEXT NOT NULL,
+  action_json TEXT NOT NULL,
+  action_hash TEXT NOT NULL,
+  response_hash TEXT NOT NULL,
+  engine_build_hash TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_action_request ON agent_action_snapshot(request_id);
+CREATE TABLE IF NOT EXISTS agent_model_turn (
+  request_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  run_id TEXT,
+  turn INTEGER NOT NULL,
+  state TEXT NOT NULL,
+  provider_result_state TEXT,
+  response_ref TEXT,
+  response_hash TEXT,
+  action_snapshot_id TEXT,
+  action_hash TEXT,
+  usage_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  settled_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_agent_model_turn_session ON agent_model_turn(session_id, turn);
 CREATE TABLE IF NOT EXISTS agent_session_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS agent_event_no_update BEFORE UPDATE ON agent_event
   BEGIN SELECT RAISE(ABORT, 'agent_event is append-only'); END;
@@ -73,9 +126,16 @@ CREATE TRIGGER IF NOT EXISTS agent_checkpoint_no_update BEFORE UPDATE ON agent_c
   BEGIN SELECT RAISE(ABORT, 'agent_checkpoint is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS agent_checkpoint_no_delete BEFORE DELETE ON agent_checkpoint
   BEGIN SELECT RAISE(ABORT, 'agent_checkpoint is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS agent_action_snapshot_no_update BEFORE UPDATE ON agent_action_snapshot
+  BEGIN SELECT RAISE(ABORT, 'agent_action_snapshot is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS agent_action_snapshot_no_delete BEFORE DELETE ON agent_action_snapshot
+  BEGIN SELECT RAISE(ABORT, 'agent_action_snapshot is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS agent_model_turn_no_delete BEFORE DELETE ON agent_model_turn
+  BEGIN SELECT RAISE(ABORT, 'agent_model_turn cannot be deleted'); END;
 `;
 
 function nowIso() { return new Date().toISOString(); }
+function sha256(text) { return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex'); }
 
 export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
   if (!file) throw new Error('AgentSessionStore 路径不能为空');
@@ -84,16 +144,19 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
   db.exec('PRAGMA journal_mode = WAL');
   db.exec('PRAGMA foreign_keys = ON');
   db.exec(SCHEMA);
-  // v1 → v2 兼容迁移：旧库补列（只加不改，历史保留）
+  // v1/v2 → v3 兼容迁移：旧库补列（只加不改，历史保留）
   const cols = new Set(db.prepare('PRAGMA table_info(agent_checkpoint)').all().map((r) => r.name));
   for (const [name, type] of [
-    ['schema_version', 'INTEGER NOT NULL DEFAULT 1'], ['agent_principal_id', 'TEXT'], ['committee_id', 'TEXT'],
-    ['work_id', 'TEXT'], ['context_manifest_id', 'TEXT'], ['context_manifest_hash', 'TEXT'],
-    ['context_snapshot_hash', 'TEXT'], ['conversation_snapshot_json', 'TEXT'],
+    ['schema_version', 'INTEGER NOT NULL DEFAULT 1'], ['agent_principal_id', 'TEXT'], ['membership_id', 'TEXT'],
+    ['committee_id', 'TEXT'], ['work_id', 'TEXT'], ['context_manifest_id', 'TEXT'], ['context_manifest_hash', 'TEXT'],
+    ['context_snapshot_hash', 'TEXT'], ['conversation_snapshot_json', 'TEXT'], ['snapshot_hash', 'TEXT'],
     ['tool_invocation_refs_json', "TEXT NOT NULL DEFAULT '[]'"],
+    ['tool_call_invocations_json', "TEXT NOT NULL DEFAULT '[]'"],
     ['tool_results_json', "TEXT NOT NULL DEFAULT '[]'"],
     ['unsettled_model_request_ids_json', "TEXT NOT NULL DEFAULT '[]'"],
     ['pending_tool_invocation_ids_json', "TEXT NOT NULL DEFAULT '[]'"],
+    ['pending_action_json', 'TEXT'], ['pending_action_hash', 'TEXT'], ['pending_action_turn', 'INTEGER'],
+    ['action_snapshot_id', 'TEXT'], ['action_hash', 'TEXT'], ['response_hash', 'TEXT'],
   ]) {
     if (!cols.has(name)) db.exec(`ALTER TABLE agent_checkpoint ADD COLUMN ${name} ${type}`);
   }
@@ -179,33 +242,172 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     }));
   }
 
+  // ---- Model Action Snapshot（Append-only）----
+
+  function saveActionSnapshot({
+    snapshotId = `act-${crypto.randomBytes(10).toString('hex')}`, requestId, sessionId, runId = null,
+    turn, action, responseHash, engineBuildHash = null, createdAt = nowIso(),
+  }) {
+    if (typeof requestId !== 'string' || requestId === '') throw new Error('Action Snapshot 需要 requestId');
+    if (typeof sessionId !== 'string' || sessionId === '') throw new Error('Action Snapshot 需要 sessionId');
+    if (!Number.isInteger(turn) || turn < 1) throw new Error('Action Snapshot 需要合法 turn');
+    if (!action || typeof action !== 'object' || typeof action.type !== 'string') throw new Error('Action Snapshot 需要合法 Action');
+    if (typeof responseHash !== 'string' || !/^[0-9a-f]{64}$/.test(responseHash)) throw new Error('Action Snapshot 需要合法 responseHash');
+    const actionJson = canonicalJson(action);
+    const actionHash = sha256(actionJson);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const prior = db.prepare('SELECT * FROM agent_action_snapshot WHERE request_id=?').get(requestId);
+      if (prior) {
+        db.exec('COMMIT');
+        if (prior.action_hash !== actionHash || prior.session_id !== sessionId) {
+          throw new Error(`Action Snapshot 冲突：${requestId}`);
+        }
+        return rowToActionSnapshot(prior);
+      }
+      db.prepare(`INSERT INTO agent_action_snapshot
+        (snapshot_id, request_id, session_id, run_id, turn, action_type, action_json, action_hash, response_hash, engine_build_hash, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
+        snapshotId, requestId, sessionId, runId, turn, action.type, actionJson, actionHash,
+        responseHash, engineBuildHash, createdAt,
+      );
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+    return getActionSnapshot(requestId);
+  }
+
+  function rowToActionSnapshot(row) {
+    return {
+      snapshotId: row.snapshot_id, requestId: row.request_id, sessionId: row.session_id, runId: row.run_id,
+      turn: row.turn, actionType: row.action_type, action: JSON.parse(row.action_json),
+      actionHash: row.action_hash, responseHash: row.response_hash,
+      engineBuildHash: row.engine_build_hash, createdAt: row.created_at,
+    };
+  }
+
+  function getActionSnapshot(requestId) {
+    const row = db.prepare('SELECT * FROM agent_action_snapshot WHERE request_id=?').get(requestId);
+    return row ? rowToActionSnapshot(row) : null;
+  }
+
+  function getActionSnapshotById(snapshotId) {
+    const row = db.prepare('SELECT * FROM agent_action_snapshot WHERE snapshot_id=?').get(snapshotId);
+    return row ? rowToActionSnapshot(row) : null;
+  }
+
+  // ---- Model Turn State（持久化状态机）----
+
+  function upsertModelTurn({
+    requestId, sessionId, runId = null, turn, state,
+    providerResultState = null, responseRef = null, responseHash = null,
+    actionSnapshotId = null, actionHash = null, usage = null, settledAt = null,
+  }) {
+    if (typeof requestId !== 'string' || requestId === '') throw new Error('Model Turn 需要 requestId');
+    if (!MODEL_TURN_STATES.includes(state)) throw new Error(`非法 Model Turn 状态：${state}`);
+    const at = nowIso();
+    const existing = getModelTurn(requestId);
+    if (!existing) {
+      db.prepare(`INSERT INTO agent_model_turn
+        (request_id, session_id, run_id, turn, state, provider_result_state, response_ref, response_hash,
+         action_snapshot_id, action_hash, usage_json, created_at, updated_at, settled_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        requestId, sessionId, runId, turn, state, providerResultState, responseRef, responseHash,
+        actionSnapshotId, actionHash, usage === null ? null : canonicalJson(usage), at, at, settledAt,
+      );
+      return getModelTurn(requestId);
+    }
+    // 状态单调推进：后到达的旧事件（异步事件泵）不能把状态回退
+    const rank = { prepared: 0, dispatch_started: 1, response_received: 2, action_persisted: 3, action_applied: 4, settled: 5, failed: 6, outcome_unknown: 6 };
+    const nextRank = rank[state] ?? 0;
+    const existingRank = rank[existing.state] ?? 0;
+    const effectiveState = (existing.state === 'settled' || existing.state === 'failed' || existing.state === 'outcome_unknown')
+      ? existing.state
+      : (nextRank >= existingRank ? state : existing.state);
+    db.prepare(`UPDATE agent_model_turn SET state=?, provider_result_state=COALESCE(?, provider_result_state),
+      response_ref=COALESCE(?, response_ref), response_hash=COALESCE(?, response_hash),
+      action_snapshot_id=COALESCE(?, action_snapshot_id), action_hash=COALESCE(?, action_hash),
+      usage_json=COALESCE(?, usage_json), updated_at=?, settled_at=COALESCE(?, settled_at)
+      WHERE request_id=?`).run(
+      effectiveState, providerResultState, responseRef, responseHash, actionSnapshotId, actionHash,
+      usage === null ? null : canonicalJson(usage), at, settledAt, requestId,
+    );
+    return getModelTurn(requestId);
+  }
+
+  function rowToModelTurn(row) {
+    return {
+      requestId: row.request_id, sessionId: row.session_id, runId: row.run_id, turn: row.turn,
+      state: row.state, providerResultState: row.provider_result_state, responseRef: row.response_ref,
+      responseHash: row.response_hash, actionSnapshotId: row.action_snapshot_id, actionHash: row.action_hash,
+      usage: row.usage_json ? JSON.parse(row.usage_json) : null,
+      createdAt: row.created_at, updatedAt: row.updated_at, settledAt: row.settled_at,
+    };
+  }
+
+  function getModelTurn(requestId) {
+    const row = db.prepare('SELECT * FROM agent_model_turn WHERE request_id=?').get(requestId);
+    return row ? rowToModelTurn(row) : null;
+  }
+
+  function listModelTurns(sessionId) {
+    return db.prepare('SELECT * FROM agent_model_turn WHERE session_id=? ORDER BY turn ASC, rowid ASC').all(sessionId).map(rowToModelTurn);
+  }
+
+  // ---- Checkpoint ----
+
   function saveCheckpoint({
     checkpointId = `ckpt-${crypto.randomBytes(10).toString('hex')}`, sessionId, runId, turn, state,
-    agentPrincipalId = null, committeeId = null, workId = null,
+    agentPrincipalId = null, membershipId = null, committeeId = null, workId = null,
     contextManifestId = null, contextManifestHash = null, contextSnapshotHash = null,
     contextManifestRef = null, conversationHash = null, conversationSnapshot = null,
-    completedToolCallIds = [], toolInvocationRefs = [], toolResults = [], settledModelRequestIds = [],
-    unsettledRequestIds = [], pendingToolInvocationIds = [], budgetSnapshot = {},
-    deadlineAt = null, engineBuildHash = null, phase = null,
+    completedToolCallIds = [], toolInvocationRefs = [], toolCallInvocations = [], toolResults = [],
+    settledModelRequestIds = [], unsettledRequestIds = [], pendingToolInvocationIds = [],
+    pendingAction = null, actionSnapshotId = null, actionHash = null, responseHash = null,
+    budgetSnapshot = {}, deadlineAt = null, engineBuildHash = null, phase = null,
   }) {
     const createdAt = nowIso();
-    const snapshotJson = conversationSnapshot === null ? null : JSON.stringify(conversationSnapshot);
-    if (snapshotJson && Buffer.byteLength(snapshotJson, 'utf8') > 256 * 1024) {
-      throw new Error('Conversation Snapshot 超过 256KB 上限，拒绝写入普通 Session Store');
+    let snapshotJson = null;
+    let snapshotHash = null;
+    let effectiveConversationHash = conversationHash ?? null;
+    if (conversationSnapshot !== null && conversationSnapshot !== undefined) {
+      snapshotJson = JSON.stringify(conversationSnapshot);
+      if (Buffer.byteLength(snapshotJson, 'utf8') > MAX_CONVERSATION_SNAPSHOT_BYTES) {
+        throw new Error('Conversation Snapshot 超过上限，拒绝静默截断');
+      }
+      snapshotHash = sha256(snapshotJson);
+      if (effectiveConversationHash && effectiveConversationHash !== snapshotHash) {
+        throw new Error('Conversation Hash 与实际 Snapshot 不一致');
+      }
+      effectiveConversationHash = snapshotHash;
+    }
+    let pendingActionJson = null;
+    let pendingActionHash = null;
+    let pendingActionTurn = null;
+    if (pendingAction) {
+      pendingActionJson = canonicalJson(pendingAction);
+      pendingActionHash = sha256(pendingActionJson);
+      pendingActionTurn = Number.isInteger(pendingAction.turn) ? pendingAction.turn : turn;
     }
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare(`INSERT INTO agent_checkpoint
-        (checkpoint_id, schema_version, session_id, run_id, agent_principal_id, committee_id, work_id,
+        (checkpoint_id, schema_version, session_id, run_id, agent_principal_id, membership_id, committee_id, work_id,
          turn, state, context_manifest_id, context_manifest_hash, context_snapshot_hash,
-         conversation_hash, conversation_snapshot_json, completed_tool_ids_json, tool_invocation_refs_json, tool_results_json,
+         conversation_hash, conversation_snapshot_json, snapshot_hash,
+         completed_tool_ids_json, tool_invocation_refs_json, tool_call_invocations_json, tool_results_json,
          settled_model_request_ids_json, unsettled_model_request_ids_json, pending_tool_invocation_ids_json,
+         pending_action_json, pending_action_hash, pending_action_turn, action_snapshot_id, action_hash, response_hash,
          budget_json, deadline_at, engine_build_hash, phase, created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-        checkpointId, AGENT_SESSION_SCHEMA_VERSION, sessionId, runId, agentPrincipalId, committeeId, workId,
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        checkpointId, AGENT_SESSION_SCHEMA_VERSION, sessionId, runId, agentPrincipalId, membershipId, committeeId, workId,
         turn, state, contextManifestId, contextManifestHash, contextSnapshotHash,
-        conversationHash, snapshotJson, JSON.stringify(completedToolCallIds), JSON.stringify(toolInvocationRefs), JSON.stringify(toolResults),
+        effectiveConversationHash, snapshotJson, snapshotHash,
+        JSON.stringify(completedToolCallIds), JSON.stringify(toolInvocationRefs), JSON.stringify(toolCallInvocations), JSON.stringify(toolResults),
         JSON.stringify(settledModelRequestIds), JSON.stringify(unsettledRequestIds), JSON.stringify(pendingToolInvocationIds),
+        pendingActionJson, pendingActionHash, pendingActionTurn, actionSnapshotId, actionHash, responseHash,
         JSON.stringify(budgetSnapshot), deadlineAt, engineBuildHash, phase, createdAt,
       );
       db.prepare('UPDATE agent_session SET last_checkpoint_id=?, context_manifest_ref=?, current_run_id=?, updated_at=? WHERE session_id=?')
@@ -232,18 +434,27 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     return {
       checkpointId: row.checkpoint_id, schemaVersion: row.schema_version,
       sessionId: row.session_id, runId: row.run_id,
-      agentPrincipalId: row.agent_principal_id, committeeId: row.committee_id, workId: row.work_id,
+      agentPrincipalId: row.agent_principal_id, membershipId: row.membership_id,
+      committeeId: row.committee_id, workId: row.work_id,
       turn: row.turn, state: row.state,
       contextManifestId: row.context_manifest_id, contextManifestHash: row.context_manifest_hash,
       contextSnapshotHash: row.context_snapshot_hash, contextManifestRef: row.context_manifest_ref,
       conversationHash: row.conversation_hash,
       conversationSnapshot: row.conversation_snapshot_json ? JSON.parse(row.conversation_snapshot_json) : null,
+      snapshotHash: row.snapshot_hash ?? null,
       completedToolCallIds: JSON.parse(row.completed_tool_ids_json),
       toolInvocationRefs: JSON.parse(row.tool_invocation_refs_json ?? '[]'),
+      toolCallInvocations: JSON.parse(row.tool_call_invocations_json ?? '[]'),
       toolResults: JSON.parse(row.tool_results_json ?? '[]'),
       settledModelRequestIds: JSON.parse(row.settled_model_request_ids_json),
       unsettledRequestIds: JSON.parse(row.unsettled_model_request_ids_json ?? '[]'),
       pendingToolInvocationIds: JSON.parse(row.pending_tool_invocation_ids_json ?? '[]'),
+      pendingAction: row.pending_action_json ? JSON.parse(row.pending_action_json) : null,
+      pendingActionHash: row.pending_action_hash ?? null,
+      pendingActionTurn: row.pending_action_turn ?? null,
+      actionSnapshotId: row.action_snapshot_id ?? null,
+      actionHash: row.action_hash ?? null,
+      responseHash: row.response_hash ?? null,
       budgetSnapshot: JSON.parse(row.budget_json), deadlineAt: row.deadline_at,
       engineBuildHash: row.engine_build_hash, phase: row.phase, createdAt: row.created_at,
     };
@@ -255,15 +466,30 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     if (orphans.length > 0) problems.push({ type: 'MISSING_CHECKPOINT', sessionIds: orphans.map((r) => r.session_id) });
     const dup = db.prepare('SELECT session_id, sequence, COUNT(*) n FROM agent_event GROUP BY session_id, sequence HAVING n>1').all();
     if (dup.length > 0) problems.push({ type: 'DUPLICATE_SEQUENCE', count: dup.length });
+    const badSnapshot = db.prepare('SELECT checkpoint_id, conversation_hash, snapshot_hash FROM agent_checkpoint WHERE snapshot_hash IS NOT NULL AND conversation_hash IS NOT NULL AND snapshot_hash != conversation_hash').all();
+    if (badSnapshot.length > 0) problems.push({ type: 'SNAPSHOT_HASH_MISMATCH', count: badSnapshot.length });
+    const badAction = db.prepare('SELECT checkpoint_id FROM agent_checkpoint WHERE action_snapshot_id IS NOT NULL AND action_snapshot_id NOT IN (SELECT snapshot_id FROM agent_action_snapshot)').all();
+    if (badAction.length > 0) problems.push({ type: 'MISSING_ACTION_SNAPSHOT', count: badAction.length });
     return {
       ok: problems.length === 0, problems,
       schemaVersion: AGENT_SESSION_SCHEMA_VERSION,
       sessionCount: db.prepare('SELECT COUNT(*) n FROM agent_session').get().n,
       eventCount: db.prepare('SELECT COUNT(*) n FROM agent_event').get().n,
       checkpointCount: db.prepare('SELECT COUNT(*) n FROM agent_checkpoint').get().n,
+      actionSnapshotCount: db.prepare('SELECT COUNT(*) n FROM agent_action_snapshot').get().n,
+      modelTurnCount: db.prepare('SELECT COUNT(*) n FROM agent_model_turn').get().n,
     };
   }
 
   function close() { db.close(); }
-  return { schemaVersion: AGENT_SESSION_SCHEMA_VERSION, upsertSession, getSession, listSessions, appendEvent, listEvents, saveCheckpoint, getCheckpoint, latestCheckpoint, checkIntegrity, close, __rawDatabaseForTests: db };
+  return {
+    schemaVersion: AGENT_SESSION_SCHEMA_VERSION,
+    upsertSession, getSession, listSessions,
+    appendEvent, listEvents,
+    saveActionSnapshot, getActionSnapshot, getActionSnapshotById,
+    upsertModelTurn, getModelTurn, listModelTurns,
+    saveCheckpoint, getCheckpoint, latestCheckpoint,
+    checkIntegrity, close,
+    __rawDatabaseForTests: db,
+  };
 }

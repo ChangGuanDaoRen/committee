@@ -10,7 +10,7 @@ export const AGENT_STATES = Object.freeze([
 const TRANSITIONS = Object.freeze({
   created: ['context_building', 'failed', 'cancelled'],
   context_building: ['ready', 'failed', 'cancelled'],
-  ready: ['model_requesting', 'completed', 'failed', 'cancelled'],
+  ready: ['model_requesting', 'awaiting_tool', 'processing_tool_result', 'continuing', 'completed', 'failed', 'cancelled'],
   model_requesting: ['awaiting_tool', 'processing_tool_result', 'continuing', 'completed', 'failed', 'cancelled', 'outcome_unknown'],
   awaiting_tool: ['processing_tool_result', 'failed', 'cancelled', 'outcome_unknown'],
   processing_tool_result: ['continuing', 'model_requesting', 'failed', 'cancelled', 'outcome_unknown'],

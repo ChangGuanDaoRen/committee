@@ -9,12 +9,12 @@ export const NATIVE_ENGINE_VERSION = '1.0.0';
 
 export function createAgentEngine({
   modelClient, toolInvoker, tools = [], limits = {}, onEvent = () => {}, checkpoint = async () => {},
-  engineBuildHash = null, contextBudget = {}, now = () => Date.now(),
+  engineBuildHash = null, contextBudget = {}, now = () => Date.now(), toolReconcile = null,
 } = {}) {
   const toolRegistry = createAgentToolRegistry({ tools });
   const contextBuilder = createContextBuilder({ budget: contextBudget, now });
   const loop = createAgentLoop({
-    modelClient, toolInvoker, contextBuilder, toolRegistry, limits, now, onEvent, checkpoint,
+    modelClient, toolInvoker, contextBuilder, toolRegistry, limits, now, onEvent, checkpoint, toolReconcile,
   });
 
   return Object.freeze({
