@@ -14,9 +14,9 @@
 |---|---|
 | 基线 | `200aa553566f2d0495768a81ff8ea586b3096960` |
 | 分支 | `feat/poc-12-2-runtime-truth-and-engine-closure` |
-| 最终 HEAD | `PENDING` |
-| 提交列表 | `a36028e` → `130ec7a` → `8ffb370` → `563f2a8` → `PENDING`（本轮补齐） |
-| 变更统计 | 见 `git diff --stat 200aa55..HEAD`（代码/测试/文档/CI） |
+| 最终 HEAD | `d07bb852a1bb1123b415c62e977dd3320e552776` |
+| 提交列表 | `a36028e` → `130ec7a` → `8ffb370` → `563f2a8` → `e42c11f`（补齐 Native Helper/ Supervisor/故障注入）→ `b5dd5c9`（文档）→ `d07bb85`（Linux skip 修正） |
+| 变更统计 | 43 files, +1668 / −211（200aa55..d07bb85） |
 | 未提交文件 | 0（交付时） |
 
 ## B. 已修复缺陷与复现
@@ -62,14 +62,14 @@ Windows AppContainer 集成 6/6 PASS。
 
 ## E. GitHub Actions
 
-**HEAD `8ffb370` 的 POC-12.2 非 Docker Workflow（全部 success）：**
-https://github.com/ChangGuanDaoRen/committee/actions/runs/51595541186
+**HEAD `d07bb85` 的 POC-12.2 非 Docker Workflow（全部 success）：**
+https://github.com/ChangGuanDaoRen/committee/actions/runs/51692929323
 
 | Job | 结果 | 链接 |
 |---|---|---|
-| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51595541186/job/159471210137 |
-| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51595541186/job/159471209898 |
-| Docker scope notice | success（仅范围声明） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51595541186/job/159471209610 |
+| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51692929323/job/159795533575 |
+| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51692929323/job/159795533321 |
+| Docker scope notice | success（仅范围声明） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51692929323/job/159795533613 |
 
 Windows 全步骤 success：Non-docker tests → DPAPI → MinGW → 12 项 native sandbox → sandbox status → AppContainer integration → runtime status → engine status → demos（含 `poc12:2`）→ `git diff --check`。Linux 明确 not_applicable。
 
