@@ -158,4 +158,31 @@ CI 执行 `npm run audit:legacy`。
 ## 十三、Git
 
 - 分支：`feat/poc-12-4-agent-truth-and-recovery-closure`
-- 最终 HEAD 与提交：见最终回填。
+- 代码完成提交：
+  - `c52b516` feat(agent-engine): checkpoint v2 snapshots, request IDs and resume replay
+  - `269628d` feat(runtime): parent-owned context, atomic admission and invocation evidence
+  - `6c68234` test(poc-12.4): cover context authority, checkpoint recovery, admission and UNKNOWN
+  - `9067721` docs(poc-12.4): report, architecture, security, runbook, ADR-125..130 and CI
+- 代码完成 HEAD：`90677218ac26849b388895c053148284bc42eb24`（后续仅文档回填提交，不改变代码）
+
+## 十四、CI（代码完成提交 `9067721`）
+
+POC-12.2 非 Docker Workflow：https://github.com/ChangGuanDaoRen/committee/actions/runs/51774951585
+
+| Job | 结果 | 链接 |
+|---|---|---|
+| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51774951585/job/160060846265 |
+| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51774951585/job/160060846367 |
+| Docker scope notice | success（仅范围声明） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51774951585/job/160060846035 |
+
+Windows 实际执行：Non-docker tests（含真实 AppContainer Integration、WorkPackage → Run → Review）→ DPAPI → MinGW → 12 项 native sandbox → runtime/engine status → `audit:legacy` → 全部 demos（含 `poc12:3`/`poc12:4`）→ `git diff --check`。
+
+POC-09 CI：https://github.com/ChangGuanDaoRen/committee/actions/runs/51774951607
+
+| Job | 结果 | 说明 |
+|---|---|---|
+| Windows platform (DPAPI) | success | — |
+| Linux unit + integration | failure | 既有 Docker 相关失败保留 |
+| Linux Docker (real containers) | failure | 既有真实失败保留：DNS 未隔离、`/proc/1/root/etc/shadow` 可见等 |
+
+Docker 失败未修绿、未跳过、未放宽断言。
