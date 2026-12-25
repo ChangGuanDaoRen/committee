@@ -84,6 +84,17 @@ try {
 
   const seed = c.bootstrap.seedSyntheticOrganization();
   const rootCtx = await c.authenticator.authenticate({ principalId: seed.rootPrincipal });
+  // 独立复核人（POC-12.3：完成必须绑定 Review Record）
+  c.commands.registerPrincipal(rootCtx, { principalId: 'demo-reviewer', kind: 'service', displayName: '独立复核人' });
+  const reviewerMembership = c.commands.grantMembership(rootCtx, { principalId: 'demo-reviewer', committeeId: seed.committeeId }).payload.membershipId;
+  c.commands.issueMandate(rootCtx, {
+    granteePrincipalId: 'demo-reviewer', committeeId: seed.committeeId, membershipId: reviewerMembership,
+    actions: ['knowledge.work.read', 'knowledge.work.review'], toolIds: [],
+    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: [] },
+    constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
+    validFrom: new Date().toISOString(), expiresAt: new Date(Date.now() + 3600000).toISOString(),
+  });
+  const reviewerCtx = await c.authenticator.authenticate({ principalId: 'demo-reviewer' });
 
   // Root 追加知识授权
   const now = Date.now();
@@ -252,7 +263,8 @@ try {
   group(16, '提交评审并完成 WorkPackage');
   const review = c.workPackages.submitForReview(rootCtx, { committeeId: seed.committeeId, workId: work.workId });
   kv('状态', review.status);
-  const done = c.workPackages.complete(rootCtx, { committeeId: seed.committeeId, workId: work.workId });
+  const independent = c.workPackages.submitReview(reviewerCtx, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved' });
+  const done = c.workPackages.complete(reviewerCtx, { committeeId: seed.committeeId, workId: work.workId, reviewId: independent.reviewId });
   kv('最终状态', done.status);
 
   group(17, '审计链（work_event）');
