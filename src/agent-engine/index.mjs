@@ -1,0 +1,22 @@
+// Committee Native Agent Engine 公共入口。
+export { createAgentEngine, NATIVE_ENGINE_ID, NATIVE_ENGINE_VERSION } from './engine/agent-engine.mjs';
+export { createAgentLoop } from './engine/agent-loop.mjs';
+export { createEngineRegistry } from './engine/engine-registry.mjs';
+export { createExecutionStateMachine, AGENT_STATES } from './engine/execution-state-machine.mjs';
+export { createTurnController } from './engine/turn-controller.mjs';
+export { createContextBuilder } from './context/context-builder.mjs';
+export { createContextBudget, estimateTokens, DEFAULT_CONTEXT_BUDGET } from './context/context-budget.mjs';
+export { assembleConversation } from './context/conversation-assembler.mjs';
+export { createModelClient, createBridgeModelClient } from './model/model-client.mjs';
+export { normalizeModelResponse } from './model/model-response-normalizer.mjs';
+export { parseAction, validateAction } from './model/structured-output-parser.mjs';
+export { createAgentToolRegistry } from './tools/agent-tool-registry.mjs';
+export { validateToolCall } from './tools/tool-call-validator.mjs';
+export { normalizeToolResult } from './tools/tool-result-normalizer.mjs';
+export { createAgentSession, SESSION_STATUSES } from './sessions/agent-session.mjs';
+export { openAgentSessionStore } from './sessions/agent-session-store.mjs';
+export { createCheckpointManager } from './sessions/checkpoint-manager.mjs';
+export { composeSystemPolicy, SYSTEM_POLICY_VERSION } from './prompts/system-policy.mjs';
+export { composePrompt } from './prompts/prompt-composer.mjs';
+export * from './contracts/engine-contracts.mjs';
+export * from './contracts/engine-errors.mjs';

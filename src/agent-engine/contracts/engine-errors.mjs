@@ -1,0 +1,26 @@
+// Committee Native Agent Engine 错误类型。
+export class AgentEngineError extends Error {
+  constructor(message, { code = 'AGENT_ENGINE_ERROR', details = null, cause = null } = {}) {
+    super(message, { cause });
+    this.name = 'AgentEngineError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export const ENGINE_ERROR = Object.freeze({
+  INVALID_ACTION: 'AGENT_ACTION_INVALID',
+  ACTION_UNKNOWN_TYPE: 'AGENT_ACTION_UNKNOWN_TYPE',
+  ACTION_TOO_LARGE: 'AGENT_ACTION_TOO_LARGE',
+  TOOL_NOT_ALLOWED: 'AGENT_TOOL_NOT_ALLOWED',
+  TOOL_UNKNOWN: 'AGENT_TOOL_UNKNOWN',
+  TOOL_DENIED: 'AGENT_TOOL_DENIED',
+  TOOL_OUTCOME_UNKNOWN: 'AGENT_TOOL_OUTCOME_UNKNOWN',
+  MODEL_FAILED: 'AGENT_MODEL_FAILED',
+  MODEL_TIMEOUT: 'AGENT_MODEL_TIMEOUT',
+  BUDGET_EXHAUSTED: 'AGENT_BUDGET_EXHAUSTED',
+  STATE_TRANSITION_INVALID: 'AGENT_STATE_TRANSITION_INVALID',
+  CANCELLED: 'AGENT_CANCELLED',
+  CHECKPOINT_INVALID: 'AGENT_CHECKPOINT_INVALID',
+  CONTEXT_INVALID: 'AGENT_CONTEXT_INVALID',
+});
