@@ -49,3 +49,10 @@ Ledger 按 `reserved → dispatch_started → settled/failed/unknown` 持久化�
   因此 `external_runtime_execution_readiness` 不再因 launcher-reported 自动 ok，
   如实保持 `os_isolation_unverified`；`native_windows_sandbox_readiness` 仍为组件级 12/12 verified。
 - Execution Build Manifest 覆盖全部影响执行安全边界的模块。
+
+## 6. Runtime Supervisor（已实现）
+
+`runtimeExecution.supervisor` 提供 `requestRun` / `dispatchRun` / `watchRun` /
+`waitForRun` / `reconcileRun`，把 Run 创建与 Adapter 执行等待解耦；`startRun`
+保留为兼容包装器。`reconcileRun` 对 Dispatching/Accepted/Running 的 Run 只报告
+隔离（quarantine_unknown），绝不自动重新派发。

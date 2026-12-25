@@ -14,8 +14,8 @@
 |---|---|
 | 基线 | `200aa553566f2d0495768a81ff8ea586b3096960` |
 | 分支 | `feat/poc-12-2-runtime-truth-and-engine-closure` |
-| 最终 HEAD | `8ffb370288733944add14e52d19a2cec407ea9bc` |
-| 提交列表 | `a36028e` Runtime 事实修复 → `130ec7a` 文档/ADR → `8ffb370` CI 更新 |
+| 最终 HEAD | `PENDING` |
+| 提交列表 | `a36028e` → `130ec7a` → `8ffb370` → `563f2a8` → `PENDING`（本轮补齐） |
 | 变更统计 | 见 `git diff --stat 200aa55..HEAD`（代码/测试/文档/CI） |
 | 未提交文件 | 0（交付时） |
 
@@ -45,18 +45,20 @@ cancellation_confirmed`（或 `cancellation_unknown` → `outcome_unknown`）。
 ## D. 测试矩阵
 
 本机 Windows 10（19044）：`npm run sandbox:windows:test` 12/12 PASS；
-`npm run test:non-docker` **1306 tests / 1306 pass / 0 fail / 0 skip**；
+`npm run test:non-docker` **1311 tests / 1311 pass / 0 fail / 0 skip**；
 Windows AppContainer 集成 6/6 PASS。
 
 | 类别 | 测试数 | Pass | Fail | Skip |
 |---|---:|---:|---:|---:|
-| Non-Docker | 1306 | 1306 | 0 | 0 |
-| Runtime Lifecycle / Cancel | 6 | 6 | 0 | 0 |
+| Non-Docker | 1311 | 1311 | 0 | 0 |
+| Runtime Lifecycle / Cancel | 8 | 8 | 0 | 0 |
 | Bridge Fail-Closed | 3 | 3 | 0 | 0 |
-| Broker Idempotency / Ledger | 19 | 19 | 0 | 0 |
+| Broker Idempotency / Ledger | 20 | 20 | 0 | 0 |
 | Provider Security | 8 | 8 | 0 | 0 |
 | WorkPackage Criteria / Link | 5 | 5 | 0 | 0 |
 | AppContainer Integration | 4 | 4 | 0 | 0 |
+| Runtime Supervisor | 1 | 1 | 0 | 0 |
+| Evidence (HMAC) | 5 | 5 | 0 | 0 |
 
 ## E. GitHub Actions
 
@@ -79,7 +81,12 @@ Docker 专属 Workflow（`poc09-ci.yml`）既有真实失败原样保留：DNS �
 `schemaVersion=2`）。当前关键字段：
 `launcherTokenReported=true`、`launcherJobReported=true`、
 `workerTokenVerified=false`、`jobMembershipVerified=false`、
-`verificationLevel='launcher-reported'`。
+`verificationLevel='launcher-reported'`。新增 Parent Native Helper
+`verify-worker-token.c` 按 Worker PID 独立查询 `TokenIsAppContainer` /
+`TokenAppContainerSid` / `IsProcessInJob`，在 Helper 缺失、PID 不匹配、
+非 AppContainer Token 时一律 fail-closed；当前 Launcher 未将预期 AppContainer SID
+通过可信通道传给 Parent，故不把 launcher-profile SID 冒充 Worker Token SID，
+独立验证结果保持 `not_verified`。
 
 ## G. Agent Engine Readiness / my-agent 准入
 
