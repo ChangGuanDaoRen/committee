@@ -23,7 +23,7 @@
 | POC-01.2 | 快照与 revision 一致性修复 | **已完成** |
 | POC-02 | 最小组织实体（Organization Domain Core） | **已完成** |
 | POC-03 | 授权与 Tool Gateway 双门禁 | **已完成** |
-| POC-04 | Runtime Adapter 与 my-agent 受控接入 | **已完成** |
+| POC-04 | Runtime Adapter 与 my-agent 受控接入（历史，已由 POC-12.3 退役） | **历史** |
 | POC-05 | 治理内核：Meeting / Proposal / Vote / Decision / Minutes | **已完成** |
 | POC-06 | 本地控制台、知识档案与旧项目 dry-run 迁移 | **已完成** |
 | POC-07 | 安全边界加固、Sandbox、加密、Posture | **已完成** |
@@ -35,7 +35,8 @@
 | POC-11.2 | Windows 启动器安全加固、证据链状态、对账 Fail-Closed、Mandate 并集、Vault/项目元数据过滤 | **已实现，待验收** |
 | POC-12 | Windows AppContainer Runtime 接入、Host Model Broker、Bridge model 协议、Tool Gateway 闭环、Artifact/Review、取消/未知语义 | **已实现，待验收** |
 | POC-12.1 | RunExecutionControl、真实取消/超时清理、可信启动证明/HMAC 证据、Usage Ledger、Provider SSRF、Tool 可信参数、WorkPackage Criteria/Saga、Engine Bundle | **已实现，待验收** |
-| POC-12.2 | Parent 取消状态机、两阶段终止与 Artifact 收集、Model 请求幂等、Bridge fail-closed、Criteria 真实验证、Evidence 验证级别拆分、my-agent 准入闸门 | **已实现，待验收** |
+| POC-12.2 | Parent 取消状态机、两阶段终止与 Artifact 收集、Model 请求幂等、Bridge fail-closed、Criteria 真实验证、Evidence 验证级别拆分 | **已实现，待验收** |
+| POC-12.3 | Committee Native Agent Engine、Runtime Supervisor 持久化、旧 my-agent 退役、Worker Token/Job 独立验证、Independent Review | **已实现，待验收** |
 
 ## 三、逐阶段说明
 

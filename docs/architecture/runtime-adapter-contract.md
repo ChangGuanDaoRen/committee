@@ -1,4 +1,6 @@
-# Runtime Adapter 合同（POC-04）
+# Runtime Adapter 合同（POC-04，POC-12.3 更新）
+
+> POC-12.3：默认 Agent 执行引擎已改为 Committee Native Agent Engine（`src/agent-engine/`）；Runtime Adapter 仍负责隔离环境与生命周期，不再接入 my-agent。
 
 > 状态：已实现（POC-04）
 > 适用范围：技术合同，不涉及组织制度
@@ -180,4 +182,4 @@ reasoning / thinking / chainOfThought
 7. 不确定的结果返回 `outcome_unknown` 语义，不猜。
 8. `close` 只释放自己的资源。
 9. 写合同测试（参考 `tests/runtime/contracts-and-policy.test.mjs`）。
-10. 如果接入真实进程，写跨进程测试（参考 `tests/runtime/my-agent-worker.test.mjs`）。
+10. 如果接入真实进程，写跨进程测试（参考 `tests/runtime/controlled-worker-adapter.test.mjs`）。

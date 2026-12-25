@@ -1,3 +1,5 @@
+> **历史方案（POC-12.3 已退役）**：my-agent Runtime 不再是 Committee 的执行基础，见 ADR-124。
+
 # ADR-006：my-agent 用独立进程直接调用 RunCoordinator
 
 - 状态：已实施（POC-04）

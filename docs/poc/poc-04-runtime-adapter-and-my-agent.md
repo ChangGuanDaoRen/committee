@@ -1,3 +1,5 @@
+> **历史阶段说明（POC-12.3）**：本文件记录 POC-04 的 my-agent 受控接入方案。POC-12.3 已退役该 Runtime Adapter；Committee 现在使用自有的 Committee Native Agent Engine（`src/agent-engine/`）。本文件不再代表当前架构依赖关系。
+
 # POC-04：Runtime Adapter 与受控 Agent 执行
 
 > 日期：2026-12-21

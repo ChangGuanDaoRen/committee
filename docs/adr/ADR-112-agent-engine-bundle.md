@@ -1,3 +1,5 @@
+> **历史方案（POC-12.3 更新）**：Engine Bundle 现指 Committee Native Agent Engine 白名单源码，见 ADR-120。
+
 # ADR-112：Agent Engine Bundle 与真实引擎边界
 
 - 状态：已实施（POC-12.1）
