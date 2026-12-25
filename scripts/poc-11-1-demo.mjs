@@ -84,7 +84,7 @@ try {
   c.commands.issueMandate(rootCtx, {
     granteePrincipalId: 'demo-reviewer', committeeId: seed.committeeId, membershipId: reviewerMembership,
     actions: ['knowledge.work.read', 'knowledge.work.review', 'knowledge.source.read', 'knowledge.document.read'], toolIds: [],
-    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: ['vault-a'] },
+    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: ['vault-a', 'vault-b', 'vault-c'] },
     constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date().toISOString(), expiresAt: new Date(Date.now() + 3600000).toISOString(),
   });
@@ -253,9 +253,32 @@ try {
   group(7, '跨 Store Integrity 与完成 WorkPackage');
   const audit = c.__internal.integrityAudit();
   kv('integrity ok / work 域', `${audit.ok} / ${audit.domains.work}`);
-  await c.workPackages.submitForReview(rootCtx, { committeeId: seed.committeeId, workId: work.workId });
-  const independent = await c.workPackages.submitReview(reviewerCtx, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved' });
-  const done = await c.workPackages.complete(reviewerCtx, { committeeId: seed.committeeId, workId: work.workId, reviewId: independent.reviewId });
+  const staleReview = await (async () => {
+    try {
+      await c.workPackages.submitForReview(rootCtx, { committeeId: seed.committeeId, workId: work.workId });
+      return '意外成功';
+    } catch (e) { return e.code; }
+  })();
+  kv('来源变化后提交评审', staleReview);
+  const freshSources = [];
+  for (const d of docs) {
+    const doc = await c.knowledgeSources.getDocument(rootCtx, {
+      committeeId: seed.committeeId, sourceId: d.sourceId, path: d.path,
+    });
+    freshSources.push({ sourceId: d.sourceId, relativePath: doc.path, contentHash: doc.contentHash, title: doc.title });
+  }
+  const work2 = c.workPackages.create(rootCtx, {
+    committeeId: seed.committeeId, projectId: 'committee', title: 'POC-11.1 演示工单（来源更新后）',
+    objective: '基于更新后的来源重新建立上下文', allowedSourceIds: ['vault-a', 'vault-b', 'vault-c'],
+  });
+  c.workPackages.setContext(rootCtx, { committeeId: seed.committeeId, workId: work2.workId, sources: freshSources, queries: ['项目'] });
+  c.workPackages.prepare(rootCtx, { committeeId: seed.committeeId, workId: work2.workId });
+  c.workPackages.linkRun(rootCtx, { committeeId: seed.committeeId, workId: work2.workId, runId: run.runId });
+  c.workPackages.linkArtifact(rootCtx, { committeeId: seed.committeeId, workId: work2.workId, artifactId: artifacts[0].artifactId });
+  c.workPackages.linkProposal(rootCtx, { committeeId: seed.committeeId, workId: work2.workId, proposalId: proposal2.proposalId });
+  await c.workPackages.submitForReview(rootCtx, { committeeId: seed.committeeId, workId: work2.workId });
+  const independent = await c.workPackages.submitReview(reviewerCtx, { committeeId: seed.committeeId, workId: work2.workId, decision: 'approved' });
+  const done = await c.workPackages.complete(reviewerCtx, { committeeId: seed.committeeId, workId: work2.workId, reviewId: independent.reviewId });
   kv('最终状态', done.status);
   kv('work 事件类型', [...new Set(c.__internal.workStore.listEvents().map((e) => e.eventType))].join(', '));
 

@@ -207,8 +207,8 @@ try {
   const reviewMem = c.__internal.store.readSnapshot().memberships.find((m) => m.principal_id === seed.rootPrincipal && m.status === 'active');
   c.commands.issueMandate(rootCtx, {
     granteePrincipalId: seed.rootPrincipal, committeeId: seed.committeeId, membershipId: reviewMem.membership_id,
-    actions: ['knowledge.work.review'], toolIds: [],
-    resourceScope: { resourceTypes: ['committee'], resourceIds: [], dataDomains: [], sourceIds: [] },
+    actions: ['knowledge.work.review', 'knowledge.source.read', 'knowledge.document.read'], toolIds: [],
+    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: ['vault-a'] },
     constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
   });
