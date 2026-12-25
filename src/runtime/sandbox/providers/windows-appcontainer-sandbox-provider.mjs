@@ -19,6 +19,7 @@ import { sandboxError, SANDBOX_ERROR } from '../sandbox-errors.mjs';
 import { validateSandboxRequest, DEFAULT_RESOURCE_LIMITS } from '../sandbox-policy.mjs';
 import { loadSandboxEvidence, SANDBOX_CRITERIA, sha256File } from '../windows/sandbox-evidence.mjs';
 import { recordRuntimeIntegration } from '../windows/runtime-integration-evidence.mjs';
+import { independentlyVerifyWorker } from '../windows/verify-worker-token.mjs';
 
 export const WINDOWS_APPCONTAINER_PROVIDER_ID = 'windows-appcontainer';
 
@@ -265,6 +266,8 @@ export function createWindowsAppContainerSandboxProvider({
       s.workerPid = Number(proof.pid);
       s.launcherProof = proof;
       s.status = 'running';
+      const independent = independentlyVerifyWorker({ proof, expectedSid: s.launcherProfileSid ?? proof.appContainerSid ?? null });
+      s.independentVerification = independent;
       recordRuntimeIntegration({
         runId: s.runId,
         adapterId: 'controlled-worker',
@@ -281,6 +284,9 @@ export function createWindowsAppContainerSandboxProvider({
         workspace: s.workspace,
         tokenVerified: true,
         jobVerified: true,
+        workerTokenVerified: independent.verified === true,
+        jobMembershipVerified: independent.verified === true,
+        independentVerificationReason: independent.reason ?? null,
         now,
       });
       return proof;
@@ -365,6 +371,8 @@ export function createWindowsAppContainerSandboxProvider({
       s.workerPid = Number(proof.pid);
       s.launcherProof = proof;
       s.status = 'running';
+      const independent = independentlyVerifyWorker({ proof, expectedSid: s.launcherProfileSid ?? proof.appContainerSid ?? null });
+      s.independentVerification = independent;
       recordRuntimeIntegration({
         runId: s.runId,
         adapterId: 'controlled-worker',
@@ -381,6 +389,9 @@ export function createWindowsAppContainerSandboxProvider({
         workspace: s.workspace,
         tokenVerified: true,
         jobVerified: true,
+        workerTokenVerified: independent.verified === true,
+        jobMembershipVerified: independent.verified === true,
+        independentVerificationReason: independent.reason ?? null,
         now,
       });
       return {

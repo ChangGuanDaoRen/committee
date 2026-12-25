@@ -27,6 +27,7 @@ const keep = args.includes('--keep');
 const LAUNCHER_SRC = launcherSourcePath();
 const PROBE_SRC = probeSourcePath();
 const PARENT_SRC = path.join(path.dirname(LAUNCHER_SRC), 'isolation-test-parent.c');
+const TOKEN_HELPER_SRC = path.join(path.dirname(LAUNCHER_SRC), 'verify-worker-token.c');
 const EVIDENCE_PATH = defaultEvidencePath();
 const BIN_DIR = path.join(path.dirname(EVIDENCE_PATH), 'bin');
 
@@ -107,6 +108,7 @@ async function main() {
     [LAUNCHER_SRC, launcherExe, ['-ladvapi32', '-luserenv', '-lkernel32']],
     [PROBE_SRC, probeExe, ['-lws2_32', '-ladvapi32']],
     [PARENT_SRC, parentExe, []],
+    [TOKEN_HELPER_SRC, path.join(BIN_DIR, 'verify-worker-token.exe'), ['-ladvapi32', '-lkernel32']],
   ]) {
     const compile = run('gcc', ['-O2', '-municode', '-o', out, src, ...libs], { timeout: 180000 });
     if (compile.status !== 0) {

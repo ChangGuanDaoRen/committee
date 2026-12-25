@@ -34,6 +34,7 @@ import { TOOL_REGISTRY_VERSION } from './gateway/tool-registry.mjs';
 import { openRunStore } from './runtime/run-store.mjs';
 import { createAdapterRegistry } from './runtime/adapter-registry.mjs';
 import { createRuntimeService } from './runtime/runtime-service.mjs';
+import { createRuntimeSupervisor } from './runtime/execution/runtime-supervisor.mjs';
 import { createGovernanceService } from './governance/governance-service.mjs';
 import { createGovernancePolicyGate } from './authorization/governance-policy-gate.mjs';
 import { openKnowledgeStore } from './knowledge/knowledge-store.mjs';
@@ -1769,6 +1770,16 @@ export function openCommittee({
           if (pendingKey !== 'req:') runActorContexts.delete(pendingKey);
         }
       },
+      supervisor: (() => {
+        const sup = createRuntimeSupervisor({ runtimeService: runtime, runStore, now });
+        return Object.freeze({
+          requestRun: sup.requestRun,
+          dispatchRun: sup.dispatchRun,
+          watchRun: sup.watchRun,
+          waitForRun: sup.waitForRun,
+          reconcileRun: sup.reconcileRun,
+        });
+      })(),
     }),
     runtimeAdapters: Object.freeze({
       list: () => adapterRegistry.list().map((r) => ({
@@ -1911,6 +1922,16 @@ export function openCommittee({
         capabilities: p.capabilities,
       })),
       budgetStatus: (runId) => (modelBroker ? modelBroker.getBudgetStatus(runId) : null),
+      supervisor: (() => {
+        const sup = createRuntimeSupervisor({ runtimeService: runtime, runStore, now });
+        return Object.freeze({
+          requestRun: sup.requestRun,
+          dispatchRun: sup.dispatchRun,
+          watchRun: sup.watchRun,
+          waitForRun: sup.waitForRun,
+          reconcileRun: sup.reconcileRun,
+        });
+      })(),
     }),
     // POC-10：受控外部知识来源（每个方法都过 Knowledge Policy Gate）
     knowledgeSources,

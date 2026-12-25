@@ -56,3 +56,15 @@ test('UL6：Token 估算按 UTF-8 字节而非统一字符', () => {
   assert.equal(estimateTokensConservative('中文中文'), 4); // 12 bytes / 3
   assert.ok(estimateTokensConservative('中'.repeat(100)) > estimateTokensConservative('a'.repeat(100)));
 });
+
+test('UL7：非法 Budget 全部拒绝', () => {
+  const base = { maxModelRequests: 2, maxInputTokens: 100, maxOutputTokens: 100, maxTotalTokens: 200, maxWallClockMs: 60000, maxOutputBytes: 1000, maxArtifactBytes: 1000, maxToolInvocations: 2, maxConcurrentRuns: 1 };
+  for (const bad of [
+    { ...base, maxModelRequests: NaN }, { ...base, maxInputTokens: Infinity },
+    { ...base, maxOutputTokens: -1 }, { ...base, maxTotalTokens: 1.5 },
+    { ...base, maxWallClockMs: '1000' }, { ...base, maxInputTokens: 150, maxOutputTokens: 100, maxTotalTokens: 200 },
+    { ...base, maxConcurrentRuns: 0 },
+  ]) {
+    assert.throws(() => createUsageLedger({ budget: bad }), /Budget 非法/);
+  }
+});

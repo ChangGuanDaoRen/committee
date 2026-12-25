@@ -121,6 +121,7 @@ async function executeRun(payload) {
         toolId: String(plan.toolId ?? ''),
         // 只提交模型参数；committeeId/resource/proof 由 Parent 决定并拒绝覆盖
         args: plan.args ?? {},
+        ...(plan.cancellable === false ? { cancellable: false } : {}),
       }, 30000);
       if (cancelRequested) throw Object.assign(new Error('RUN_CANCELLED'), { code: 'RUN_CANCELLED' });
       if (!toolResponse || toolResponse.ok !== true) {

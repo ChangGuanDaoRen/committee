@@ -60,7 +60,8 @@ export function recordRuntimeIntegration({
   runId, adapterId, providerId, launcherPath, launcherSha256,
   workerPid = null, launcherPid = null, appContainerSid = null, jobFingerprint = null,
   nonce = null, jobObject = null, networkMode = 'none', workspace = null,
-  tokenVerified = false, jobVerified = false, now = () => Date.now(),
+  tokenVerified = false, jobVerified = false, workerTokenVerified = false,
+  jobMembershipVerified = false, independentVerificationReason = null, now = () => Date.now(),
 }) {
   const build = computeExecutionBuildManifest();
   const doc = {

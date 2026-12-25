@@ -94,7 +94,7 @@ export function createRuntimeService({
    * @param {object} [params.metadata]
    * @param {string} [params.riskLevel='low']
    */
-  async function startRunInternal({
+  async function requestRun({
     actorContext, runRequestId, adapterId, committeeId = null, text, metadata = null, riskLevel = 'low', workId = null,
     maxWallClockMs = null,
   } = {}) {
@@ -272,89 +272,56 @@ export function createRuntimeService({
         });
       }
     }
+    return { runId, status: 'requested', replay: false, commandId, workBinding };
+  }
 
-    // ---- 6) prepare ----
+  /** 派发已持久化的 RunRequested：先写 DispatchStarted，再调 Adapter。 */
+  async function dispatchRun({ runId } = {}) {
+    const run = runStore.getRun(runId);
+    if (!run) throw new RuntimeError(`Run 不存在：${runId}`, { code: 'RUNTIME_ERROR.RUN_NOT_FOUND' });
+    if (isTerminal(run.status)) return { runId, status: run.status, replay: false, run };
+    const resolved = await registry.resolveForRun(run.adapterId);
+    const commandId = runStore.listOutbox().find((o) => o.runId === runId)?.commandId;
     const invocationContext = createInvocationContext({
-      runId,
-      principalId,
-      membershipId: requestPayload.membershipId,
-      committeeId: requestPayload.committeeId,
-      mandateIds: requestPayload.mandateIds,
-      organizationRevision: requestPayload.organizationRevision,
-      policyVersion: requestPayload.policyVersion,
-      adapterId: resolved.record.adapterId,
-      requestFingerprint: fingerprint,
-      now,
+      runId, principalId: run.principalId, membershipId: run.membershipId,
+      committeeId: run.committeeId, mandateIds: run.mandateIds,
+      organizationRevision: run.organizationRevision, policyVersion: run.policyVersion,
+      adapterId: run.adapterId, requestFingerprint: run.requestFingerprint, now,
     });
-
     try {
       await resolved.record.adapter.prepare(invocationContext);
     } catch (error) {
-      runStore.updateOutboxState(commandId, 'blocked', { error: String(error?.message ?? error).slice(0, 200), bumpAttempts: true });
-      appendRunEvent({
-        runId,
-        eventType: 'RunFailed',
-        adapterId: resolved.record.adapterId,
-        payload: { errorCode: 'RUNTIME_PREPARE_FAILED', detail: String(error?.message ?? error).slice(0, 200) },
-      });
-      throw new RuntimeError('Adapter prepare 失败', {
-        code: RUNTIME_ERROR.PREPARE_FAILED, details: { runId }, cause: error,
-      });
+      if (commandId) runStore.updateOutboxState(commandId, 'blocked', { error: String(error?.message ?? error).slice(0, 200), bumpAttempts: true });
+      appendRunEvent({ runId, eventType: 'RunFailed', adapterId: run.adapterId,
+        payload: { errorCode: 'RUNTIME_PREPARE_FAILED', detail: String(error?.message ?? error).slice(0, 200) } });
+      throw new RuntimeError('Adapter prepare 失败', { code: RUNTIME_ERROR.PREPARE_FAILED, details: { runId }, cause: error });
     }
-
-    // ---- 7) 派发 ----
     runStore.updateOutboxState(commandId, 'dispatching', { bumpAttempts: true });
-    appendRunEvent({ runId, eventType: 'RunDispatchStarted', adapterId: resolved.record.adapterId, payload: {} });
-
+    appendRunEvent({ runId, eventType: 'RunDispatchStarted', adapterId: run.adapterId, payload: {} });
     const { proof } = proofs.issue(runId);
-
     let startResult;
     try {
       startResult = await resolved.record.adapter.startRun({
-        runId,
-        text,
-        invocationContext,
-        proof,
-        metadata: {
-          ...(metadata ?? {}), workId,
-          deadlineAt: Date.parse(runStore.getRun(runId)?.createdAt ?? '') + Number(maxWallClockMs ?? metadata?.maxWallClockMs ?? 120000),
-        },
+        runId, text: run.requestText ?? '', invocationContext, proof,
+        metadata: { workId: run.requestPayload?.workId ?? null },
       });
     } catch (error) {
-      // 启动异常：无法确定是否已产生副作用 → outcome_unknown，不盲目重试
       runStore.updateOutboxState(commandId, 'outcome_unknown', { error: String(error?.message ?? error).slice(0, 200), bumpAttempts: true });
-      appendRunEvent({
-        runId,
-        eventType: 'RunOutcomeUnknown',
-        adapterId: resolved.record.adapterId,
-        payload: { errorCode: 'RUNTIME_START_UNCERTAIN', detail: String(error?.message ?? error).slice(0, 200) },
-      });
+      appendRunEvent({ runId, eventType: 'RunOutcomeUnknown', adapterId: run.adapterId,
+        payload: { errorCode: 'RUNTIME_START_UNCERTAIN' } });
       throw new RuntimeError('Adapter 启动结果未知，Run 已标记 outcome_unknown', {
         code: RUNTIME_ERROR.OUTCOME_UNKNOWN, details: { runId }, cause: error,
       });
     }
-
-    // ---- 8) accepted ----
     runStore.updateOutboxState(commandId, 'delivered', { bumpAttempts: true });
-    appendRunEvent({
-      runId,
-      eventType: 'RunAccepted',
-      adapterId: resolved.record.adapterId,
+    appendRunEvent({ runId, eventType: 'RunAccepted', adapterId: run.adapterId,
       externalRunId: startResult.externalRunId ?? null,
-      payload: {
-        externalRunId: startResult.externalRunId ?? null,
-        externalSessionId: startResult.externalSessionId ?? null,
-        runtimeIdentity: resolved.attested,
-      },
-    });
-
-    // ---- 9) 推进到终态或未知 ----
-    const externalRunId = startResult.externalRunId ?? null;
-    await advanceFromAdapter(runId, resolved.record, externalRunId);
-
-    const run = runStore.getRun(runId);
-    return { runId, status: run?.status ?? null, replay: false, run, workBinding };
+      payload: { externalRunId: startResult.externalRunId ?? null, runtimeIdentity: resolved.attested } });
+    await advanceFromAdapter(runId, resolved.record, startResult.externalRunId ?? null);
+    return { runId, status: runStore.getRun(runId)?.status ?? null, replay: false, run: runStore.getRun(runId) };
   }
+
+
 
   /**
    * 从 Adapter 拉事件并推进 Run 状态。
@@ -719,13 +686,18 @@ export function createRuntimeService({
       });
     }
     admittedCount += 1;
-    try { return await startRunInternal(params); }
-    finally { admittedCount = Math.max(0, admittedCount - 1); }
+    try {
+      const req = await requestRun(params);
+      if (req.replay) return req;
+      return await dispatchRun({ runId: req.runId });
+    } finally { admittedCount = Math.max(0, admittedCount - 1); }
   }
 
   return Object.freeze({
     createToolProxyHandler,
     startRun,
+    requestRun,
+    dispatchRun,
     setWorkPackageService,
     cancelRun,
     resumeRun,
