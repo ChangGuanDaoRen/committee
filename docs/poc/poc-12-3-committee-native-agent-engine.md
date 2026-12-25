@@ -141,3 +141,23 @@ src/agent-engine/
 - 分支：`feat/poc-12-3-committee-native-agent-engine`
 - 代码完成 HEAD：`a244be80f655b5f6e71adee8b6dc014286e090ed`
 - 提交：`337ad07` Agent Engine → `8fd3cde` Runtime → `2732aee` Work Review → `058b374` 旧 Runtime 退役 → `8e0e322` 文档 → `a244be8` Supervisor 持久化测试
+
+## 十二、CI（代码完成提交 `4ee42a1058172af443a41bebbbe3b8dcd29664ad`）
+
+POC-12.2 非 Docker Workflow：https://github.com/ChangGuanDaoRen/committee/actions/runs/51719361685
+
+| Job | 结果 | 链接 |
+|---|---|---|
+| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51719361685/job/159882026850 |
+| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51719361685/job/159882026827 |
+| Docker scope notice | success（仅范围声明） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51719361685/job/159882026432 |
+
+Windows 实际执行：Non-docker tests → DPAPI → MinGW → 12 项 native sandbox → AppContainer Integration（含 Parent Token/Job 独立验证）→ runtime/engine status → 全部 demos（含 `poc12:3`）→ `git diff --check`。
+
+POC-09 的 Docker CI 既有失败保留（DW9/DW10 错误码与 Docker 隔离判据），未修改断言、未跳过。
+
+## 十三、最终代码 HEAD
+
+`4ee42a1058172af443a41bebbbe3b8dcd29664ad`（`fix(demo): use independent review records in POC-11 demos`）
+
+后续仅文档收尾提交，不改变代码。
