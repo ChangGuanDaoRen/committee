@@ -38,3 +38,16 @@ test('SS2：事件追加、幂等、顺序与完整性', (t) => {
   assert.equal(store.listEvents('s1').length, 2);
   assert.equal(store.checkIntegrity().ok, true);
 });
+
+
+test('SS3：Event / Checkpoint 数据库级 Append-only', (t) => {
+  const { store } = setup(t);
+  store.upsertSession(createAgentSession({ sessionId: 's1', agentPrincipalId: 'p1', committeeId: 'c1' }));
+  store.appendEvent({ eventId: 'e1', sessionId: 's1', eventType: 'AgentRunStarted', payload: {} });
+  store.saveCheckpoint({ sessionId: 's1', runId: 'r1', turn: 1, state: 'ready', conversationSnapshot: [] });
+  const db = store.__rawDatabaseForTests;
+  assert.throws(() => db.exec("UPDATE agent_event SET event_type='x' WHERE event_id='e1'"), /append-only/);
+  assert.throws(() => db.exec("DELETE FROM agent_event WHERE event_id='e1'"), /append-only/);
+  assert.throws(() => db.exec("UPDATE agent_checkpoint SET state='x'"), /append-only/);
+  assert.throws(() => db.exec("DELETE FROM agent_checkpoint"), /append-only/);
+});

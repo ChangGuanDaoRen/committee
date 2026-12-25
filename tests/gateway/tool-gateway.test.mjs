@@ -273,6 +273,32 @@ test('GW14：审批成功但执行失败，状态不得记为 succeeded', async 
   assert.equal(inv.status, 'failed', '失败不得记为 succeeded');
 });
 
+test('GW18：执行中断且结果未知记为 outcome_unknown，重放不得重试', async (t) => {
+  const env = await setupWithAgent(t, 'committee-gw16-');
+  let calls = 0;
+  env.committee.gateway.__setAdapterForTests(() => async () => {
+    calls += 1;
+    throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+  });
+  const input = {
+    actorContext: env.m.ctx, invocationId: 'inv-16', toolId: 'demo.read',
+    args: { resourceId: 'doc-1' }, resource: { type: 'demo', id: 'doc-1' },
+  };
+  const first = await env.committee.gateway.invoke(input);
+  assert.equal(first.outcome, 'outcome_unknown');
+  assert.equal(first.outcomeUnknown, true);
+  assert.equal(first.executed, true);
+  const inv = env.committee.queries.getInvocation('inv-16');
+  assert.equal(inv.status, 'outcome_unknown');
+  env.committee.__internal.rebuildJournalProjection();
+  assert.equal(env.committee.queries.getInvocation('inv-16').status, 'outcome_unknown');
+  const replay = await env.committee.gateway.invoke(input);
+  assert.equal(replay.outcome, 'outcome_unknown');
+  assert.equal(replay.outcomeUnknown, true);
+  assert.equal(replay.executed, false);
+  assert.equal(calls, 1, 'UNKNOWN 不得自动重试副作用');
+});
+
 test('GW15：Journal 记录完整且可重建', async (t) => {
   const env = await setupWithAgent(t, 'committee-gw15-');
   await env.committee.gateway.invoke({

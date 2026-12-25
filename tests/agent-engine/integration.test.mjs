@@ -46,7 +46,7 @@ test('INT1：Native Engine 多轮执行经 Controlled Worker（3 模型请求 / 
   const toolCalls = [];
   const adapter = createControlledWorkerAdapter({
     sandboxProvider: fakeSandbox(dir), modelBroker: broker, providerId: 'fake-model', timeoutMs: 60000,
-    onToolRequest: async ({ toolId, args }) => { toolCalls.push({ toolId, args }); return { ok: true, result: { toolId, synthetic: true } }; },
+    onToolRequest: async ({ toolId, args, toolCallId }) => { toolCalls.push({ toolId, args }); return { ok: true, result: { toolId, synthetic: true }, outcome: 'succeeded', invocationId: `inv-run-int-1-${toolCallId}` }; },
   });
   const started = await adapter.startRun({
     runId: 'run-int-1', text: '整理研究', invocationContext: { runId: 'run-int-1', committeeId: 'c1' }, proof: 'p',
@@ -58,8 +58,13 @@ test('INT1：Native Engine 多轮执行经 Controlled Worker（3 模型请求 / 
   assert.equal(toolCalls.length, 2);
   const events = await adapter.streamEvents('run-int-1');
   const agentEvents = events.events.filter((e) => e.kind === 'agent_event').map((e) => e.payload.event);
-  assert.ok(agentEvents.filter((e) => e.eventType === 'AgentModelRequestDispatched').length >= 3);
-  assert.ok(agentEvents.filter((e) => e.eventType === 'AgentToolResultReceived').length >= 2);
+  const dispatched = agentEvents.filter((e) => e.eventType === 'AgentModelRequestDispatched');
+  assert.ok(dispatched.length >= 3);
+  assert.ok(dispatched.every((e) => typeof e.payload.requestId === 'string' && e.payload.requestId.startsWith('mreq-run-int-1-')));
+  const toolResults = agentEvents.filter((e) => e.eventType === 'AgentToolResultReceived');
+  assert.ok(toolResults.length >= 2);
+  assert.ok(toolResults.every((e) => typeof e.payload.invocationId === 'string' && e.payload.invocationId.startsWith('inv-')), 'Tool Result 必须携带 Parent 真实 Invocation ID');
+  assert.ok(!agentEvents.some((e) => e.eventType === 'AgentToolCallAuthorized'), 'Worker 不得自报授权通过');
   assert.ok(agentEvents.some((e) => e.eventType === 'AgentRunCompleted'));
   const artifacts = await adapter.collectArtifacts('run-int-1');
   assert.equal(artifacts.artifacts.length, 1);
@@ -85,5 +90,21 @@ test('INT2：Worker 崩溃/退出不会伪造 completed', async (t) => {
   record.bridge.kill();
   const finished = await adapter.waitForTerminal('run-int-2');
   assert.ok(['outcome_unknown', 'failed'].includes(finished.status));
+  await adapter.close();
+});
+
+test('INT3：Tool UNKNOWN 端到端传播到 Run outcome_unknown', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-int3-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} });
+  const registry = createModelProviderRegistry({ mode: 'test_only' });
+  registry.register(createFakeModelProvider({ responses: [{ text: JSON.stringify({ type: 'tool_call', toolId: 'knowledge.read', args: { path: 'a.md' } }) }] }));
+  const broker = createModelBroker({ registry, getRun: () => ({ status: 'running' }), allowedProviderIds: ['fake-model'] });
+  const adapter = createControlledWorkerAdapter({
+    sandboxProvider: fakeSandbox(dir), modelBroker: broker, providerId: 'fake-model', timeoutMs: 60000,
+    onToolRequest: async () => ({ ok: false, outcome: 'outcome_unknown', outcomeUnknown: true }),
+  });
+  await adapter.startRun({ runId: 'run-int-3', text: 'x', invocationContext: { runId: 'run-int-3', committeeId: 'c1' }, proof: 'p', metadata: { agentContext: { allowedToolIds: ['knowledge.read'], allowedSourceIds: [], sessionId: 's3', principalId: 'p', committeeId: 'c1' } } });
+  const finished = await adapter.waitForTerminal('run-int-3');
+  assert.equal(finished.status, 'outcome_unknown');
   await adapter.close();
 });

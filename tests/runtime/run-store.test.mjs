@@ -201,3 +201,14 @@ test('RS18：批量事件原子性（中途失败整批回滚）', (t) => {
   assert.equal(s.getRun('run-1'), null, '整批失败后第一条也不应留下');
   assert.equal(s.readAllEvents().length, 0);
 });
+
+test('RS-ADM1：Append+Outbox 的 Admission 在同一事务内拒绝第二个活跃 Run', (t) => {
+  const s = open(t, 'committee-rsadm-');
+  s.appendEventsWithOutbox([requested('run-a')], {
+    commandId: 'cmd-a', runId: 'run-a', adapterId: 'fake', payload: { runId: 'run-a' },
+  }, { admission: { maxConcurrentRuns: 1 } });
+  assert.throws(() => s.appendEventsWithOutbox([requested('run-b')], {
+    commandId: 'cmd-b', runId: 'run-b', adapterId: 'fake', payload: { runId: 'run-b' },
+  }, { admission: { maxConcurrentRuns: 1 } }), (e) => e.code === 'RUN_CONCURRENCY_LIMIT');
+  assert.equal(s.getRun('run-b'), null);
+});

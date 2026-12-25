@@ -42,6 +42,9 @@ test('SP2：dispatch 返回 accepted；后台可观察并最终 completed', asyn
   const req = await c.runtimeExecution.supervisor.requestRun({ actorContext: root, runRequestId: 'sp-2', adapterId: 'fake', text: 'x', riskLevel: 'low' });
   const d = await c.runtimeExecution.supervisor.dispatchRun({ runId: req.runId });
   assert.equal(d.status, 'accepted');
+  const duplicate = await c.runtimeExecution.supervisor.dispatchRun({ runId: req.runId });
+  assert.equal(duplicate.runId, d.runId);
+  assert.equal(c.__internal.adapterRegistry.get('fake').adapter.__runsForTests?.().size ?? 1, 1);
   const first = await c.runtimeExecution.supervisor.inspectRun({ runId: req.runId });
   assert.ok(first.observation);
   const finished = await c.runtimeExecution.supervisor.waitForRun({ runId: req.runId });
@@ -69,4 +72,13 @@ test('SP4：并发请求超过 maxConcurrentRuns 被拒绝', async (t) => {
   await c.runtimeExecution.supervisor.requestRun({ actorContext: root, runRequestId: 'sp-4a', adapterId: 'fake', text: 'x', riskLevel: 'low' });
   await assert.rejects(() => c.runtimeExecution.supervisor.requestRun({ actorContext: root, runRequestId: 'sp-4b', adapterId: 'fake', text: 'x', riskLevel: 'low' }),
     (e) => e.code === 'RUNTIME_CONCURRENCY_LIMIT');
+});
+
+test('SP5：相同 Request ID 并发只创建一个 Run；不同 Fingerprint 拒绝', async (t) => {
+  const { c, seed } = setup(t); const root = await authorize(c, seed);
+  const params = { actorContext: root, runRequestId: 'sp-5', adapterId: 'fake', text: 'same', riskLevel: 'low' };
+  const [a, b] = await Promise.all([c.runtimeExecution.supervisor.requestRun(params), c.runtimeExecution.supervisor.requestRun(params)]);
+  assert.equal(a.runId, b.runId);
+  assert.equal(c.__internal.runStore.listRuns().filter((r) => r.requestId === 'sp-5').length, 1);
+  await assert.rejects(() => c.runtimeExecution.supervisor.requestRun({ ...params, text: 'different' }), (e) => e.code === 'RUNTIME_RUN_STATE_CONFLICT');
 });

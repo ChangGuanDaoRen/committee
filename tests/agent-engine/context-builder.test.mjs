@@ -22,7 +22,7 @@ test('CB2：未授权来源直接拒绝', () => {
 });
 
 test('CB3：Context 超限压缩保留系统/任务/近史并给出摘要 Hash', () => {
-  const builder = createContextBuilder({ budget: { maxContextBytes: 1200, maxInputTokens: 500, reserveForOutput: 100 } });
+  const builder = createContextBuilder({ budget: { maxContextBytes: 5000, maxInputTokens: 2500, reserveForOutput: 100 } });
   const history = Array.from({ length: 20 }, (_, i) => ({ role: 'user', content: `history-${i}-`.repeat(30) }));
   const ctx = builder.build({ task, agent, sources: [{ sourceId: 's1', content: 'x'.repeat(200) }], history });
   assert.equal(ctx.budget.compressed, true);

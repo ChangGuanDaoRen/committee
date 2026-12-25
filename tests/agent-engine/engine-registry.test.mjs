@@ -19,6 +19,6 @@ test('ER2：Readiness 由证据计算，不用配置伪造', () => {
   assert.equal(none.production_readiness, 'not_ready');
   const fakeStore = { checkIntegrity: () => ({ ok: true, sessionCount: 2 }), listSessions: () => [{ lastCheckpointId: 'c1' }] };
   const withEvidence = r.readiness({ sessionStore: fakeStore, checkpointRecoveryVerified: true, runtimeEvidence: { status: 'valid', doc: { workerTokenVerified: true, jobMembershipVerified: true } } });
-  assert.equal(withEvidence.agent_loop_readiness, 'verified_by_execution_evidence');
+  assert.equal(withEvidence.agent_loop_readiness, 'execution_evidence_present');
   assert.equal(withEvidence.runtime_execution_readiness, 'verified');
 });

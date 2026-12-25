@@ -83,3 +83,33 @@ test('AL5：取消传递到 Agent Loop', async () => {
   const result = await promise;
   assert.equal(result.status, 'cancelled');
 });
+
+
+test('AL6：resumeFrom 已完成 Tool Call 不重复执行', async () => {
+  const calls = [];
+  let index = 0;
+  const responses = [
+    JSON.stringify({ type: 'tool_call', toolId: 'knowledge.read', args: { path: 'a.md' }, callId: 'call-1' }),
+    JSON.stringify({ type: 'final', text: 'resumed-done' }),
+  ];
+  const engine = createAgentEngine({
+    modelClient: { generate: async () => ({ text: responses[Math.min(index++, 1)] }) },
+    toolInvoker: async (a) => { calls.push(a); return { ok: true, result: 'should-not-run' }; },
+    tools: [{ toolId: 'knowledge.read' }], limits: { maxModelRequests: 3 },
+  });
+  const result = await engine.run({ runId: 'r1', sessionId: 's1', task, agent, resumeFrom: { turn: 1, conversation: [{ role: 'user', content: 'x' }], completedToolCallIds: ['call-1'], settledModelRequestIds: ['mreq-r1-1'] } });
+  assert.equal(result.status, 'completed');
+  assert.equal(calls.length, 0);
+  assert.ok(result.events.some((e) => e.eventType === 'AgentToolResultReceived' && e.payload.replayed === true));
+});
+
+test('AL7：模型请求超时传播为 outcome_unknown，不伪装 failed', async () => {
+  const engine = createAgentEngine({
+    modelClient: { generate: async () => { throw Object.assign(new Error('timeout'), { code: 'WORKER_REQUEST_TIMEOUT' }); } },
+    toolInvoker: async () => ({ ok: true }), tools: [{ toolId: 'knowledge.read' }],
+    limits: { maxModelRequests: 2 },
+  });
+  const result = await engine.run({ runId: 'r1', sessionId: 's1', task, agent });
+  assert.equal(result.status, 'outcome_unknown');
+  assert.equal(result.errorCode, 'AGENT_MODEL_TIMEOUT');
+});

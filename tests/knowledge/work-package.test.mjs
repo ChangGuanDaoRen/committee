@@ -297,6 +297,9 @@ test('WP11：端到端闭环：上下文 → Run → 产出 → 提案 → 审�
     queries: ['项目'],
   });
   assert.equal(manifest.manifestHash.length, 64);
+  const sourceVerification = await c.workPackages.verifySources(root, { committeeId, workId: work.workId });
+  assert.equal(sourceVerification.verified, true);
+  assert.equal(sourceVerification.sources[0].actualHash, doc.contentHash);
 
   // 3) prepare
   const ready = c.workPackages.prepare(root, { committeeId, workId: work.workId });
