@@ -197,12 +197,12 @@ try {
   const rec = c.workPackages.reconcile(agent, { committeeId: seed.committeeId });
   kv('coverage / ok', `${rec.coverage.overall} / ${rec.ok}`);
   group('进入 Review Required');
-  c.workPackages.submitForReview(agent, { committeeId: seed.committeeId, workId: work.workId });
+  await c.workPackages.submitForReview(agent, { committeeId: seed.committeeId, workId: work.workId });
   kv('work status', c.workPackages.get(agent, { committeeId: seed.committeeId, workId: work.workId }).status);
   group('展示人工复核状态');
   kv('reviewRequired', 'YES');
   group('验证 Agent 不能自行批准');
-  kv('agent complete', (() => { try { c.workPackages.complete(agent, { committeeId: seed.committeeId, workId: work.workId }); return 'ALLOWED（异常）'; } catch (e) { return e.code; } })());
+  kv('agent complete', await (async () => { try { await c.workPackages.complete(agent, { committeeId: seed.committeeId, workId: work.workId }); return 'ALLOWED（异常）'; } catch (e) { return e.code; } })());
   group('模拟独立人工复核');
   const reviewMem = c.__internal.store.readSnapshot().memberships.find((m) => m.principal_id === seed.rootPrincipal && m.status === 'active');
   c.commands.issueMandate(rootCtx, {
@@ -212,8 +212,8 @@ try {
     constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
   });
-  const independentReview = c.workPackages.submitReview(rootCtx, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved', comment: 'demo independent review' });
-  const completed = c.workPackages.complete(rootCtx, { committeeId: seed.committeeId, workId: work.workId, reviewId: independentReview.reviewId });
+  const independentReview = await c.workPackages.submitReview(rootCtx, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved', comment: 'demo independent review' });
+  const completed = await c.workPackages.complete(rootCtx, { committeeId: seed.committeeId, workId: work.workId, reviewId: independentReview.reviewId });
   kv('human review complete', completed.status);
   group('模拟 Model Broker 超时');
   const dir2 = path.join(rootDir, 'timeout');

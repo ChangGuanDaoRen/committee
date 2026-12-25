@@ -83,8 +83,8 @@ try {
   const reviewerMembership = c.commands.grantMembership(rootCtx, { principalId: 'demo-reviewer', committeeId: seed.committeeId }).payload.membershipId;
   c.commands.issueMandate(rootCtx, {
     granteePrincipalId: 'demo-reviewer', committeeId: seed.committeeId, membershipId: reviewerMembership,
-    actions: ['knowledge.work.read', 'knowledge.work.review'], toolIds: [],
-    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: [] },
+    actions: ['knowledge.work.read', 'knowledge.work.review', 'knowledge.source.read', 'knowledge.document.read'], toolIds: [],
+    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: ['vault-a'] },
     constraints: { maxRisk: 'high', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date().toISOString(), expiresAt: new Date(Date.now() + 3600000).toISOString(),
   });
@@ -253,9 +253,9 @@ try {
   group(7, '跨 Store Integrity 与完成 WorkPackage');
   const audit = c.__internal.integrityAudit();
   kv('integrity ok / work 域', `${audit.ok} / ${audit.domains.work}`);
-  c.workPackages.submitForReview(rootCtx, { committeeId: seed.committeeId, workId: work.workId });
-  const independent = c.workPackages.submitReview(reviewerCtx, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved' });
-  const done = c.workPackages.complete(reviewerCtx, { committeeId: seed.committeeId, workId: work.workId, reviewId: independent.reviewId });
+  await c.workPackages.submitForReview(rootCtx, { committeeId: seed.committeeId, workId: work.workId });
+  const independent = await c.workPackages.submitReview(reviewerCtx, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved' });
+  const done = await c.workPackages.complete(reviewerCtx, { committeeId: seed.committeeId, workId: work.workId, reviewId: independent.reviewId });
   kv('最终状态', done.status);
   kv('work 事件类型', [...new Set(c.__internal.workStore.listEvents().map((e) => e.eventType))].join(', '));
 

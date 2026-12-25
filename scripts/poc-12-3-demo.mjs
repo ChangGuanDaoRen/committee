@@ -65,8 +65,8 @@ try {
   const reviewerMembership = c.commands.grantMembership(root, { principalId: 'reviewer-1', committeeId: seed.committeeId }).payload.membershipId;
   c.commands.issueMandate(root, {
     granteePrincipalId: 'reviewer-1', committeeId: seed.committeeId, membershipId: reviewerMembership,
-    actions: ['knowledge.work.read', 'knowledge.work.review'], toolIds: [],
-    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: [] },
+    actions: ['knowledge.work.read', 'knowledge.work.review', 'knowledge.source.read', 'knowledge.document.read'], toolIds: [],
+    resourceScope: { resourceTypes: ['committee', 'work_package'], resourceIds: [], dataDomains: [], sourceIds: ['vault-a'] },
     constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
     validFrom: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString(),
   });
@@ -114,10 +114,10 @@ try {
   c.workPackages.linkArtifact(agent, { committeeId: seed.committeeId, workId: work.workId, artifactId: arts[0].artifactId });
   record('Artifact 收集与 Hash', `${arts[0].sha256.slice(0, 16)}… size=${arts[0].size}`);
 
-  c.workPackages.submitForReview(agent, { committeeId: seed.committeeId, workId: work.workId });
-  const review = c.workPackages.submitReview(reviewer, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved', comment: '证据与不确定性说明完整' });
+  await c.workPackages.submitForReview(agent, { committeeId: seed.committeeId, workId: work.workId });
+  const review = await c.workPackages.submitReview(reviewer, { committeeId: seed.committeeId, workId: work.workId, decision: 'approved', comment: '证据与不确定性说明完整' });
   record('Independent Review', review.reviewId);
-  const done = c.workPackages.complete(reviewer, { committeeId: seed.committeeId, workId: work.workId, reviewId: review.reviewId });
+  const done = await c.workPackages.complete(reviewer, { committeeId: seed.committeeId, workId: work.workId, reviewId: review.reviewId });
   record('WorkPackage 完成', done.status);
 
   const sessionList = c.agentSessions.list();

@@ -1,3 +1,5 @@
+> **POC-12.5 审计补充**：POC-12.4 遗留的 Context Resolver 身份/依赖 fail-closed、Request ID 事务内 Fingerprint 冲突、Outbox Dispatch 不变量、Action 持久化与跨进程恢复、WorkPackage 来源实时重验证已在 POC-12.5 修复；本报告描述的是 POC-12.4 时点状态。
+
 # POC-12.4：Agent 执行事实、上下文权威性与可靠恢复闭环
 
 > 状态：实施完成，待用户验收（部分 P0 以明确限制记录）
