@@ -8,7 +8,7 @@
 // 本文件只定义 runtime.db 的结构与版本。不引用 org 或 journal 的任何表。
 
 /** 数据库结构版本。变更必须提升并写迁移。 */
-export const RUN_DB_SCHEMA_VERSION = 3;
+export const RUN_DB_SCHEMA_VERSION = 4;
 
 /** Run 事件结构版本。 */
 export const RUN_EVENT_SCHEMA_VERSION = 1;
@@ -165,6 +165,8 @@ export function runSchemaStatements() {
     `CREATE INDEX IF NOT EXISTS idx_run_outbox_state ON run_outbox (state)`,
     `CREATE INDEX IF NOT EXISTS idx_run_outbox_run ON run_outbox (run_id)`,
     `CREATE INDEX IF NOT EXISTS idx_run_outbox_lease ON run_outbox (state, lease_until_ms)`,
+    // POC-12.5：一个 Run 只能有唯一一条 Dispatch Outbox
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_run_outbox_run_unique ON run_outbox (run_id)`,
 
     // Artifact 元数据（内容在文件系统，这里只记引用与哈希）
     `CREATE TABLE IF NOT EXISTS run_artifact (

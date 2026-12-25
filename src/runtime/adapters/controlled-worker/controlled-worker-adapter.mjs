@@ -44,6 +44,7 @@ export function controlledWorkerManifest({ providerId = 'fake-model' } = {}) {
 export function createControlledWorkerAdapter({
   sandboxProvider, modelBroker, onToolRequest = null, providerId = 'fake-model',
   budget = null, timeoutMs = 120000, now = () => Date.now(),
+  onAgentEvent = null, onToolReconcile = null,
 } = {}) {
   if (!sandboxProvider) throw new RuntimeError('Controlled Worker 需要 sandboxProvider', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
   if (!modelBroker) throw new RuntimeError('Controlled Worker 需要 modelBroker', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
@@ -147,6 +148,24 @@ export function createControlledWorkerAdapter({
     }
   }
 
+  async function handleCheckpointRequest(record, msg) {
+    const checkpoint = msg.payload?.checkpoint ?? null;
+    if (!checkpoint) return { ok: false, errorCode: 'CHECKPOINT_INVALID' };
+    if (typeof onAgentEvent !== 'function') return { ok: true, persisted: false };
+    try {
+      onAgentEvent({ runId: record.runId, sessionId: checkpoint.sessionId ?? null, checkpoint });
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, errorCode: error?.code ?? 'CHECKPOINT_PERSIST_FAILED', message: String(error?.message ?? error).slice(0, 200) };
+    }
+  }
+
+  async function handleToolReconcile(record, msg) {
+    if (typeof onToolReconcile !== 'function') return { state: 'not_found' };
+    const p = msg.payload ?? {};
+    return onToolReconcile({ runId: record.runId, toolCallId: p.toolCallId ?? null, invocationId: p.invocationId ?? null, toolId: p.toolId ?? null });
+  }
+
   async function handleModelRequest(record, msg) {
     const requestId = String(msg.payload?.requestId ?? msg.requestId ?? '');
     const untrack = record.control.trackModel(requestId);
@@ -236,6 +255,8 @@ export function createControlledWorkerAdapter({
             onEvent: (msg) => handleWorkerEvent(record, msg),
             onToolRequest: (msg) => handleToolRequest(record, msg),
             onModelRequest: (msg) => handleModelRequest(record, msg),
+            onCheckpointRequest: (msg) => handleCheckpointRequest(record, msg),
+            onToolReconcile: (msg) => handleToolReconcile(record, msg),
             expectedRunId: runId,
             onProtocolViolation: (violation) => handleProtocolViolation(record, violation),
           });
@@ -248,6 +269,8 @@ export function createControlledWorkerAdapter({
             onEvent: (msg) => handleWorkerEvent(record, msg),
             onToolRequest: (msg) => handleToolRequest(record, msg),
             onModelRequest: (msg) => handleModelRequest(record, msg),
+            onCheckpointRequest: (msg) => handleCheckpointRequest(record, msg),
+            onToolReconcile: (msg) => handleToolReconcile(record, msg),
             expectedRunId: runId,
             onProtocolViolation: (violation) => handleProtocolViolation(record, violation),
           });

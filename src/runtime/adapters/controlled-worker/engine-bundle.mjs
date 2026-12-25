@@ -30,6 +30,7 @@ export const ENGINE_FILES = Object.freeze([
   'src/agent-engine/prompts/system-policy.mjs',
   'src/agent-engine/prompts/prompt-composer.mjs',
   'src/agent-engine/contracts/engine-contracts.mjs',
+  'src/agent-engine/contracts/canonical-json.mjs',
   'src/agent-engine/contracts/engine-errors.mjs',
   'src/runtime/adapters/controlled-worker/worker-entry.mjs',
   'src/runtime/adapters/controlled-worker/controlled-worker-adapter.mjs',
@@ -47,7 +48,8 @@ export function computeEngineBundle({ root = ROOT, files = ENGINE_FILES } = {}) 
     else { entries[rel] = null; missing += 1; }
   }
   const agentEntries = Object.fromEntries(Object.entries(entries).filter(([rel]) => rel.startsWith('src/agent-engine/')));
-  const agentFilesHash = crypto.createHash('sha256').update(JSON.stringify({ version: ENGINE_BUNDLE_VERSION, entries: agentEntries })).digest('hex');
+  const sortedAgentEntries = Object.fromEntries(Object.keys(agentEntries).sort().map((k) => [k, agentEntries[k]]));
+  const agentFilesHash = crypto.createHash('sha256').update(JSON.stringify({ version: ENGINE_BUNDLE_VERSION, entries: sortedAgentEntries })).digest('hex');
   const hash = crypto.createHash('sha256').update(JSON.stringify({ version: ENGINE_BUNDLE_VERSION, entries })).digest('hex');
   return {
     engineId: 'committee-native-agent-engine',

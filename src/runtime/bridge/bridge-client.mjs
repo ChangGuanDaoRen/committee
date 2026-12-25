@@ -50,6 +50,8 @@ export function spawnBridgeWorker({
   spawnArgs = null,
   spawnEnv = null,
   onModelRequest = null,
+  onCheckpointRequest = null,
+  onToolReconcile = null,
   existingChild = null,
   onProtocolViolation = null,
   expectedRunId = null,
@@ -246,6 +248,50 @@ export function spawnBridgeWorker({
                 error: String(error?.message ?? error).slice(0, 300),
                 reasonCodes: [error?.code ?? 'PROXY_FAILED'],
               },
+            }));
+          }
+          break;
+        }
+        case 'bridge.checkpoint': {
+          if (typeof onCheckpointRequest !== 'function') {
+            safeSend(makeMessage({
+              type: 'bridge.checkpoint.response', runId: msg.runId,
+              payload: { requestId: msg.payload?.requestId ?? msg.requestId, ok: false, errorCode: 'CHECKPOINT_HANDLER_NOT_CONFIGURED' },
+            }));
+            break;
+          }
+          try {
+            const outcome = await onCheckpointRequest(msg);
+            safeSend(makeMessage({
+              type: 'bridge.checkpoint.response', runId: msg.runId,
+              payload: { requestId: msg.payload?.requestId ?? msg.requestId, ...(outcome ?? { ok: true }) },
+            }));
+          } catch (error) {
+            safeSend(makeMessage({
+              type: 'bridge.checkpoint.response', runId: msg.runId,
+              payload: { requestId: msg.payload?.requestId ?? msg.requestId, ok: false, errorCode: error?.code ?? 'CHECKPOINT_PERSIST_FAILED' },
+            }));
+          }
+          break;
+        }
+        case 'bridge.tool.reconcile': {
+          if (typeof onToolReconcile !== 'function') {
+            safeSend(makeMessage({
+              type: 'bridge.tool.reconcile.response', runId: msg.runId,
+              payload: { requestId: msg.payload?.requestId ?? msg.requestId, state: 'not_found' },
+            }));
+            break;
+          }
+          try {
+            const outcome = await onToolReconcile(msg);
+            safeSend(makeMessage({
+              type: 'bridge.tool.reconcile.response', runId: msg.runId,
+              payload: { requestId: msg.payload?.requestId ?? msg.requestId, ...(outcome ?? { state: 'not_found' }) },
+            }));
+          } catch (error) {
+            safeSend(makeMessage({
+              type: 'bridge.tool.reconcile.response', runId: msg.runId,
+              payload: { requestId: msg.payload?.requestId ?? msg.requestId, state: 'error', errorCode: error?.code ?? 'RECONCILE_FAILED' },
             }));
           }
           break;

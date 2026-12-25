@@ -120,12 +120,43 @@ function writeArtifact(name, content) {
   };
 }
 
+function verifyInstalledEngine(agentContext) {
+  const manifestPath = path.join(workspace, 'installed-engine-manifest.json');
+  let manifest;
+  try { manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')); }
+  catch { throw Object.assign(new Error('Engine 安装清单缺失'), { code: 'ENGINE_BUNDLE_MANIFEST_MISSING' }); }
+  if (!manifest || typeof manifest.files !== 'object' || typeof manifest.agentFilesHash !== 'string') {
+    throw Object.assign(new Error('Engine 安装清单非法'), { code: 'ENGINE_BUNDLE_MANIFEST_INVALID' });
+  }
+  const entries = {};
+  for (const rel of Object.keys(manifest.files).sort()) {
+    if (!rel.startsWith('src/agent-engine/')) throw Object.assign(new Error('Engine 清单路径非法'), { code: 'ENGINE_BUNDLE_MANIFEST_INVALID' });
+    const relPath = rel.slice('src/agent-engine/'.length);
+    if (relPath.split(/[\\/]/).some((p) => p === '..' || p === '' || p === '.')) {
+      throw Object.assign(new Error('Engine 清单路径穿越'), { code: 'ENGINE_BUNDLE_MANIFEST_INVALID' });
+    }
+    const abs = path.join(workspace, 'agent-engine', relPath);
+    const stat = fs.lstatSync(abs);
+    if (stat.isSymbolicLink() || !stat.isFile()) throw Object.assign(new Error('Engine 安装文件非法'), { code: 'ENGINE_BUNDLE_MANIFEST_INVALID' });
+    const hash = crypto.createHash('sha256').update(fs.readFileSync(abs)).digest('hex');
+    if (hash !== manifest.files[rel]) throw Object.assign(new Error('Engine 安装文件 Hash 不一致'), { code: 'ENGINE_BUNDLE_HASH_MISMATCH' });
+    entries[rel] = hash;
+  }
+  const computed = crypto.createHash('sha256').update(JSON.stringify({ version: manifest.version, entries })).digest('hex');
+  if (computed !== manifest.agentFilesHash) throw Object.assign(new Error('Engine 安装整体 Hash 不一致'), { code: 'ENGINE_BUNDLE_HASH_MISMATCH' });
+  if (agentContext.engineAgentFilesHash && computed !== agentContext.engineAgentFilesHash) {
+    throw Object.assign(new Error('Engine 安装 Hash 与 Parent Launch Context 不一致'), { code: 'ENGINE_BUNDLE_HASH_MISMATCH' });
+  }
+  return { verified: true, agentFilesHash: computed };
+}
+
 async function executeRun(payload) {
   const text = String(payload?.text ?? '');
   const agentContext = payload?.agentContext && typeof payload.agentContext === 'object' ? payload.agentContext : {};
   const providerId = String(payload?.providerId ?? payload?.modelConfig?.providerId ?? '');
   if (!providerId) throw Object.assign(new Error('缺少 providerId'), { code: 'PROVIDER_REQUIRED' });
   const budget = payload?.budget ?? {};
+  verifyInstalledEngine(agentContext);
   const toolIds = Array.isArray(agentContext.allowedToolIds) ? agentContext.allowedToolIds
     : (Array.isArray(agentContext.allowedTools) ? agentContext.allowedTools : []);
   const tools = toolIds.map((toolId) => ({ toolId }));
@@ -137,8 +168,23 @@ async function executeRun(payload) {
     }, 30000);
     return toolResponse;
   };
+  const checkpoint = async (cp) => {
+    const res = await request('bridge.checkpoint', { checkpoint: cp }, 15000);
+    if (!res || res.ok !== true) {
+      throw Object.assign(new Error(res?.message ?? 'Checkpoint 持久化失败'), {
+        code: res?.errorCode ?? 'CHECKPOINT_PERSIST_FAILED', outcomeUnknown: true,
+      });
+    }
+  };
+  const toolReconcile = async ({ toolCallId, invocationId, toolId }) => {
+    const res = await request('bridge.tool.reconcile', { toolCallId, invocationId, toolId }, 15000);
+    if (!res || res.state === 'error') {
+      throw Object.assign(new Error(res?.errorCode ?? 'TOOL_RECONCILE_FAILED'), { code: 'TOOL_RECONCILE_FAILED' });
+    }
+    return res;
+  };
   const engine = createAgentEngine({
-    modelClient, toolInvoker, tools,
+    modelClient, toolInvoker, tools, toolReconcile,
     limits: {
       maxAgentTurns: budget.maxAgentTurns,
       maxModelRequests: budget.maxModelRequests,
@@ -147,7 +193,7 @@ async function executeRun(payload) {
       maxOutputTokens: budget.maxOutputTokens,
     },
     onEvent: (event) => send('run.event', { payload: { kind: 'agent_event', event } }),
-    checkpoint: async (checkpoint) => send('run.event', { payload: { kind: 'agent_checkpoint', checkpoint } }),
+    checkpoint,
     engineBuildHash: agentContext.engineBuildHash ?? null,
   });
   const result = await engine.run({
@@ -202,7 +248,7 @@ rl.on('line', async (line) => {
   }
   const correlationId = message.requestId ?? message.payload?.requestId ?? null;
   const waiter = correlationId ? pending.get(correlationId) : null;
-  if (waiter && (message.type === 'bridge.model.response' || message.type === 'bridge.tool.response')) {
+  if (waiter && ['bridge.model.response', 'bridge.tool.response', 'bridge.checkpoint.response', 'bridge.tool.reconcile.response'].includes(message.type)) {
     pending.delete(correlationId); activeRequests.delete(correlationId); clearTimeout(waiter.timer);
     waiter.resolve(message.payload ?? {}); return;
   }

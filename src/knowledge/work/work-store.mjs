@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import { openDatabase } from '../../persistence/database-adapter.mjs';
 import { canonicalJson } from '../../persistence/canonical-json.mjs';
 
-export const WORK_DB_SCHEMA_VERSION = 4;
+export const WORK_DB_SCHEMA_VERSION = 5;
 
 export const WORK_STATUS = Object.freeze({
   DRAFT: 'draft',
@@ -56,6 +56,9 @@ export const WORK_ERROR = Object.freeze({
   REVIEW_UNAUTHORIZED: 'WORK_REVIEW_UNAUTHORIZED',
   REVIEWER_NOT_MEMBER: 'WORK_REVIEWER_NOT_MEMBER',
   REVIEWER_IS_AGENT: 'WORK_REVIEWER_IS_AGENT',
+  EVIDENCE_REQUIRED: 'WORK_EVIDENCE_REQUIRED',
+  SOURCE_UNVERIFIED: 'WORK_SOURCE_UNVERIFIED',
+  EVIDENCE_INVALID: 'WORK_EVIDENCE_INVALID',
   DB_SCHEMA_TOO_NEW: 'WORK_DB_SCHEMA_TOO_NEW',
 });
 
@@ -137,11 +140,22 @@ function schemaStatements() {
        created_at TEXT NOT NULL
      )`,
     `CREATE INDEX IF NOT EXISTS idx_work_review_work ON work_review(work_id, created_at)`,
+    `CREATE TABLE IF NOT EXISTS work_evidence_snapshot (
+       snapshot_id TEXT PRIMARY KEY,
+       work_id TEXT NOT NULL,
+       evidence_hash TEXT NOT NULL,
+       snapshot_json TEXT NOT NULL,
+       created_at TEXT NOT NULL
+     )`,
+    `CREATE INDEX IF NOT EXISTS idx_work_evidence_work ON work_evidence_snapshot(work_id, created_at)`,
+    `CREATE TRIGGER IF NOT EXISTS work_evidence_no_update BEFORE UPDATE ON work_evidence_snapshot
+       BEGIN SELECT RAISE(ABORT, 'work_evidence_snapshot is append-only'); END`,
+    `CREATE TRIGGER IF NOT EXISTS work_evidence_no_delete BEFORE DELETE ON work_evidence_snapshot
+       BEGIN SELECT RAISE(ABORT, 'work_evidence_snapshot is append-only'); END`,
     `CREATE TRIGGER IF NOT EXISTS work_review_no_update BEFORE UPDATE ON work_review
        BEGIN SELECT RAISE(ABORT, 'work_review is append-only'); END`,
     `CREATE TRIGGER IF NOT EXISTS work_review_no_delete BEFORE DELETE ON work_review
        BEGIN SELECT RAISE(ABORT, 'work_review is append-only'); END`,
-    `CREATE TABLE IF NOT EXISTS work_event_no_update BEFORE UPDATE ON work_event`,
     `CREATE INDEX IF NOT EXISTS idx_work_package_project ON work_package (project_id)`,
     `CREATE INDEX IF NOT EXISTS idx_work_package_status ON work_package (status)`,
     `CREATE INDEX IF NOT EXISTS idx_work_link_work ON work_link (work_id)`,
@@ -259,6 +273,31 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
   }
   function listReviews(workId) {
     return db.all('SELECT review_id FROM work_review WHERE work_id = ? ORDER BY created_at ASC, rowid ASC', workId).map((r) => getReview(r.review_id));
+  }
+
+  function insertEvidenceSnapshot({ snapshotId, workId, evidenceHash, snapshot, createdAt }) {
+    db.run(
+      `INSERT INTO work_evidence_snapshot (snapshot_id, work_id, evidence_hash, snapshot_json, created_at)
+       VALUES (?,?,?,?,?)`,
+      snapshotId, workId, evidenceHash, canonicalJson(snapshot), createdAt,
+    );
+    return getEvidenceSnapshot(snapshotId);
+  }
+
+  function getEvidenceSnapshot(snapshotId) {
+    const r = db.get('SELECT * FROM work_evidence_snapshot WHERE snapshot_id = ?', snapshotId);
+    return r ? {
+      snapshotId: r.snapshot_id, workId: r.work_id, evidenceHash: r.evidence_hash,
+      snapshot: JSON.parse(r.snapshot_json), createdAt: r.created_at,
+    } : null;
+  }
+
+  function latestEvidenceSnapshot(workId) {
+    const r = db.get('SELECT * FROM work_evidence_snapshot WHERE work_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1', workId);
+    return r ? {
+      snapshotId: r.snapshot_id, workId: r.work_id, evidenceHash: r.evidence_hash,
+      snapshot: JSON.parse(r.snapshot_json), createdAt: r.created_at,
+    } : null;
   }
 
   function getWork(workId) {
@@ -410,6 +449,8 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
     insertManifest, getManifest, listManifests,
     addLink, listLinks,
     insertReview, insertReviewWithEvent, getReview, listReviews,
+    insertEvidenceSnapshot, getEvidenceSnapshot, latestEvidenceSnapshot,
+    transaction: (fn) => db.transaction(fn),
     rebuildProjection, checkIntegrity, backupTo, close,
     __rawDatabaseForTests: db,
   });

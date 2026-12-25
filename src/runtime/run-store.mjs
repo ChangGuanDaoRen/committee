@@ -327,7 +327,25 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
           'SELECT e.run_id FROM run_idempotency i JOIN run_event e ON e.event_id = i.event_id WHERE i.scope = ? AND i.key = ?',
           'run_event', requested.idempotencyKey,
         );
-        if (prior) return { events: { applied: [], streamSequence: currentStreamSequence() }, outbox: null, replayRunId: prior.run_id };
+        if (prior) {
+          // POC-12.5：重复 Request ID 必须在事务内比较 Fingerprint，不同内容必须冲突而不是静默 Replay。
+          const priorRun = db.get('SELECT run_id, request_fingerprint FROM run_projection WHERE run_id = ?', prior.run_id);
+          const expectedFingerprint = outboxInput.requestFingerprint ?? null;
+          const priorFingerprint = priorRun?.request_fingerprint ?? null;
+          if (expectedFingerprint && priorFingerprint && expectedFingerprint !== priorFingerprint) {
+            throw new RunStoreError(
+              `runRequestId 冲突：${requested.idempotencyKey} 已用于不同请求内容`,
+              {
+                code: 'RUN_REQUEST_ID_CONFLICT',
+                details: { idempotencyKey: requested.idempotencyKey, runId: prior.run_id },
+              },
+            );
+          }
+          return {
+            events: { applied: [], streamSequence: currentStreamSequence() },
+            outbox: null, replayRunId: prior.run_id, replay: true,
+          };
+        }
       }
       if (admission) {
         const max = Number(admission.maxConcurrentRuns);
@@ -466,6 +484,32 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
       state, error, bumpAttempts ? 1 : 0, at, commandId,
     );
     return getOutbox(commandId);
+  }
+
+  /** 条件状态转移：只有当前状态等于 from 时才更新（Dispatch 线性化点）。 */
+  function transitionOutbox({ commandId, from, to, error = null, bumpAttempts = false, leaseUntilMs = null } = {}) {
+    if (!OUTBOX_STATE_SET.has(to)) {
+      throw new RunStoreError(`非法 Outbox 状态：${to}`, { code: RUN_ERROR.OUTBOX_INVALID_STATE });
+    }
+    const allowedFrom = Array.isArray(from) ? from : [from];
+    if (!allowedFrom.every((st) => OUTBOX_STATE_SET.has(st))) {
+      throw new RunStoreError(`非法 Outbox 源状态：${String(from)}`, { code: RUN_ERROR.OUTBOX_INVALID_STATE });
+    }
+    const at = nowIso();
+    const placeholders = allowedFrom.map(() => '?').join(',');
+    const result = db.run(
+      `UPDATE run_outbox
+       SET state = ?, last_error = COALESCE(?, last_error), attempts = attempts + ?, updated_at = ?,
+           lease_until_ms = COALESCE(?, lease_until_ms)
+       WHERE command_id = ? AND state IN (${placeholders})`,
+      to, error, bumpAttempts ? 1 : 0, at, leaseUntilMs, commandId, ...allowedFrom,
+    );
+    if (Number(result?.changes ?? 0) !== 1) return null;
+    return getOutbox(commandId);
+  }
+
+  function listOutboxForRun(runId) {
+    return db.all('SELECT * FROM run_outbox WHERE run_id = ? ORDER BY created_at ASC', runId).map(rowToOutbox);
   }
 
   function getOutbox(commandId) {
@@ -648,6 +692,8 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
     appendEventsWithOutbox,
     claimOutbox,
     claimNextOutbox,
+    transitionOutbox,
+    listOutboxForRun,
     updateOutboxDispatch,
     listExpiredLeases,
     updateOutboxState,

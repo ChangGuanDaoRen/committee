@@ -256,15 +256,17 @@ export function openCommittee({
   const runStore = openRunStore({ file: runtimeFile, busyTimeoutMs });
   const agentSessionFile = agentSessionFileOption ?? path.join(path.dirname(file), 'agent-sessions.db');
   const agentSessionStore = openAgentSessionStore({ file: agentSessionFile, busyTimeoutMs });
-  const agentCheckpointManager = createCheckpointManager({ store: agentSessionStore });
+  const engineBundle = (() => { try { return computeEngineBundle(); } catch { return null; } })();
+  const engineBuildHash = engineBundle?.bundleHash ?? null;
+  // POC-12.5：Checkpoint Manager 必须绑定真实 Engine Build Hash；缺失时拒绝恢复。
+  const agentCheckpointManager = createCheckpointManager({ store: agentSessionStore, engineBuildHash, now });
   const agentEngineRegistry = createEngineRegistry();
-  try {
-    const engineBundle = computeEngineBundle();
+  if (engineBundle) {
     agentEngineRegistry.register({
       engineId: NATIVE_ENGINE_ID, engineVersion: NATIVE_ENGINE_VERSION, engineKind: 'committee_native',
       engineBuildHash: engineBundle.bundleHash, supportedCapabilities: engineBundle.capabilities,
     });
-  } catch { /* Bundle 缺失时 Registry 为空，不伪造 */ }
+  }
   const adapterRegistry = createAdapterRegistry({ allowTestAdapters: mode === MODES.TEST_ONLY });
 
   // 测试模式默认注册 Fake Adapter（作为合同参考实现）
@@ -296,27 +298,79 @@ export function openCommittee({
       }));
     }
     if (checkpoint) {
+      const run = runStore.getRun(runId);
+      // POC-12.5：Action Snapshot 先落盘（append-only），Checkpoint 再引用它。
+      let actionSnapshotId = checkpoint.actionSnapshotId ?? null;
+      let actionHash = checkpoint.actionHash ?? null;
+      let responseHash = checkpoint.responseHash ?? null;
+      if (checkpoint.actionSnapshot) {
+        const snap = checkpoint.actionSnapshot;
+        const savedAction = agentSessionStore.saveActionSnapshot({
+          snapshotId: snap.snapshotId, requestId: snap.requestId, sessionId, runId,
+          turn: snap.turn, action: snap.action, responseHash: snap.responseHash,
+          engineBuildHash: snap.engineBuildHash ?? checkpoint.engineBuildHash ?? engineBuildHash,
+        });
+        actionSnapshotId = savedAction.snapshotId;
+        actionHash = savedAction.actionHash;
+        responseHash = savedAction.responseHash;
+        agentSessionStore.upsertModelTurn({
+          requestId: snap.requestId, sessionId, runId, turn: snap.turn, state: 'action_persisted',
+          providerResultState: 'response_received', responseRef: savedAction.snapshotId,
+          responseHash: savedAction.responseHash, actionSnapshotId: savedAction.snapshotId,
+          actionHash: savedAction.actionHash, usage: snap.usage ?? null,
+        });
+      }
       const saved = agentSessionStore.saveCheckpoint({
         sessionId, runId, turn: checkpoint.turn ?? 0, state: checkpoint.state ?? 'unknown',
+        agentPrincipalId: checkpoint.agentPrincipalId ?? run?.principalId ?? null,
+        membershipId: checkpoint.membershipId ?? run?.membershipId ?? null,
+        committeeId: checkpoint.committeeId ?? run?.committeeId ?? null,
+        workId: checkpoint.workId ?? run?.requestPayload?.workId ?? null,
         contextManifestRef: checkpoint.contextManifestRef ?? null, conversationHash: checkpoint.conversationHash ?? null,
-        completedToolCallIds: checkpoint.completedToolCallIds ?? [], toolInvocationRefs: checkpoint.toolInvocationRefs ?? [], toolResults: checkpoint.toolResults ?? [],
+        completedToolCallIds: checkpoint.completedToolCallIds ?? [],
+        toolInvocationRefs: checkpoint.toolInvocationRefs ?? [],
+        toolCallInvocations: checkpoint.toolCallInvocations ?? [],
+        toolResults: checkpoint.toolResults ?? [],
         settledModelRequestIds: checkpoint.settledModelRequestIds ?? [],
         unsettledRequestIds: checkpoint.unsettledRequestIds ?? [], pendingToolInvocationIds: checkpoint.pendingToolInvocationIds ?? [],
         conversationSnapshot: checkpoint.conversationSnapshot ?? null,
+        pendingAction: checkpoint.pendingAction ?? null,
+        actionSnapshotId, actionHash, responseHash,
         contextManifestId: checkpoint.contextManifestId ?? null, contextManifestHash: checkpoint.contextManifestHash ?? null,
         contextSnapshotHash: checkpoint.contextSnapshotHash ?? null,
         budgetSnapshot: checkpoint.budgetSnapshot ?? {}, deadlineAt: checkpoint.deadlineAt ?? null,
-        engineBuildHash: checkpoint.engineBuildHash ?? null, phase: checkpoint.phase ?? null,
+        engineBuildHash: checkpoint.engineBuildHash ?? engineBuildHash, phase: checkpoint.phase ?? null,
       });
       agentSessionStore.upsertSession({ ...session, lastCheckpointId: saved.checkpointId, currentRunId: runId });
     }
     if (event) {
-      const eventId = `aev-${runId}-${event.sequence ?? 0}-${event.eventType}`;
+      const eventId = `aev-${runId}-${event.sequence ?? 0}-${event.eventType}-${event.at ?? ''}`;
       agentSessionStore.appendEvent({ eventId, sessionId, runId, eventType: event.eventType, payload: event.payload ?? {} });
       const terminalMap = { AgentRunCompleted: 'completed', AgentRunFailed: 'failed', AgentRunCancelled: 'cancelled', AgentRunOutcomeUnknown: 'outcome_unknown' };
       if (terminalMap[event.eventType]) {
         agentSessionStore.upsertSession({ ...session, status: terminalMap[event.eventType], currentRunId: runId });
       }
+      // POC-12.5：Model Turn 状态机（只记录已发生的真实事实）
+      const p = event.payload ?? {};
+      try {
+        if (event.eventType === 'AgentModelRequestDispatched' && p.requestId) {
+          agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'dispatch_started' });
+        } else if (event.eventType === 'AgentModelResponseReceived' && p.requestId) {
+          agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'response_received', providerResultState: 'response_received', responseHash: p.responseHash ?? null, usage: p.usage ?? null });
+        } else if (event.eventType === 'AgentToolResultReceived' && p.ok === true) {
+          const latest = agentSessionStore.listModelTurns(sessionId).at(-1);
+          if (latest) agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'action_applied' });
+        } else if (terminalMap[event.eventType]) {
+          const latest = agentSessionStore.listModelTurns(sessionId).at(-1);
+          if (latest && event.eventType === 'AgentRunCompleted') {
+            agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'settled', settledAt: new Date(now()).toISOString() });
+          } else if (latest && event.eventType === 'AgentRunOutcomeUnknown') {
+            agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'outcome_unknown' });
+          } else if (latest && event.eventType === 'AgentRunFailed') {
+            agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'failed' });
+          }
+        }
+      } catch { /* Turn 状态补充失败不改变主事实；恢复校验会因缺少状态拒绝 */ }
     }
   }
 
@@ -371,6 +425,22 @@ export function openCommittee({
     }
   }
 
+  /** POC-12.5：Tool Journal 对账（恢复时读取原 Invocation 结果，不重跑工具）。 */
+  const toolReconcileHandler = async ({ runId, toolCallId = null, invocationId = null, toolId = null } = {}) => {
+    const invId = invocationId ?? (toolCallId ? `inv-${runId}-${crypto.createHash('sha256').update(String(toolCallId)).digest('hex').slice(0, 16)}` : null);
+    if (!invId) return { state: 'not_found' };
+    let inv;
+    try { inv = journal.getInvocation(invId); } catch { return { state: 'error', errorCode: 'TOOL_JOURNAL_READ_FAILED' }; }
+    if (!inv) return { state: 'not_found', invocationId: invId };
+    if (inv.toolId && toolId && inv.toolId !== toolId) return { state: 'denied', invocationId: invId };
+    if (inv.status === 'succeeded') return { state: 'succeeded', invocationId: invId, result: inv.result ?? null };
+    if (inv.status === 'started') return { state: 'started', invocationId: invId };
+    if (inv.status === 'outcome_unknown') return { state: 'unknown', invocationId: invId };
+    if (inv.status === 'failed') return { state: 'failed', invocationId: invId };
+    if (['denied', 'rejected', 'expired'].includes(inv.status)) return { state: 'denied', invocationId: invId };
+    return { state: 'unknown', invocationId: invId };
+  };
+
   if (windowsSandboxOption && windowsSandboxOption.enabled !== false) {
     if (mode !== MODES.TEST_ONLY) {
       throw new RuntimeError('Windows AppContainer Runtime 接入只允许在 test_only 模式注册', {
@@ -410,6 +480,8 @@ export function openCommittee({
       budget: windowsSandboxOption.budget ?? null,
       timeoutMs: windowsSandboxOption.timeoutMs ?? 120000,
       onToolRequest: proxyHandler,
+      onAgentEvent: recordAgentEvent,
+      onToolReconcile: toolReconcileHandler,
       now,
     });
     adapterRegistry.register({
@@ -446,7 +518,10 @@ export function openCommittee({
       sandboxProvider: provider, modelBroker, providerId,
       budget: processSandboxOption.budget ?? null,
       timeoutMs: processSandboxOption.timeoutMs ?? 120000,
-      onToolRequest: proxyHandler, now,
+      onToolRequest: proxyHandler,
+      onAgentEvent: recordAgentEvent,
+      onToolReconcile: toolReconcileHandler,
+      now,
     });
     adapterRegistry.register({
       adapter: controlledWorkerAdapter, manifest: controlledWorkerAdapter.describeCapabilities(),
@@ -795,20 +870,13 @@ export function openCommittee({
       const hash = crypto.createHash('sha256').update(buf).digest('hex');
       return { artifactId, sha256: hash, size: buf.length, mediaType: meta.mediaType ?? null, valid: hash === meta.sha256 && buf.length === meta.size };
     },
-    sourceVerifier: ({ workId }) => {
-      const work = workStore.getWork(workId);
-      if (!work?.contextManifestId) return false;
-      const manifest = workStore.getManifest(work.contextManifestId);
-      if (!manifest) return false;
-      const allowed = new Set(work.allowedSourceIds ?? []);
-      if (!(manifest.payload?.sources ?? []).every((sourceRef) => allowed.has(String(sourceRef.sourceId ?? '')))) return false;
-      try {
-        const event = [...workStore.listEvents()].reverse().find((e) => e.eventType === 'WorkSourceVerified' && e.payload?.workId === workId);
-        return Boolean(event && event.payload.manifestId === work.contextManifestId && event.payload.verified === true);
-      } catch { return false; }
-    },
+    // POC-12.5：历史 WorkSourceVerified 事件不能证明当前来源仍匹配。
+    // 真实来源验证必须走异步 finalizeEvidence（重新授权 + 重新读取 + 重算 Hash）；
+    // 这个同步验证器存在只表示「本实例要求实时证据」，且永远 fail-closed。
+    sourceVerifier: () => false,
     toolInvocationLookup: ({ runId }) => {
-      try { return journal.listInvocations({ runId, limit: 1000 }); } catch { return []; }
+      return journal.listInvocations({ limit: 1000 })
+        .filter((inv) => String(inv.invocationId ?? '').startsWith(`inv-${runId}-`));
     },
     getMembership: ({ principalId, committeeId }) => {
       const snap = store.readSnapshot();
@@ -886,15 +954,21 @@ export function openCommittee({
     return fn(input);
   }
 
-  const engineBundleForContext = (() => { try { return computeEngineBundle(); } catch { return null; } })();
+  const configuredContextBudget = windowsSandboxOption?.budget ?? processSandboxOption?.budget ?? {};
+  const contextBudget = {
+    ...configuredContextBudget,
+    maxWallClockMs: Number(configuredContextBudget?.maxWallClockMs ?? 120000),
+  };
   agentContextResolverRef = createAgentContextResolver({
     orgStore: store,
     workService,
     knowledgeSourceService,
     knowledgeGate,
     toolRegistry: registry,
-    engineBuildHash: engineBundleForContext?.bundleHash ?? null,
-    budget: windowsSandboxOption?.budget ?? processSandboxOption?.budget ?? {},
+    engineBuildHash,
+    engineAgentFilesHash: engineBundle?.agentFilesHash ?? null,
+    budget: contextBudget,
+    assertActorContext: boundAssertContext,
     authorizeTool: ({ actorContext, tool, committeeId }) => {
       if (!tool.action) return false;
       try {
@@ -1241,6 +1315,22 @@ export function openCommittee({
     return knowledgeGate.authorize({ actorContext, action, committeeId, classification: 'confidential' });
   }
 
+  async function finalizeWorkEvidence(actorContext, input = {}) {
+    return workService.finalizeEvidence({
+      workId: input.workId, actorContext, actorRef: `principal:${actorContext.principalId}`,
+      authorizeSource: async ({ actorContext: ac, work: w, sourceId }) => {
+        try {
+          const authz = knowledgeGate.authorize({ actorContext: ac, action: 'knowledge.document.read', committeeId: w.committeeId, sourceId });
+          const decision = authz?.decision ?? authz;
+          return { outcome: decision?.outcome ?? 'deny', decisionId: decision?.decisionId ?? null, reasonCodes: decision?.reasonCodes ?? [] };
+        } catch (error) {
+          return { outcome: 'deny', reasonCodes: [String(error?.code ?? 'AUTH_DENIED') + ':' + String(error?.message ?? error).slice(0,160)] };
+        }
+      },
+      readSource: async ({ sourceId, path: rel }) => knowledgeSourceService.getDocument({ sourceId, path: rel }),
+    });
+  }
+
   const workPackages = Object.freeze({
     create: (actorContext, input = {}) => {
       workGate(actorContext, 'knowledge.work.create', input.committeeId);
@@ -1329,10 +1419,15 @@ export function openCommittee({
       workGate(actorContext, 'knowledge.work.read', input.committeeId);
       return workService.getLinks(input.workId, input.linkType ?? null);
     },
-    submitForReview: (actorContext, input = {}) => {
+    finalizeEvidence: async (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.read', input.committeeId);
+      return finalizeWorkEvidence(actorContext, input);
+    },
+    submitForReview: async (actorContext, input = {}) => {
       workGate(actorContext, 'knowledge.work.manage', input.committeeId);
+      const evidence = await finalizeWorkEvidence(actorContext, input);
       return workService.submitForReview({
-        workId: input.workId, actorRef: `principal:${actorContext.principalId}`,
+        workId: input.workId, actorRef: `principal:${actorContext.principalId}`, evidence,
       });
     },
     reopen: (actorContext, input = {}) => {
@@ -1341,42 +1436,36 @@ export function openCommittee({
     },
     verifySources: async (actorContext, input = {}) => {
       workGate(actorContext, 'knowledge.work.read', input.committeeId);
-      const work = workService.getWorkPackage(input.workId);
-      const manifest = workService.getContextManifest(input.workId);
-      if (!manifest) throw new Error('WORK_CONTEXT_MANIFEST_MISSING');
-      const allowed = new Set(work.allowedSourceIds ?? []);
-      const sources = [];
-      for (const ref of manifest.sources ?? []) {
-        const sourceId = String(ref.sourceId ?? '');
-        if (!allowed.has(sourceId)) throw new Error(`WORK_SOURCE_SCOPE_DENIED:${sourceId}`);
-        const gate = knowledgeGate.authorize({ actorContext, action: 'knowledge.document.read', committeeId: work.committeeId, sourceId });
-        const gateDecision = gate?.decision ?? gate;
-        if (gateDecision?.outcome !== 'allow') throw new Error(`WORK_SOURCE_DENIED:${sourceId}`);
-        const doc = await knowledgeSourceService.getDocument({ sourceId, path: ref.relativePath ?? ref.path });
-        const actualHash = doc?.contentHash ?? null;
-        if (!actualHash || (ref.contentHash && actualHash !== ref.contentHash)) throw new Error(`WORK_SOURCE_HASH_MISMATCH:${sourceId}`);
-        sources.push({ sourceId, path: ref.relativePath ?? ref.path, expectedHash: ref.contentHash ?? null, actualHash, verified: true });
-      }
-      const result = { workId: work.workId, manifestId: manifest.manifestId, manifestHash: manifest.manifestHash, verified: true, sources };
-      workStore.appendEvent({ eventType: 'WorkSourceVerified', actorRef: `principal:${actorContext.principalId}`, occurredAt: new Date(now()).toISOString(), payload: result });
+      const evidence = await finalizeWorkEvidence(actorContext, input);
+      const bad = evidence.snapshot.sources.filter((x) => x.verified !== true);
+      if (bad.length > 0) throw new Error(`WORK_SOURCE_UNVERIFIED:${bad.map((x) => `${x.sourceId}:${x.reason}:${x.expectedHash}:${x.actualHash}`).join(',')}`);
+      if (evidence.snapshot.manifest && evidence.snapshot.manifest.valid !== true) throw new Error('WORK_CONTEXT_MANIFEST_INVALID');
+      const result = {
+        workId: evidence.workId, manifestId: evidence.snapshot.manifest?.manifestId ?? null,
+        manifestHash: evidence.snapshot.manifest?.manifestHash ?? null,
+        verified: true, sources: evidence.snapshot.sources, snapshotId: evidence.snapshotId, evidenceHash: evidence.evidenceHash,
+      };
       return result;
     },
-    submitReview: (actorContext, input = {}) => {
+    submitReview: async (actorContext, input = {}) => {
       workGate(actorContext, 'knowledge.work.review', input.committeeId);
+      const evidence = await finalizeWorkEvidence(actorContext, input);
       return workService.submitReview({
-        workId: input.workId, actorContext, decision: input.decision ?? 'approved', comment: input.comment ?? '',
+        workId: input.workId, actorContext, decision: input.decision ?? 'approved', comment: input.comment ?? '', evidence,
       });
     },
     reviews: (actorContext, input = {}) => {
       workGate(actorContext, 'knowledge.work.read', input.committeeId);
       return workService.listReviews(input.workId);
     },
-    complete: (actorContext, input = {}) => {
+    complete: async (actorContext, input = {}) => {
       // POC-12.3：完成必须绑定独立 Review Record，不再接受布尔审批
+      // POC-12.5：完成前重新执行实时 Evidence Verification（来源/Artifact/Tool/Run）
       workGate(actorContext, 'knowledge.work.review', input.committeeId);
+      const evidence = await finalizeWorkEvidence(actorContext, input);
       return workService.complete({
         workId: input.workId, reviewId: input.reviewId ?? null,
-        actorRef: `principal:${actorContext.principalId}`,
+        actorRef: `principal:${actorContext.principalId}`, evidence,
       });
     },
     cancel: (actorContext, input = {}) => {
@@ -2072,17 +2161,29 @@ export function openCommittee({
       budgetStatus: (runId) => (modelBroker ? modelBroker.getBudgetStatus(runId) : null),
       engineReadiness: (options = {}) => {
         const bundle = (() => { try { return computeEngineBundle(); } catch { return null; } })();
-        let sessionCount = 0; let checkpointCount = 0; let integrityOk = false;
-        try { const i = agentSessionStore.checkIntegrity(); sessionCount = i.sessionCount; integrityOk = i.ok; checkpointCount = agentSessionStore.listSessions({ limit: 1000 }).filter((x) => x.lastCheckpointId).length; } catch { /* ignore */ }
+        let sessionCount = 0; let checkpointCount = 0; let eventCount = 0; let actionSnapshotCount = 0; let integrityOk = false;
+        try {
+          const i = agentSessionStore.checkIntegrity();
+          sessionCount = i.sessionCount; integrityOk = i.ok;
+          eventCount = i.eventCount ?? 0; actionSnapshotCount = i.actionSnapshotCount ?? 0;
+          checkpointCount = agentSessionStore.listSessions({ limit: 1000 }).filter((x) => x.lastCheckpointId).length;
+        } catch { /* ignore */ }
+        let evidenceFinalizations = 0;
+        try { evidenceFinalizations = workStore.listEvents().filter((e) => e.eventType === 'WorkEvidenceFinalized').length; } catch { /* ignore */ }
         return {
           engineId: bundle?.engineId ?? 'committee-native-agent-engine',
           engineVersion: bundle?.engineVersion ?? '1.0.0',
           engineKind: bundle?.engineKind ?? 'committee_native',
           engineBuildHash: bundle?.bundleHash ?? null,
           committee_native_engine_readiness: bundle ? 'registered' : 'missing',
-          agent_loop_readiness: sessionCount > 0 ? 'execution_evidence_present' : 'not_verified',
+          // 只有真实 Agent Run 事件 + Action Snapshot 可追溯时才表示 Agent Loop 执行过
+          agent_loop_readiness: sessionCount > 0 && eventCount > 0 ? 'execution_evidence_present' : 'not_verified',
           session_persistence_readiness: sessionCount > 0 && integrityOk ? 'store_integrity_verified' : 'not_verified',
+          // 有 Checkpoint 只能表示 Evidence Available；跨进程恢复由测试证据证明，不能由数量冒充
           checkpoint_recovery_readiness: checkpointCount > 0 ? 'evidence_available' : 'not_verified',
+          action_persistence_readiness: actionSnapshotCount > 0 ? 'action_snapshot_evidence_present' : 'not_verified',
+          context_provenance_readiness: evidenceFinalizations > 0 ? 'source_verification_evidence_present' : 'not_verified',
+          work_evidence_readiness: evidenceFinalizations > 0 ? 'finalization_evidence_present' : 'not_verified',
           runtime_execution_readiness: (() => { const ri = loadRuntimeIntegration({ now }); return ri.status === 'valid' && ri.doc?.workerTokenVerified === true && ri.doc?.jobMembershipVerified === true ? 'verified' : 'not_verified'; })(),
           production_readiness: 'not_ready',
         };
@@ -2115,7 +2216,34 @@ export function openCommittee({
       events: (sessionId, options) => agentSessionStore.listEvents(sessionId, options),
       latestCheckpoint: (sessionId) => agentCheckpointManager.latest(sessionId),
       evaluateResume: (input) => agentCheckpointManager.evaluate(input),
-      restore: (input) => agentCheckpointManager.restoreSession(input),
+      restore: (input = {}) => {
+        const session = input.sessionId ? agentSessionStore.getSession(input.sessionId) : null;
+        const runId = input.runId ?? session?.currentRunId ?? null;
+        const run = runId ? runStore.getRun(runId) : null;
+        let runtimeFacts = input.runtimeFacts ?? null;
+        if (!runtimeFacts && run) {
+          let ledger = null;
+          try { ledger = modelBroker?.snapshotLedger(run.runId) ?? null; } catch { ledger = null; }
+          let journalFacts = [];
+          try {
+            journalFacts = journal.listInvocations({ limit: 1000 })
+              .filter((inv) => String(inv.invocationId ?? '').startsWith(`inv-${run.runId}-`))
+              .map((inv) => ({ invocationId: inv.invocationId, status: inv.status }));
+          } catch { journalFacts = [{ invocationId: 'journal-read-failed', status: 'outcome_unknown' }]; }
+          runtimeFacts = {
+            runStatus: run.status,
+            ledger: ledger ? { settled: ledger.settled ?? [], dispatchStarted: ledger.dispatchStarted ?? [], unknownRequests: ledger.unknownRequests ?? 0 } : null,
+            journal: journalFacts,
+          };
+        }
+        const expected = {
+          principalId: session?.agentPrincipalId ?? undefined,
+          committeeId: session?.committeeId ?? undefined,
+          workId: session?.workId ?? undefined,
+          ...(input.expected ?? {}),
+        };
+        return agentCheckpointManager.restoreSession({ ...input, runId: runId ?? input.runId, runtimeFacts, expected });
+      },
       integrity: () => agentSessionStore.checkIntegrity(),
     }),
     // POC-10：受控外部知识来源（每个方法都过 Knowledge Policy Gate）

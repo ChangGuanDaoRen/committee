@@ -19,6 +19,8 @@ import {
   WORK_STATUS, WORK_TRANSITIONS, WORK_ERROR, workError, manifestHashOf,
 } from './work-store.mjs';
 
+function sha256Hex(text) { return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex'); }
+
 function newWorkId() {
   return `wkp-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
 }
@@ -290,13 +292,13 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
    *
    * 规则：所有关联 Run 必须处于终态；不得有 outcome_unknown。
    */
-  function evaluateAcceptanceCriteria({ workId }) {
-    const work = requireWork(workId);
+  function evaluateCriteriaAgainst(work, evidence = null) {
+    const workId = work.workId;
     const artifacts = store.listLinks(workId, 'artifact');
     const runs = store.listLinks(workId, 'run');
     const runStatuses = runs.map((l) => ({ runId: l.refId, status: getRunStatus?.(l.refId)?.status ?? null }));
     const allTerminal = runStatuses.length > 0 && runStatuses.every((r) => TERMINAL_RUN_STATUSES.has(r.status));
-    const criteria = (work.acceptanceCriteria ?? []).map((c) => {
+    return (work.acceptanceCriteria ?? []).map((c) => {
       let satisfied = false; let reason = null; const refs = [];
       switch (c.verificationKind) {
         case 'artifact_exists':
@@ -306,6 +308,12 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
         case 'artifact_hash_valid': {
           if (artifacts.length === 0) { reason = '没有可校验 Hash 的 Artifact'; break; }
           refs.push(...artifacts.map((a) => a.refId));
+          if (evidence) {
+            const list = evidence.artifacts ?? [];
+            satisfied = list.length > 0 && list.every((a) => a.valid === true);
+            if (!satisfied) reason = 'Artifact 实际内容/Hash 校验失败或不可用';
+            break;
+          }
           if (typeof artifactVerifier !== 'function') { return { ...c, status: 'unverified', evidenceRefs: [], unmetReason: '未配置 Artifact 校验器' }; }
           const checks = artifacts.map((a) => {
             try { return artifactVerifier({ workId, artifactId: a.refId }) === true; } catch { return false; }
@@ -321,12 +329,26 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
         case 'source_hash_match': {
           if (!work.contextManifestId) { reason = '缺少 Context Manifest'; break; }
           refs.push(work.contextManifestId);
+          if (evidence) {
+            const sources = evidence.sources ?? [];
+            satisfied = evidence.manifestValid === true && sources.length > 0 && sources.every((x) => x.verified === true);
+            if (!satisfied) reason = '来源当前内容与 Manifest Hash 不一致或未验证';
+            break;
+          }
           if (typeof sourceVerifier !== 'function') { return { ...c, status: 'unverified', evidenceRefs: [], unmetReason: '未配置来源 Hash 校验器' }; }
           try { const r = sourceVerifier({ workId, manifestId: work.contextManifestId }); satisfied = r === true || r?.verified === true; } catch { satisfied = false; }
           if (!satisfied) reason = '来源 Hash 与 Manifest 不一致或无法验证';
           break;
         }
         case 'tool_invocation_evidence': {
+          if (evidence) {
+            if (evidence.toolEvidenceAvailable !== true) { return { ...c, status: 'unverified', evidenceRefs: [], unmetReason: 'Tool Journal 不可用' }; }
+            const invocations = (evidence.toolInvocations ?? []).filter((i) => i.outcome === 'succeeded');
+            satisfied = invocations.length > 0;
+            refs.push(...invocations.map((i) => i.invocationId).filter(Boolean));
+            if (!satisfied) reason = '没有真实完成的 Tool Invocation';
+            break;
+          }
           if (typeof toolInvocationLookup !== 'function') { return { ...c, status: 'unverified', evidenceRefs: [], unmetReason: '未配置 Tool Journal 查询' }; }
           const invocations = [];
           for (const r of runs) {
@@ -348,13 +370,29 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       }
       return { ...c, status: satisfied ? 'satisfied' : 'unmet', evidenceRefs: refs.filter(Boolean), unmetReason: reason };
     });
+  }
+
+  function evaluateAcceptanceCriteria({ workId, evidence = null }) {
+    const work = requireWork(workId);
+    const criteria = evaluateCriteriaAgainst(work, evidence);
     store.setAcceptanceCriteria(workId, criteria, work.criteriaFrozenAt ?? iso());
     store.appendEvent({ eventType: 'WorkAcceptanceCriteriaEvaluated', actorRef: 'system', occurredAt: iso(), payload: { workId, criteria } });
     return criteria;
   }
 
-  function submitForReview({ workId, actorRef = 'system' }) {
+  function submitForReview({ workId, actorRef = 'system', evidence = null }) {
     const work = requireWork(workId);
+    if (!evidence && typeof sourceVerifier === 'function') {
+      throw workError(WORK_ERROR.EVIDENCE_REQUIRED, '必须先用实时来源/成果证据验证（finalizeEvidence）后再提交评审', { workId });
+    }
+    if (evidence) {
+      if (evidence.workId !== workId) throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Evidence Snapshot 不属于该 WorkPackage', { workId });
+      const badSources = (evidence.snapshot?.sources ?? []).filter((x) => x.verified !== true);
+      if (badSources.length > 0) throw workError(WORK_ERROR.SOURCE_UNVERIFIED, `来源未通过实时验证：${badSources.map((x) => `${x.sourceId}(${x.reason})`).join(',')}`, { workId });
+      if (evidence.snapshot?.manifest && evidence.snapshot.manifest.valid !== true) {
+        throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Context Manifest 校验失败', { workId });
+      }
+    }
     const runs = store.listLinks(workId, 'run');
     if (runs.length === 0) {
       throw workError(WORK_ERROR.RUN_LINK_REQUIRED, '提交评审前必须有至少一个关联 Run', { workId });
@@ -382,7 +420,7 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
         );
       }
     }
-    const criteria = evaluateAcceptanceCriteria({ workId });
+    const criteria = evaluateAcceptanceCriteria({ workId, evidence: evidence?.snapshot ?? null });
     const unmet = criteria.filter((c) => c.required && c.status !== 'satisfied' && c.verificationKind !== 'manual_review');
     if (unmet.length > 0) {
       throw workError(WORK_ERROR.ACCEPTANCE_CRITERIA_UNMET,
@@ -422,6 +460,152 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       required: c.required !== false, requiredEvidence: c.requiredEvidence ?? [],
     })));
   }
+  /**
+   * POC-12.5：异步 Evidence Finalization。
+   * 重新授权、重新读取来源（经 Knowledge Source Service / Obsidian CLI），
+   * 对实际正文重算 SHA-256，并与 Artifact / Tool Journal / Run 事实一起固化。
+   */
+  async function finalizeEvidence({ workId, actorContext = null, authorizeSource = null, readSource = null, actorRef = 'system' } = {}) {
+    const work = requireWork(workId);
+    const problems = [];
+    let manifest = null;
+    let manifestValid = false;
+    const sources = [];
+    if (work.contextManifestId) {
+      const m = store.getManifest(work.contextManifestId);
+      if (!m) { problems.push('MANIFEST_MISSING'); }
+      else {
+        manifest = { manifestId: m.manifestId, manifestHash: m.manifestHash, workId: m.workId };
+        manifestValid = m.workId === workId && manifestHashOf(m.payload) === m.manifestHash;
+        if (!manifestValid) problems.push('MANIFEST_HASH_MISMATCH');
+        const allowed = new Set(work.allowedSourceIds ?? []);
+        for (const ref of m.payload?.sources ?? []) {
+          const sourceId = String(ref.sourceId ?? '');
+          const rel = String(ref.relativePath ?? '');
+          const expectedHash = String(ref.contentHash ?? '');
+          let verified = false; let actualHash = null; let reason = null; let decisionRef = null;
+          if (!allowed.has(sourceId)) reason = 'SOURCE_NOT_IN_ALLOWED_SCOPE';
+          else if (typeof authorizeSource !== 'function' || typeof readSource !== 'function') reason = 'SOURCE_VERIFIER_UNAVAILABLE';
+          else {
+            try {
+              const decision = await authorizeSource({ actorContext, work, sourceId });
+              decisionRef = decision?.decisionId ?? null;
+              if (!decision || decision.outcome !== 'allow') reason = `SOURCE_DENIED:${(decision?.reasonCodes ?? []).join('+')}`;
+              else {
+                const doc = await readSource({ sourceId, path: rel, work });
+                if (!doc || typeof doc.content !== 'string') reason = 'SOURCE_CONTENT_UNAVAILABLE';
+                else {
+                  actualHash = sha256Hex(doc.content);
+                  verified = actualHash === expectedHash;
+                  if (!verified) reason = 'SOURCE_HASH_MISMATCH';
+                }
+              }
+            } catch (error) { reason = `SOURCE_READ_FAILED:${error?.code ?? 'ERROR'}`; }
+          }
+          sources.push({
+            sourceId, path: rel, expectedHash, actualHash, verified,
+            decision: verified ? 'verified' : 'unverified', reason, decisionRef,
+            verifiedAt: iso(), verificationId: `sv-${crypto.randomBytes(6).toString('hex')}`,
+          });
+          if (!verified) problems.push(`SOURCE_UNVERIFIED:${sourceId}`);
+        }
+      }
+    } else {
+      problems.push('MANIFEST_MISSING');
+    }
+
+    const artifacts = store.listLinks(workId, 'artifact').map((x) => {
+      let actual = null; let unavailable = null;
+      try {
+        actual = typeof artifactSnapshot === 'function' ? artifactSnapshot({ workId, artifactId: x.refId }) : null;
+        if (!actual) unavailable = 'ARTIFACT_UNAVAILABLE';
+      } catch { unavailable = 'ARTIFACT_READ_FAILED'; }
+      if (unavailable) problems.push(`ARTIFACT_UNVERIFIED:${x.refId}`);
+      return { artifactId: x.refId, meta: x.meta ?? {}, actual, valid: actual?.valid === true, unavailable };
+    });
+
+    const runLinks = store.listLinks(workId, 'run');
+    const runs = runLinks.map((x) => {
+      let run = null;
+      try { run = getRunStatus?.(x.refId) ?? null; } catch { run = null; }
+      if (!run) problems.push(`RUN_UNAVAILABLE:${x.refId}`);
+      return {
+        runId: x.refId, available: Boolean(run), status: run?.status ?? null,
+        principalId: run?.principalId ?? null, membershipId: run?.membershipId ?? null,
+        committeeId: run?.committeeId ?? null, engineBuildHash: run?.engineBuildHash ?? null,
+        outcomeUnknown: run?.status === 'outcome_unknown',
+      };
+    });
+
+    let toolEvidenceAvailable = typeof toolInvocationLookup === 'function';
+    const toolInvocations = [];
+    if (toolEvidenceAvailable) {
+      for (const link of runLinks) {
+        try {
+          const list = toolInvocationLookup({ runId: link.refId }) ?? [];
+          for (const inv of list) {
+            const invId = String(inv.invocationId ?? '');
+            if (!invId.startsWith(`inv-${link.refId}-`) && inv.runId !== link.refId) continue;
+            const outcome = inv.outcome ?? inv.status ?? null;
+            toolInvocations.push({
+              runId: link.refId, invocationId: invId || null, toolId: inv.toolId ?? null, outcome,
+              authorizationDecisionRef: inv.authorizationDecisionRef ?? inv.permitId ?? null,
+              recoverable: ['succeeded', 'failed', 'outcome_unknown', 'started'].includes(outcome),
+            });
+          }
+        } catch (error) {
+          toolEvidenceAvailable = false;
+          problems.push(`TOOL_JOURNAL_READ_FAILED:${link.refId}`);
+        }
+      }
+    } else {
+      problems.push('TOOL_JOURNAL_UNAVAILABLE');
+    }
+
+    const criteriaEvaluation = evaluateCriteriaAgainst(work, { manifestValid, sources, artifacts, runs, toolInvocations, toolEvidenceAvailable });
+    const snapshot = {
+      schemaVersion: 2,
+      workId,
+      finalizedAt: iso(),
+      manifest: manifest ? { ...manifest, valid: manifestValid } : null,
+      sources, artifacts, runs, toolInvocations, toolEvidenceAvailable,
+      criteria: {
+        definitionHash: criteriaDefinitionHash(work),
+        evaluationHash: criteriaDefinitionHash({ ...work, acceptanceCriteria: criteriaEvaluation }),
+        evaluation: criteriaEvaluation,
+      },
+      engineBuildHashes: [...new Set(runs.map((r) => r.engineBuildHash).filter(Boolean))],
+      problems,
+    };
+    // Evidence Hash 覆盖稳定事实（不含 finalizedAt / verificationId / decisionRef 等易变字段），
+    // 这样 Complete 前重新验证只要事实未变就与 Review 绑定 Hash 一致。
+    const digest = {
+      schemaVersion: snapshot.schemaVersion,
+      workId: snapshot.workId,
+      manifest: snapshot.manifest ? { manifestId: snapshot.manifest.manifestId, manifestHash: snapshot.manifest.manifestHash, valid: snapshot.manifest.valid } : null,
+      sources: snapshot.sources.map((x) => ({ sourceId: x.sourceId, path: x.path, expectedHash: x.expectedHash, actualHash: x.actualHash, verified: x.verified, reason: x.reason })),
+      artifacts: snapshot.artifacts.map((x) => ({ artifactId: x.artifactId, valid: x.valid, sha256: x.actual?.sha256 ?? null, size: x.actual?.size ?? null, unavailable: x.unavailable })),
+      runs: snapshot.runs.map((x) => ({ runId: x.runId, available: x.available, status: x.status, principalId: x.principalId, membershipId: x.membershipId, committeeId: x.committeeId, engineBuildHash: x.engineBuildHash, outcomeUnknown: x.outcomeUnknown })),
+      toolInvocations: snapshot.toolInvocations.map((x) => ({ runId: x.runId, invocationId: x.invocationId, toolId: x.toolId, outcome: x.outcome })).sort((a, b) => String(a.invocationId).localeCompare(String(b.invocationId))),
+      toolEvidenceAvailable: snapshot.toolEvidenceAvailable,
+      criteria: { definitionHash: snapshot.criteria.definitionHash, evaluation: snapshot.criteria.evaluation },
+      problems: [...snapshot.problems].sort(),
+    };
+    const evidenceHash = stableHash(digest);
+    const snapshotId = `wev-${crypto.randomBytes(8).toString('hex')}`;
+    store.insertEvidenceSnapshot({ snapshotId, workId, evidenceHash, snapshot, createdAt: iso() });
+    store.appendEvent({
+      eventType: 'WorkEvidenceFinalized', actorRef, occurredAt: iso(),
+      payload: {
+        snapshotId, workId, evidenceHash, manifestValid,
+        sourcesVerified: sources.filter((x) => x.verified).length, sourcesTotal: sources.length,
+        artifactsValid: artifacts.filter((x) => x.valid).length, artifactsTotal: artifacts.length,
+        toolEvidenceAvailable, problems,
+      },
+    });
+    return { snapshotId, workId, evidenceHash, snapshot };
+  }
+
   function buildEvidenceSnapshot(workId) {
     const work = requireWork(workId);
     const artifacts = store.listLinks(workId, 'artifact').map((x) => ({
@@ -461,7 +645,7 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
    * 创建独立复核记录。禁止布尔审批。
    * Reviewer 必须：非执行 Agent、有 Active Membership、有 knowledge.work.review 授权。
    */
-  function submitReview({ workId, actorContext, decision = 'approved', comment = '' } = {}) {
+  function submitReview({ workId, actorContext, decision = 'approved', comment = '', evidence = null } = {}) {
     const work = requireWork(workId);
     if (work.status !== WORK_STATUS.REVIEW_REQUIRED) {
       throw workError(WORK_ERROR.INVALID_TRANSITION, `只有 review_required 可复核（当前 ${work.status}）`, { workId, status: work.status });
@@ -493,10 +677,16 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       throw workError(WORK_ERROR.REVIEW_UNAUTHORIZED, `复核授权被拒绝：${(authorization?.reasonCodes ?? []).join(',')}`,
         { workId, principalId: actorContext.principalId });
     }
-    const evaluated = evaluateAcceptanceCriteria({ workId });
+    if (!evidence && typeof sourceVerifier === 'function') {
+      throw workError(WORK_ERROR.EVIDENCE_REQUIRED, '必须先用实时证据验证（finalizeEvidence）后再提交复核', { workId });
+    }
+    if (evidence && evidence.workId !== workId) {
+      throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Evidence Snapshot 不属于该 WorkPackage', { workId });
+    }
+    const evaluated = evaluateAcceptanceCriteria({ workId, evidence: evidence?.snapshot ?? null });
     const criteriaSnapshotHash = criteriaDefinitionHash({ ...work, acceptanceCriteria: evaluated });
-    const evidenceSnapshot = buildEvidenceSnapshot(workId);
-    const evidenceHash = stableHash(evidenceSnapshot);
+    const evidenceSnapshot = evidence ? evidence.snapshot : buildEvidenceSnapshot(workId);
+    const evidenceHash = evidence ? evidence.evidenceHash : stableHash(evidenceSnapshot);
     const reviewId = `wrev-${crypto.randomBytes(8).toString('hex')}`;
     const authorizationDecisionRef = authorization.decisionRef ?? authorization.policyVersion ?? `mandates:${(authorization.mandateIds ?? []).join(',')}`;
     const reviewInput = {
@@ -510,22 +700,25 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       actorRef: `principal:${actorContext.principalId}`, occurredAt: iso(),
       payload: { reviewId, workId, reviewerPrincipalId: actorContext.principalId, decision, criteriaSnapshotHash, evidenceSnapshotHash: evidenceHash },
     };
-    const record = typeof store.insertReviewWithEvent === 'function'
-      ? store.insertReviewWithEvent(reviewInput, reviewEvent)
-      : (() => { const r = store.insertReview(reviewInput); store.appendEvent(reviewEvent); return r; })();
-    if (decision === 'approved') {
-      const satisfied = evaluated.map((c) => c.verificationKind === 'manual_review'
-        ? { ...c, status: 'satisfied', evidenceRefs: [reviewId], unmetReason: null } : c);
-      store.setAcceptanceCriteria(workId, satisfied, work.criteriaFrozenAt ?? iso());
-    }
-    return record;
+    const satisfied = decision === 'approved'
+      ? evaluated.map((c) => c.verificationKind === 'manual_review'
+        ? { ...c, status: 'satisfied', evidenceRefs: [reviewId], unmetReason: null } : c)
+      : evaluated;
+    // Review Record + Review Event + Criteria Satisfaction 在同一 Work Store 事务提交
+    return store.transaction(() => {
+      const record = store.insertReview(reviewInput);
+      store.appendEvent(reviewEvent);
+      if (decision === 'approved') store.setAcceptanceCriteria(workId, satisfied, work.criteriaFrozenAt ?? iso());
+      if (evidence?.snapshotId) store.appendEvent({ eventType: 'WorkReviewEvidenceBound', actorRef: `principal:${actorContext.principalId}`, occurredAt: iso(), payload: { workId, reviewId, snapshotId: evidence.snapshotId, evidenceHash } });
+      return record;
+    });
   }
 
   /**
    * 完成：review_required → completed。
    * 必须提供真实独立 Review Record；reviewConfirmed 布尔值不再被接受。
    */
-  function complete({ workId, reviewId = null, actorRef = 'system', reviewConfirmed = undefined } = {}) {
+  function complete({ workId, reviewId = null, actorRef = 'system', reviewConfirmed = undefined, evidence = null } = {}) {
     if (reviewConfirmed !== undefined) {
       throw workError(WORK_ERROR.REVIEW_REQUIRED, '不再接受 reviewConfirmed 布尔审批；必须提供独立 reviewId', { workId });
     }
@@ -533,6 +726,19 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       throw workError(WORK_ERROR.REVIEW_REQUIRED, '完成 WorkPackage 需要独立 reviewId', { workId });
     }
     const work = requireWork(workId);
+    if (!evidence && typeof sourceVerifier === 'function') {
+      throw workError(WORK_ERROR.EVIDENCE_REQUIRED, '完成前必须重新执行实时 Evidence Verification', { workId });
+    }
+    if (evidence) {
+      if (evidence.workId !== workId) throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Evidence Snapshot 不属于该 WorkPackage', { workId });
+      const badSources = (evidence.snapshot?.sources ?? []).filter((x) => x.verified !== true);
+      if (badSources.length > 0) throw workError(WORK_ERROR.SOURCE_UNVERIFIED, `来源当前内容与 Manifest 不一致：${badSources.map((x) => `${x.sourceId}(${x.reason})`).join(',')}`, { workId });
+      if (evidence.snapshot?.manifest && evidence.snapshot.manifest.valid !== true) {
+        throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Context Manifest 校验失败', { workId });
+      }
+      const badArtifacts = (evidence.snapshot?.artifacts ?? []).filter((a) => a.valid !== true);
+      if (badArtifacts.length > 0) throw workError(WORK_ERROR.EVIDENCE_INVALID, `Artifact 实际内容/Hash 校验失败：${badArtifacts.map((a) => a.artifactId).join(',')}`, { workId });
+    }
     const review = store.getReview(reviewId);
     if (!review || review.workId !== workId) {
       throw workError(WORK_ERROR.REVIEW_NOT_FOUND, `复核记录不存在或不属于该 WorkPackage：${reviewId}`, { workId, reviewId });
@@ -540,8 +746,15 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
     if (review.decision !== 'approved') {
       throw workError(WORK_ERROR.REVIEW_REJECTED, '复核未通过，不能完成 WorkPackage', { workId, reviewId });
     }
-    const currentCriteriaHash = criteriaDefinitionHash(work);
-    const currentEvidenceHash = evidenceSnapshotHash(workId);
+    // 复核人 Membership 若已撤销，旧 Review 不再可用于完成
+    if (typeof getMembership === 'function') {
+      const reviewerMembership = getMembership({ principalId: review.reviewerPrincipalId, committeeId: work.committeeId });
+      if (!reviewerMembership || reviewerMembership.status !== 'active') {
+        throw workError(WORK_ERROR.REVIEWER_NOT_MEMBER, '复核人 Membership 已失效，旧复核记录不能用于完成', { workId, reviewId });
+      }
+    }
+    const currentCriteriaHash = evidence ? evidence.snapshot.criteria.definitionHash : criteriaDefinitionHash(work);
+    const currentEvidenceHash = evidence ? evidence.evidenceHash : evidenceSnapshotHash(workId);
     if (currentCriteriaHash !== review.criteriaSnapshotHash) {
       throw workError(WORK_ERROR.REVIEW_STALE, 'Criteria 已变化，旧复核记录失效', { workId, reviewId });
     }
@@ -563,9 +776,15 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
     if (artifacts.length === 0 && proposals.length === 0) {
       throw workError(WORK_ERROR.OUTPUT_REQUIRED, '完成前至少需要一个产出（artifact 或提案）', { workId });
     }
-    store.setAcceptanceCriteria(workId, criteria, work.criteriaFrozenAt ?? iso());
-    store.appendEvent({ eventType: 'WorkPackageReviewBound', actorRef, occurredAt: iso(), payload: { workId, reviewId } });
-    return transition(work, WORK_STATUS.COMPLETED, { actorRef });
+    // 最终 Evidence Snapshot + Review 绑定 + Criteria + Status + Event 在同一 Work Store 事务提交
+    return store.transaction(() => {
+      store.setAcceptanceCriteria(workId, criteria, work.criteriaFrozenAt ?? iso());
+      if (evidence?.snapshotId) {
+        store.appendEvent({ eventType: 'WorkEvidenceFinalized', actorRef, occurredAt: iso(), payload: { snapshotId: evidence.snapshotId, workId, evidenceHash: evidence.evidenceHash, phase: 'complete' } });
+      }
+      store.appendEvent({ eventType: 'WorkPackageReviewBound', actorRef, occurredAt: iso(), payload: { workId, reviewId, evidenceHash: review.evidenceSnapshotHash } });
+      return transition(work, WORK_STATUS.COMPLETED, { actorRef });
+    });
   }
 
   function listReviews(workId) { return store.listReviews(workId); }
@@ -573,6 +792,7 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
   return Object.freeze({
     createWorkPackage,
     getWorkPackage,
+    finalizeEvidence,
     setAcceptanceCriteria,
     getAcceptanceCriteria,
     evaluateAcceptanceCriteria,

@@ -25,16 +25,43 @@ function sha256(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
 }
 
-/** Run 请求指纹：只覆盖内容，不含时间。 */
-function runRequestFingerprint({ principalId, membershipId, committeeId, adapterId, text, metadata }) {
+/**
+ * Run 请求指纹：只覆盖规范化后的业务字段（不含时间、不含任意 metadata）。
+ * POC-12.5：metadata.agentContext 不进入指纹，避免超大/伪造上下文影响幂等事实。
+ */
+function runRequestFingerprint({ principalId, membershipId, committeeId, adapterId, text, workId, riskLevel, maxWallClockMs }) {
   return sha256(canonicalJson({
     principalId,
     membershipId: membershipId ?? null,
     committeeId: committeeId ?? null,
     adapterId,
     text: String(text ?? ''),
-    metadata: metadata ?? null,
+    workId: workId ?? null,
+    riskLevel: riskLevel ?? 'low',
+    maxWallClockMs: maxWallClockMs ?? null,
   }));
+}
+
+/**
+ * 外部 Run Request 的 metadata 严格白名单：只保留业务标签。
+ * agentContext / 权限字段一律丢弃，不进入 Outbox、日志或指纹。
+ */
+function normalizeRequestMetadata(metadata) {
+  if (metadata === null || metadata === undefined) return null;
+  if (typeof metadata !== 'object' || Array.isArray(metadata)) {
+    throw new RuntimeError('metadata 必须是对象或 null', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
+  }
+  const out = {};
+  if (metadata.labels && typeof metadata.labels === 'object' && !Array.isArray(metadata.labels)) {
+    const labels = {};
+    for (const [key, value] of Object.entries(metadata.labels).slice(0, 20)) {
+      if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(key)) continue;
+      if (typeof value !== 'string' || value.length > 128) continue;
+      labels[key] = value;
+    }
+    if (Object.keys(labels).length > 0) out.labels = labels;
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 /**
@@ -108,8 +135,11 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
     if (typeof text !== 'string') {
       throw new RuntimeError('text 必须是字符串', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
     }
-    // ---- 2) 幂等 ----
-    const fingerprint = runRequestFingerprint({ principalId, membershipId: null, committeeId, adapterId, text, metadata: { ...(metadata ?? {}), workId } });
+    // ---- 2) 幂等（持久化 Store 是唯一事实来源；内存 Map 只是缓存） ----
+    const safeMetadata = normalizeRequestMetadata(metadata);
+    const fingerprint = runRequestFingerprint({
+      principalId, membershipId: null, committeeId, adapterId, text, workId, riskLevel, maxWallClockMs,
+    });
     const persistedPrior = runStore.getRunByRequestId(runRequestId);
     if (persistedPrior && !requestIndex.has(runRequestId)) requestIndex.set(runRequestId, persistedPrior.runId);
     const priorRunId = requestIndex.get(runRequestId);
@@ -119,20 +149,12 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
         if (prior.requestFingerprint !== fingerprint) {
           throw new RuntimeError(
             `runRequestId 冲突：${runRequestId} 已用于不同请求`,
-            { code: RUNTIME_ERROR.RUN_STATE_CONFLICT, details: { runRequestId } },
+            { code: 'RUNTIME_RUN_IDEMPOTENCY_CONFLICT', details: { runRequestId, runId: prior.runId } },
           );
         }
         // 同请求重复提交：返回既有 Run，不重复启动
         return { runId: prior.runId, status: prior.status, replay: true, run: prior };
       }
-    }
-
-    const activeStatuses = new Set(['requested', 'queued', 'dispatching', 'accepted', 'running', 'waiting', 'cancelling', 'resuming']);
-    const activeRuns = runStore.listRuns().filter((r) => activeStatuses.has(r.status));
-    if (activeRuns.length >= maxConcurrentRuns) {
-      throw new RuntimeError(`并发 Run 已达上限 ${maxConcurrentRuns}`, {
-        code: 'RUNTIME_CONCURRENCY_LIMIT', details: { maxConcurrentRuns, activeRunIds: activeRuns.map((r) => r.runId) },
-      });
     }
 
     // ---- 3) 组织快照 + 组织门禁 ----
@@ -227,7 +249,7 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
           commandId,
           runId,
           adapterId: resolved.record.adapterId,
-          payload: { runId, text, requestFingerprint: fingerprint, metadata: { ...(metadata ?? {}), workId }, agentContext: metadata?.agentContext ?? null },
+          payload: { runId, text, requestFingerprint: fingerprint, workId, riskLevel, maxWallClockMs, metadata: safeMetadata },
           state: 'pending',
           requestFingerprint: fingerprint,
         },
@@ -235,9 +257,27 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
       );
       if (commit?.replayRunId) {
         const prior = runStore.getRun(commit.replayRunId);
+        if (prior && prior.requestFingerprint !== fingerprint) {
+          throw new RuntimeError(
+            `runRequestId 冲突：${runRequestId} 已用于不同请求`,
+            { code: 'RUNTIME_RUN_IDEMPOTENCY_CONFLICT', details: { runRequestId, runId: prior.runId } },
+          );
+        }
         return { runId: prior.runId, status: prior.status, replay: true, run: prior };
       }
     } catch (error) {
+      if (error?.code === 'RUNTIME_RUN_IDEMPOTENCY_CONFLICT') throw error;
+      if (error?.code === 'RUN_REQUEST_ID_CONFLICT') {
+        throw new RuntimeError(
+          `runRequestId 冲突：${runRequestId} 已用于不同请求`,
+          { code: 'RUNTIME_RUN_IDEMPOTENCY_CONFLICT', details: { runRequestId }, cause: error },
+        );
+      }
+      if (error?.code === 'RUN_CONCURRENCY_LIMIT') {
+        throw new RuntimeError(`并发 Run 已达上限 ${maxConcurrentRuns}`, {
+          code: 'RUNTIME_CONCURRENCY_LIMIT', details: { maxConcurrentRuns }, cause: error,
+        });
+      }
       // 整体回滚：Run 事件与 Outbox 都不存在，不存在僵尸状态。
       // 不写 RunFailed（因为 Run 本身没有落库，写事件会再创建它）。
       throw new RuntimeError('Run 与 Outbox 原子提交失败，未创建 Run', {
@@ -285,26 +325,84 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
     return { runId, status: 'requested', replay: false, commandId, workBinding };
   }
 
-  /** 派发已持久化的 RunRequested：先写 DispatchStarted，再调 Adapter。 */
+  /**
+   * 派发已持久化的 RunRequested。
+   *
+   * POC-12.5 严格 Outbox 不变量（fail-closed）：
+   *   - 恰好一条 Outbox；Run/Adapter/Fingerprint 绑定一致；
+   *   - 状态机：pending/retryable → claimed → dispatching → delivered | outcome_unknown；
+   *   - 任何缺失/重复/不一致/已 Claim/已 DispatchStarted 都不得启动 Adapter。
+   */
   async function dispatchRun({ runId } = {}) {
     const run = runStore.getRun(runId);
     if (!run) throw new RuntimeError(`Run 不存在：${runId}`, { code: 'RUNTIME_ERROR.RUN_NOT_FOUND' });
-    if (isTerminal(run.status)) return { runId, status: run.status, replay: false, run };
-    const resolved = await registry.resolveForRun(run.adapterId);
-    const outbox = runStore.listOutbox().find((o) => o.runId === runId);
-    const commandId = outbox?.commandId;
-    if (outbox && !['pending', 'retryable'].includes(outbox.state)) {
+    if (isTerminal(run.status)) return { runId, status: run.status, replay: true, run };
+
+    const outboxRows = typeof runStore.listOutboxForRun === 'function'
+      ? runStore.listOutboxForRun(runId)
+      : runStore.listOutbox().filter((o) => o.runId === runId);
+    if (outboxRows.length === 0) {
+      appendRunEvent({ runId, eventType: 'RunFailed', adapterId: run.adapterId,
+        payload: { errorCode: 'RUNTIME_OUTBOX_MISSING' }, idempotencyKey: `dispatch:outbox-missing:${runId}` });
+      throw new RuntimeError('Run 没有 Dispatch Outbox，拒绝启动 Adapter', {
+        code: 'RUNTIME_OUTBOX_MISSING', details: { runId },
+      });
+    }
+    if (outboxRows.length > 1) {
+      appendRunEvent({ runId, eventType: 'RunFailed', adapterId: run.adapterId,
+        payload: { errorCode: 'RUNTIME_OUTBOX_DUPLICATE' }, idempotencyKey: `dispatch:outbox-duplicate:${runId}` });
+      throw new RuntimeError('Run 存在多条 Dispatch Outbox，拒绝启动 Adapter', {
+        code: 'RUNTIME_OUTBOX_DUPLICATE', details: { runId, count: outboxRows.length },
+      });
+    }
+    const outbox = outboxRows[0];
+    const commandId = outbox.commandId;
+    if (outbox.runId !== runId) {
+      throw new RuntimeError('Outbox 与 Run ID 不一致，拒绝派发', { code: 'RUNTIME_OUTBOX_MISMATCH', details: { runId } });
+    }
+    if (outbox.adapterId !== run.adapterId) {
+      appendRunEvent({ runId, eventType: 'RunFailed', adapterId: run.adapterId,
+        payload: { errorCode: 'RUNTIME_OUTBOX_MISMATCH' }, idempotencyKey: `dispatch:adapter-mismatch:${runId}` });
+      throw new RuntimeError('Outbox Adapter 与 Run Adapter 不一致，拒绝派发', {
+        code: 'RUNTIME_OUTBOX_MISMATCH', details: { runId, runAdapter: run.adapterId, outboxAdapter: outbox.adapterId },
+      });
+    }
+    if (outbox.requestFingerprint && run.requestFingerprint && outbox.requestFingerprint !== run.requestFingerprint) {
+      appendRunEvent({ runId, eventType: 'RunFailed', adapterId: run.adapterId,
+        payload: { errorCode: 'RUNTIME_OUTBOX_MISMATCH' }, idempotencyKey: `dispatch:fingerprint-mismatch:${runId}` });
+      throw new RuntimeError('Outbox Fingerprint 与 Run Fingerprint 不一致，拒绝派发', {
+        code: 'RUNTIME_OUTBOX_MISMATCH', details: { runId },
+      });
+    }
+    // 已有 DispatchStarted：绝不重新启动 Adapter（Lease 过期也不例外）
+    const priorEvents = typeof runStore.listRunEvents === 'function' ? runStore.listRunEvents(runId) : [];
+    if (priorEvents.some((e) => e.eventType === 'RunDispatchStarted')) {
+      appendRunEvent({ runId, eventType: 'RunOutcomeUnknown', adapterId: run.adapterId,
+        payload: { errorCode: 'DISPATCH_ALREADY_STARTED' }, idempotencyKey: `dispatch:already-started:${runId}` });
+      runStore.upsertObservation(runId, { phase: 'outcome_unknown', dispatchState: 'outcome_unknown', outcomeUnknown: true, lastObservedAt: nowIso() });
+      throw new RuntimeError('DispatchStarted 已存在，拒绝重复派发（结果未知）', {
+        code: 'RUNTIME_OUTCOME_UNKNOWN', details: { runId },
+      });
+    }
+    if (outbox.state === 'claimed' || outbox.state === 'dispatching') {
+      // 已有 Dispatcher 持有（或正在派发）：不得启动第二个 Adapter
+      throw new RuntimeError(`Outbox 已被持有（${outbox.state}），拒绝重复派发`, {
+        code: 'RUNTIME_OUTBOX_CLAIM_CONFLICT', details: { runId, commandId, state: outbox.state },
+      });
+    }
+    if (!['pending', 'retryable'].includes(outbox.state)) {
+      // delivered/acknowledged/outcome_unknown/blocked/dead_letter：不启动 Adapter，按既有状态 Replay
       const current = runStore.getRun(runId);
-      return { runId, status: current?.status ?? null, replay: true, run: current };
+      return { runId, status: current?.status ?? null, replay: true, run: current, outboxState: outbox.state };
     }
-    if (commandId && ['pending', 'retryable'].includes(outbox.state)) {
-      const claimed = runStore.claimOutbox({ commandId, leaseMs: 60000, claimedBy: 'runtime-supervisor' });
-      if (!claimed) {
-        const current = runStore.getRun(runId);
-        return { runId, status: current?.status ?? null, replay: true, run: current };
-      }
+    const resolved = await registry.resolveForRun(run.adapterId);
+    const claimed = runStore.claimOutbox({ commandId, leaseMs: 60000, claimedBy: 'runtime-supervisor' });
+    if (!claimed) {
+      throw new RuntimeError('Outbox Claim 已被其他 Dispatcher 持有，拒绝派发', {
+        code: 'RUNTIME_OUTBOX_CLAIM_CONFLICT', details: { runId, commandId },
+      });
     }
-    const workId = outbox?.payload?.metadata?.workId ?? null;
+    const workId = outbox?.payload?.workId ?? outbox?.payload?.metadata?.workId ?? null;
     const actorContext = typeof actorContextOf === 'function' ? actorContextOf(runId) : null;
     let launchContext = null;
     if (agentContextResolver && (typeof agentContextResolver === 'function' || typeof agentContextResolver.resolve === 'function')) {
@@ -335,7 +433,14 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
         payload: { errorCode: 'RUNTIME_PREPARE_FAILED', detail: String(error?.message ?? error).slice(0, 200) } });
       throw new RuntimeError('Adapter prepare 失败', { code: RUNTIME_ERROR.PREPARE_FAILED, details: { runId }, cause: error });
     }
-    runStore.updateOutboxState(commandId, 'dispatching', { bumpAttempts: true });
+    const dispatching = runStore.transitionOutbox({
+      commandId, from: ['claimed'], to: 'dispatching', bumpAttempts: false,
+    });
+    if (!dispatching) {
+      throw new RuntimeError('Outbox 状态转移失败（claimed → dispatching），拒绝启动 Adapter', {
+        code: 'RUNTIME_OUTBOX_MISMATCH', details: { runId, commandId },
+      });
+    }
     appendRunEvent({ runId, eventType: 'RunDispatchStarted', adapterId: run.adapterId, payload: {} });
     const { proof } = proofs.issue(runId);
     let startResult;
@@ -345,14 +450,24 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
         metadata: { workId, agentContext: launchContext },
       });
     } catch (error) {
-      runStore.updateOutboxState(commandId, 'outcome_unknown', { error: String(error?.message ?? error).slice(0, 200), bumpAttempts: true });
+      runStore.transitionOutbox({
+        commandId, from: ['dispatching'], to: 'outcome_unknown',
+        error: String(error?.message ?? error).slice(0, 200), bumpAttempts: true,
+      });
       appendRunEvent({ runId, eventType: 'RunOutcomeUnknown', adapterId: run.adapterId,
         payload: { errorCode: 'RUNTIME_START_UNCERTAIN' } });
       throw new RuntimeError('Adapter 启动结果未知，Run 已标记 outcome_unknown', {
         code: RUNTIME_ERROR.OUTCOME_UNKNOWN, details: { runId }, cause: error,
       });
     }
-    runStore.updateOutboxState(commandId, 'delivered', { bumpAttempts: true });
+    const delivered = runStore.transitionOutbox({ commandId, from: ['dispatching'], to: 'delivered', bumpAttempts: true });
+    if (!delivered) {
+      appendRunEvent({ runId, eventType: 'RunOutcomeUnknown', adapterId: run.adapterId,
+        payload: { errorCode: 'RUNTIME_OUTBOX_DELIVERY_CONFLICT' }, idempotencyKey: `dispatch:delivery-conflict:${runId}` });
+      throw new RuntimeError('Outbox 交付状态转移失败，Run 标记 outcome_unknown', {
+        code: RUNTIME_ERROR.OUTCOME_UNKNOWN, details: { runId },
+      });
+    }
     appendRunEvent({ runId, eventType: 'RunAccepted', adapterId: run.adapterId,
       externalRunId: startResult.externalRunId ?? null,
       payload: { externalRunId: startResult.externalRunId ?? null, runtimeIdentity: resolved.attested } });
