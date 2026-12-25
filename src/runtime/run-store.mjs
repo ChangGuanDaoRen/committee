@@ -251,6 +251,11 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
     ).map(rowToEvent);
   }
 
+  function getRunByRequestId(requestId) {
+    const row = db.get('SELECT * FROM run_projection WHERE request_id = ?', requestId);
+    return row ? rowToRun(row) : null;
+  }
+
   function getRun(runId) {
     const row = db.get('SELECT * FROM run_projection WHERE run_id = ?', runId);
     return row ? rowToRun(row) : null;
@@ -298,7 +303,7 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
   function appendEventsWithOutbox(
     inputs,
     outboxInput,
-    { expectedStreamSequence = null } = {},
+    { expectedStreamSequence = null, admission = null } = {},
   ) {
     if (!Array.isArray(inputs) || inputs.length === 0) {
       throw new RunStoreError('appendEventsWithOutbox 需要非空事件数组', {
@@ -316,6 +321,24 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
     }
 
     return db.transaction(() => {
+      const requested = inputs.find((e) => typeof e?.idempotencyKey === 'string');
+      if (requested) {
+        const prior = db.get(
+          'SELECT e.run_id FROM run_idempotency i JOIN run_event e ON e.event_id = i.event_id WHERE i.scope = ? AND i.key = ?',
+          'run_event', requested.idempotencyKey,
+        );
+        if (prior) return { events: { applied: [], streamSequence: currentStreamSequence() }, outbox: null, replayRunId: prior.run_id };
+      }
+      if (admission) {
+        const max = Number(admission.maxConcurrentRuns);
+        if (!Number.isInteger(max) || max < 1) throw new RunStoreError('Admission 上限非法', { code: RUN_ERROR.INVALID_INPUT });
+        const active = db.get(
+          `SELECT COUNT(*) AS n FROM run_projection WHERE status IN ('requested','queued','dispatching','accepted','running','waiting','cancelling','resuming')`,
+        );
+        if (Number(active.n) >= max) {
+          throw new RunStoreError(`并发 Run 已达上限 ${max}`, { code: 'RUN_CONCURRENCY_LIMIT', details: { maxConcurrentRuns: max } });
+        }
+      }
       const events = appendEventsInTransaction(inputs, { expectedStreamSequence });
       putOutboxInTransaction({
         commandId: outboxInput.commandId,
@@ -618,6 +641,7 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
     readAllEvents,
     readRunEvents,
     getRun,
+    getRunByRequestId,
     listRuns,
     listRunEvents,
     putOutbox,

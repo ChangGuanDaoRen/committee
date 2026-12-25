@@ -90,8 +90,11 @@ export function createControlledWorkerAdapter({
       recordEvent(record, 'completed', { result: record.result }, 'completed');
     } else if (msg.type === 'run.failed') {
       const code = String(msg.payload?.errorCode ?? '');
-      const uncertain = ['MODEL_TIMEOUT', 'MODEL_PROVIDER_ERROR', 'MODEL_RESPONSE_TOO_LARGE',
-        'WORKER_REQUEST_TIMEOUT', 'BRIDGE_TIMEOUT', 'RUN_DEADLINE_EXCEEDED'].includes(code);
+      const uncertain = msg.payload?.outcomeUnknown === true || [
+        'MODEL_TIMEOUT', 'AGENT_MODEL_TIMEOUT', 'MODEL_PROVIDER_ERROR', 'MODEL_RESPONSE_TOO_LARGE',
+        'WORKER_REQUEST_TIMEOUT', 'BRIDGE_TIMEOUT', 'RUN_DEADLINE_EXCEEDED',
+        'AGENT_TOOL_OUTCOME_UNKNOWN', 'TOOL_OUTCOME_UNKNOWN',
+      ].includes(code);
       record.status = uncertain ? 'outcome_unknown' : 'failed';
       record.error = msg.payload ?? {};
       recordEvent(record, uncertain ? 'outcome_unknown' : 'failed', record.error, record.status);
@@ -125,11 +128,16 @@ export function createControlledWorkerAdapter({
       const args = trustedToolArgs(record, payload.args);
       const result = await onToolRequest({
         runId: record.runId, toolId: payload.toolId, args,
+        toolCallId: payload.toolCallId ?? null,
         signal: untrack.signal,
         resource: record.invocationContext?.committeeId
           ? { type: 'committee', id: record.invocationContext.committeeId } : null,
       });
-      recordEvent(record, 'tool_completed', { toolId: payload.toolId, ok: result?.ok === true, reasonCodes: result?.reasonCodes ?? [] });
+      recordEvent(record, 'tool_completed', {
+        toolId: payload.toolId, toolCallId: payload.toolCallId ?? null,
+        invocationId: result?.invocationId ?? null, outcome: result?.outcome ?? null,
+        ok: result?.ok === true, reasonCodes: result?.reasonCodes ?? [],
+      });
       untrack(result?.ok === true ? 'completed' : 'denied');
       return result;
     } catch (error) {
@@ -208,7 +216,7 @@ export function createControlledWorkerAdapter({
       const record = {
         runId, externalRunId, sandboxId, status: 'accepted', events: [], result: null, error: null,
         artifacts: [], bridge: null, proof, control, invocationContext: { ...(invocationContext ?? {}) },
-        startedAt: now(), workspace: prepared.workspace, budget, cleanup: null,
+        startedAt: now(), workspace: prepared.workspace, budget, cleanup: null, launchContext: metadata?.agentContext ?? null,
       };
       runs.set(runId, record);
       recordEvent(record, 'accepted', { externalRunId }, 'accepted');
@@ -235,7 +243,7 @@ export function createControlledWorkerAdapter({
           const spec = sandboxProvider.buildLaunchSpec({ sandboxId });
           record.workspace = spec.workspace;
           bridge = spawnBridgeWorker({
-            workerPath: path.join(spec.workspace, 'worker.mjs'), cwd: spec.workspace, myAgentRoot: '',
+            workerPath: path.join(spec.workspace, 'worker.mjs'), cwd: spec.workspace,
             handshakeTimeoutMs: 15000, spawnCommand: spec.command, spawnArgs: spec.args, spawnEnv: spec.env,
             onEvent: (msg) => handleWorkerEvent(record, msg),
             onToolRequest: (msg) => handleToolRequest(record, msg),

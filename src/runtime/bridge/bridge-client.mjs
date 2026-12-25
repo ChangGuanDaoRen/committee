@@ -16,7 +16,7 @@ import { RuntimeError, RUNTIME_ERROR } from '../contracts.mjs';
 /** 传给 Worker 的环境变量白名单（不含任何密钥）。 */
 const ENV_WHITELIST = Object.freeze([
   'PATH', 'Path', 'SystemRoot', 'windir', 'TEMP', 'TMP', 'HOME', 'USERPROFILE',
-  'COMMITTEE_MY_AGENT_ROOT', 'COMMITTEE_WORKER_RUN_DIR',
+  'COMMITTEE_WORKER_RUN_DIR',
 ]);
 
 function pickEnv(source) {
@@ -33,7 +33,6 @@ function pickEnv(source) {
  * @param {object} options
  * @param {string} options.workerPath worker.mjs 绝对路径
  * @param {string} options.cwd 可信运行目录
- * @param {string} options.myAgentRoot my-agent 根目录
  * @param {number} [options.handshakeTimeoutMs=10000]
  * @param {function} [options.onEvent] 收到 Run 事件
  * @param {function} [options.onToolRequest] 处理工具请求，返回 { ok, result, error, reasonCodes }
@@ -41,13 +40,12 @@ function pickEnv(source) {
 export function spawnBridgeWorker({
   workerPath,
   cwd,
-  myAgentRoot,
   handshakeTimeoutMs = 10000,
   onEvent = () => {},
   onToolRequest = null,
   env = process.env,
   // POC-12：可选的自定义启动命令（Windows AppContainer Launcher）。
-  // 默认仍是直接 spawn node worker（my-agent 路径不变）。
+  // 默认直接 spawn Worker；外部旧 Runtime 不再参与。
   spawnCommand = null,
   spawnArgs = null,
   spawnEnv = null,
@@ -60,7 +58,7 @@ export function spawnBridgeWorker({
   const args = spawnArgs ?? [workerPath];
   const childEnv = spawnEnv
     ? { ...spawnEnv }
-    : { ...pickEnv(env), COMMITTEE_MY_AGENT_ROOT: myAgentRoot };
+    : { ...pickEnv(env) };
   const child = existingChild ?? spawn(command, args, {
     cwd,
     shell: false,
@@ -229,6 +227,10 @@ export function spawnBridgeWorker({
               payload: {
                 requestId: msg.payload?.requestId ?? msg.requestId,
                 ok: outcome?.ok === true,
+                outcome: outcome?.outcome ?? null,
+                outcomeUnknown: outcome?.outcomeUnknown === true,
+                invocationId: outcome?.invocationId ?? null,
+                executed: outcome?.executed === true,
                 result: outcome?.result ?? null,
                 error: outcome?.error ?? null,
                 reasonCodes: outcome?.reasonCodes ?? [],

@@ -46,6 +46,8 @@ export function computeEngineBundle({ root = ROOT, files = ENGINE_FILES } = {}) 
     if (fs.existsSync(full)) entries[rel] = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
     else { entries[rel] = null; missing += 1; }
   }
+  const agentEntries = Object.fromEntries(Object.entries(entries).filter(([rel]) => rel.startsWith('src/agent-engine/')));
+  const agentFilesHash = crypto.createHash('sha256').update(JSON.stringify({ version: ENGINE_BUNDLE_VERSION, entries: agentEntries })).digest('hex');
   const hash = crypto.createHash('sha256').update(JSON.stringify({ version: ENGINE_BUNDLE_VERSION, entries })).digest('hex');
   return {
     engineId: 'committee-native-agent-engine',
@@ -54,6 +56,7 @@ export function computeEngineBundle({ root = ROOT, files = ENGINE_FILES } = {}) 
     protocolVersion: 1,
     bundleVersion: ENGINE_BUNDLE_VERSION,
     bundleHash: hash,
+    agentFilesHash,
     files: entries,
     missingFiles: missing,
     externalRuntimeDependencies: [],
@@ -61,8 +64,8 @@ export function computeEngineBundle({ root = ROOT, files = ENGINE_FILES } = {}) 
     capabilities: ['multi_turn_agent_loop', 'tool_calls', 'context_builder', 'session', 'checkpoint', 'budget', 'cancellation'],
     modelClientContractVersion: '1.0.0',
     toolGatewayContractVersion: '1.0.0',
-    sessionSchemaVersion: 1,
-    checkpointSchemaVersion: 1,
+    sessionSchemaVersion: 2,
+    checkpointSchemaVersion: 2,
     createdAt: new Date().toISOString(),
     note: 'Committee Native Agent Engine：Committee 自有代码，不依赖外部旧 Runtime。',
   };

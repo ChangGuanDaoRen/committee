@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import { openDatabase } from '../../persistence/database-adapter.mjs';
 import { canonicalJson } from '../../persistence/canonical-json.mjs';
 
-export const WORK_DB_SCHEMA_VERSION = 3;
+export const WORK_DB_SCHEMA_VERSION = 4;
 
 export const WORK_STATUS = Object.freeze({
   DRAFT: 'draft',
@@ -133,6 +133,7 @@ function schemaStatements() {
        decision TEXT NOT NULL,
        comment TEXT,
        authorization_decision_ref TEXT NOT NULL,
+       snapshot_json TEXT,
        created_at TEXT NOT NULL
      )`,
     `CREATE INDEX IF NOT EXISTS idx_work_review_work ON work_review(work_id, created_at)`,
@@ -180,6 +181,10 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
   if (columns.size > 0 && !columns.has('criteria_frozen_at')) {
     db.exec(`ALTER TABLE work_package ADD COLUMN criteria_frozen_at TEXT`);
   }
+  const reviewCols = new Set(db.all('PRAGMA table_info(work_review)').map((r) => r.name));
+  if (reviewCols.size > 0 && !reviewCols.has('snapshot_json')) {
+    db.exec(`ALTER TABLE work_review ADD COLUMN snapshot_json TEXT`);
+  }
   db.transaction(() => {
     for (const sql of filterStatements(schemaStatements())) db.exec(sql);
     for (const sql of appendOnlyTriggers()) db.exec(sql);
@@ -224,14 +229,23 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
       `INSERT INTO work_review
        (review_id, work_id, reviewer_principal_id, committee_id, membership_id,
         criteria_snapshot_hash, evidence_snapshot_hash, decision, comment,
-        authorization_decision_ref, created_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        authorization_decision_ref, snapshot_json, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
       review.reviewId, review.workId, review.reviewerPrincipalId, review.committeeId,
       review.membershipId, review.criteriaSnapshotHash, review.evidenceSnapshotHash,
-      review.decision, review.comment ?? null, review.authorizationDecisionRef, review.createdAt,
+      review.decision, review.comment ?? null, review.authorizationDecisionRef,
+      review.snapshot ? canonicalJson(review.snapshot) : null, review.createdAt,
     );
     return getReview(review.reviewId);
   }
+  function insertReviewWithEvent(review, event) {
+    return db.transaction(() => {
+      const record = insertReview(review);
+      appendEvent(event);
+      return record;
+    });
+  }
+
   function getReview(reviewId) {
     const r = db.get('SELECT * FROM work_review WHERE review_id = ?', reviewId);
     return r ? {
@@ -239,6 +253,7 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
       committeeId: r.committee_id, membershipId: r.membership_id,
       criteriaSnapshotHash: r.criteria_snapshot_hash, evidenceSnapshotHash: r.evidence_snapshot_hash,
       decision: r.decision, comment: r.comment, authorizationDecisionRef: r.authorization_decision_ref,
+      snapshot: r.snapshot_json ? JSON.parse(r.snapshot_json) : null,
       createdAt: r.created_at,
     } : null;
   }
@@ -394,7 +409,7 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
     insertWork, getWork, listWorks, updateWorkStatus, setManifestId, setAcceptanceCriteria,
     insertManifest, getManifest, listManifests,
     addLink, listLinks,
-    insertReview, getReview, listReviews,
+    insertReview, insertReviewWithEvent, getReview, listReviews,
     rebuildProjection, checkIntegrity, backupTo, close,
     __rawDatabaseForTests: db,
   });

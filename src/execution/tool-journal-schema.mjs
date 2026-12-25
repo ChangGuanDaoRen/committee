@@ -18,6 +18,7 @@ export const JOURNAL_EVENT_TYPES = Object.freeze([
   'ExecutionStarted',
   'ExecutionSucceeded',
   'ExecutionFailed',
+  'ExecutionOutcomeUnknown',
   'PermitIssued',
   'PermitConsumed',
 ]);
@@ -30,6 +31,7 @@ export const INVOCATION_STATUSES = Object.freeze([
   'started',
   'succeeded',
   'failed',
+  'outcome_unknown',
   'expired',
   'rejected',
 ]);

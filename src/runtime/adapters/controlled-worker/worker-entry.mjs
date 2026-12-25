@@ -80,11 +80,11 @@ function send(type, { runId = activeRun?.runId ?? null, requestId = null, payloa
   })}\n`);
 }
 
-function request(type, payload, timeoutMs = 30000) {
+function request(type, payload, timeoutMs = 30000, requestIdOverride = null) {
   if (cancelRequested) {
     return Promise.reject(Object.assign(new Error('Run 已取消，拒绝新请求'), { code: 'RUN_CANCELLED' }));
   }
-  const requestId = `req-${crypto.randomBytes(8).toString('hex')}`;
+  const requestId = requestIdOverride ?? `req-${crypto.randomBytes(8).toString('hex')}`;
   messageCounter += 1;
   process.stdout.write(`${JSON.stringify({
     protocolVersion: PROTOCOL_VERSION, messageId: `w-${process.pid}-${messageCounter}`,
@@ -126,12 +126,14 @@ async function executeRun(payload) {
   const providerId = String(payload?.providerId ?? payload?.modelConfig?.providerId ?? '');
   if (!providerId) throw Object.assign(new Error('缺少 providerId'), { code: 'PROVIDER_REQUIRED' });
   const budget = payload?.budget ?? {};
-  const tools = Array.isArray(agentContext.allowedTools) ? agentContext.allowedTools.map((toolId) => ({ toolId })) : [];
+  const toolIds = Array.isArray(agentContext.allowedToolIds) ? agentContext.allowedToolIds
+    : (Array.isArray(agentContext.allowedTools) ? agentContext.allowedTools : []);
+  const tools = toolIds.map((toolId) => ({ toolId }));
   const { createAgentEngine, createBridgeModelClient } = await loadAgentEngine();
   const modelClient = createBridgeModelClient({ request, providerId });
-  const toolInvoker = async ({ toolId, args, cancellable }) => {
+  const toolInvoker = async ({ toolId, args, cancellable, toolCallId }) => {
     const toolResponse = await request('bridge.tool.request', {
-      toolId, args: args ?? {}, ...(cancellable === false ? { cancellable: false } : {}),
+      toolId, args: args ?? {}, toolCallId, ...(cancellable === false ? { cancellable: false } : {}),
     }, 30000);
     return toolResponse;
   };
@@ -154,7 +156,8 @@ async function executeRun(payload) {
     task: {
       objective: text,
       workId: agentContext.workId ?? null,
-      allowedSources: Array.isArray(agentContext.allowedSources) ? agentContext.allowedSources : [],
+      allowedSources: Array.isArray(agentContext.allowedSourceIds) ? agentContext.allowedSourceIds
+        : (Array.isArray(agentContext.allowedSources) ? agentContext.allowedSources : []),
       allowedTools: tools.map((t) => t.toolId),
     },
     agent: {

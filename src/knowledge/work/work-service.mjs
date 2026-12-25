@@ -56,7 +56,7 @@ function normalizeCriteria(input = []) {
  * @param {function} [deps.getRunStatus] (runId) => { status } | null（注入运行时查询）
  * @param {function} [deps.now]
  */
-export function createWorkService({ store, getRunStatus = null, artifactVerifier = null, toolInvocationLookup = null, sourceVerifier = null, authorizeReview = null, getMembership = null, now = () => Date.now() }) {
+export function createWorkService({ store, getRunStatus = null, artifactVerifier = null, artifactSnapshot = null, toolInvocationLookup = null, sourceVerifier = null, authorizeReview = null, getMembership = null, now = () => Date.now() }) {
   function iso() { return new Date(now()).toISOString(); }
 
   function requireWork(workId) {
@@ -322,7 +322,7 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
           if (!work.contextManifestId) { reason = '缺少 Context Manifest'; break; }
           refs.push(work.contextManifestId);
           if (typeof sourceVerifier !== 'function') { return { ...c, status: 'unverified', evidenceRefs: [], unmetReason: '未配置来源 Hash 校验器' }; }
-          try { satisfied = sourceVerifier({ workId, manifestId: work.contextManifestId }) === true; } catch { satisfied = false; }
+          try { const r = sourceVerifier({ workId, manifestId: work.contextManifestId }); satisfied = r === true || r?.verified === true; } catch { satisfied = false; }
           if (!satisfied) reason = '来源 Hash 与 Manifest 不一致或无法验证';
           break;
         }
@@ -332,7 +332,7 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
           for (const r of runs) {
             try {
               const list = toolInvocationLookup({ runId: r.refId }) ?? [];
-              for (const inv of list) if (inv.outcome === 'succeeded' || inv.status === 'succeeded') invocations.push(inv);
+              for (const inv of list) if ((inv.outcome ?? inv.status) === 'succeeded') invocations.push(inv);
             } catch { /* 查询失败 → 不满足 */ }
           }
           satisfied = invocations.length > 0;
@@ -422,12 +422,40 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       required: c.required !== false, requiredEvidence: c.requiredEvidence ?? [],
     })));
   }
-  function evidenceSnapshotHash(workId) {
+  function buildEvidenceSnapshot(workId) {
     const work = requireWork(workId);
-    const artifacts = store.listLinks(workId, 'artifact').map((x) => ({ refId: x.refId, meta: x.meta ?? {} }));
-    const runs = store.listLinks(workId, 'run').map((x) => ({ refId: x.refId, status: getRunStatus?.(x.refId)?.status ?? null }));
-    return stableHash({ criteria: criteriaDefinitionHash(work), artifacts, runs, manifestId: work.contextManifestId ?? null });
+    const artifacts = store.listLinks(workId, 'artifact').map((x) => ({
+      refId: x.refId, meta: x.meta ?? {},
+      actual: typeof artifactSnapshot === 'function' ? artifactSnapshot({ workId, artifactId: x.refId }) : null,
+    }));
+    const runs = store.listLinks(workId, 'run').map((x) => {
+      const run = getRunStatus?.(x.refId);
+      return { refId: x.refId, status: run?.status ?? null, principalId: run?.principalId ?? null, engineBuildHash: run?.engineBuildHash ?? null };
+    });
+    const toolInvocations = [];
+    for (const link of store.listLinks(workId, 'run')) {
+      try {
+        for (const inv of toolInvocationLookup?.({ runId: link.refId }) ?? []) {
+          toolInvocations.push({ runId: link.refId, invocationId: inv.invocationId ?? inv.id ?? null, toolId: inv.toolId ?? null, outcome: inv.outcome ?? inv.status ?? null, authorizationDecisionRef: inv.authorizationDecisionRef ?? null });
+        }
+      } catch { /* evidence stays partial, hash records absence */ }
+    }
+    const manifest = work.contextManifestId ? store.getManifest?.(work.contextManifestId) : null;
+    let sourceVerification = null;
+    try {
+      const events = store.listEvents?.() ?? [];
+      sourceVerification = [...events].reverse().find((e) => e.eventType === 'WorkSourceVerified' && e.payload?.workId === workId)?.payload ?? null;
+    } catch { /* evidence absent */ }
+    return {
+      schemaVersion: 1,
+      workId,
+      criteria: criteriaDefinitionHash(work), artifacts, runs, toolInvocations,
+      manifestId: work.contextManifestId ?? null, manifestHash: manifest?.manifestHash ?? null,
+      sourceVerification, sourceIds: (manifest?.payload?.sources ?? []).map((s) => s.sourceId ?? null),
+      engineBuildHashes: runs.map((r) => r.engineBuildHash).filter(Boolean),
+    };
   }
+  function evidenceSnapshotHash(workId) { return stableHash(buildEvidenceSnapshot(workId)); }
 
   /**
    * 创建独立复核记录。禁止布尔审批。
@@ -467,20 +495,24 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
     }
     const evaluated = evaluateAcceptanceCriteria({ workId });
     const criteriaSnapshotHash = criteriaDefinitionHash({ ...work, acceptanceCriteria: evaluated });
-    const evidenceHash = evidenceSnapshotHash(workId);
+    const evidenceSnapshot = buildEvidenceSnapshot(workId);
+    const evidenceHash = stableHash(evidenceSnapshot);
     const reviewId = `wrev-${crypto.randomBytes(8).toString('hex')}`;
     const authorizationDecisionRef = authorization.decisionRef ?? authorization.policyVersion ?? `mandates:${(authorization.mandateIds ?? []).join(',')}`;
-    const record = store.insertReview({
+    const reviewInput = {
       reviewId, workId, reviewerPrincipalId: actorContext.principalId, committeeId: work.committeeId,
       membershipId: membership.membershipId, criteriaSnapshotHash, evidenceSnapshotHash: evidenceHash,
       decision, comment: String(comment ?? '').slice(0, 2000), authorizationDecisionRef,
-      createdAt: iso(),
-    });
-    store.appendEvent({
+      snapshot: evidenceSnapshot, createdAt: iso(),
+    };
+    const reviewEvent = {
       eventType: decision === 'approved' ? 'WorkReviewApproved' : 'WorkReviewRejected',
       actorRef: `principal:${actorContext.principalId}`, occurredAt: iso(),
-      payload: { ...record },
-    });
+      payload: { reviewId, workId, reviewerPrincipalId: actorContext.principalId, decision, criteriaSnapshotHash, evidenceSnapshotHash: evidenceHash },
+    };
+    const record = typeof store.insertReviewWithEvent === 'function'
+      ? store.insertReviewWithEvent(reviewInput, reviewEvent)
+      : (() => { const r = store.insertReview(reviewInput); store.appendEvent(reviewEvent); return r; })();
     if (decision === 'approved') {
       const satisfied = evaluated.map((c) => c.verificationKind === 'manual_review'
         ? { ...c, status: 'satisfied', evidenceRefs: [reviewId], unmetReason: null } : c);

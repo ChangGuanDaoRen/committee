@@ -37,6 +37,7 @@ import { createAdapterRegistry } from './runtime/adapter-registry.mjs';
 import { createRuntimeService } from './runtime/runtime-service.mjs';
 import { createRuntimeSupervisor } from './runtime/execution/runtime-supervisor.mjs';
 import { computeEngineBundle } from './runtime/adapters/controlled-worker/engine-bundle.mjs';
+import { createAgentContextResolver } from './runtime/context/agent-context-resolver.mjs';
 import { openAgentSessionStore, createAgentSession, createCheckpointManager, createEngineRegistry, NATIVE_ENGINE_ID, NATIVE_ENGINE_VERSION } from './agent-engine/index.mjs';
 import { createGovernanceService } from './governance/governance-service.mjs';
 import { createGovernancePolicyGate } from './authorization/governance-policy-gate.mjs';
@@ -282,6 +283,7 @@ export function openCommittee({
   // 必须在 runtime 构造之前声明，因为 onRunCreated 会在 Run 落库时立即写入。
   // Worker 自报的 principalId 一律不采纳。
   const runActorContexts = new Map();
+  let agentContextResolverRef = null;
 
   function recordAgentEvent({ runId, sessionId, event, checkpoint }) {
     if (!sessionId) return;
@@ -297,9 +299,14 @@ export function openCommittee({
       const saved = agentSessionStore.saveCheckpoint({
         sessionId, runId, turn: checkpoint.turn ?? 0, state: checkpoint.state ?? 'unknown',
         contextManifestRef: checkpoint.contextManifestRef ?? null, conversationHash: checkpoint.conversationHash ?? null,
-        completedToolCallIds: checkpoint.completedToolCallIds ?? [], settledModelRequestIds: checkpoint.settledModelRequestIds ?? [],
-        unsettledRequestIds: checkpoint.unsettledRequestIds ?? [], budgetSnapshot: checkpoint.budgetSnapshot ?? {},
-        deadlineAt: checkpoint.deadlineAt ?? null, engineBuildHash: checkpoint.engineBuildHash ?? null, phase: checkpoint.phase ?? null,
+        completedToolCallIds: checkpoint.completedToolCallIds ?? [], toolInvocationRefs: checkpoint.toolInvocationRefs ?? [], toolResults: checkpoint.toolResults ?? [],
+        settledModelRequestIds: checkpoint.settledModelRequestIds ?? [],
+        unsettledRequestIds: checkpoint.unsettledRequestIds ?? [], pendingToolInvocationIds: checkpoint.pendingToolInvocationIds ?? [],
+        conversationSnapshot: checkpoint.conversationSnapshot ?? null,
+        contextManifestId: checkpoint.contextManifestId ?? null, contextManifestHash: checkpoint.contextManifestHash ?? null,
+        contextSnapshotHash: checkpoint.contextSnapshotHash ?? null,
+        budgetSnapshot: checkpoint.budgetSnapshot ?? {}, deadlineAt: checkpoint.deadlineAt ?? null,
+        engineBuildHash: checkpoint.engineBuildHash ?? null, phase: checkpoint.phase ?? null,
       });
       agentSessionStore.upsertSession({ ...session, lastCheckpointId: saved.checkpointId, currentRunId: runId });
     }
@@ -322,6 +329,13 @@ export function openCommittee({
     now,
     artifactDir,
     onAgentEvent: recordAgentEvent,
+    actorContextOf: (runId) => runActorContexts.get(runId) ?? null,
+    agentContextResolver: {
+      resolve: (input) => {
+        if (!agentContextResolverRef) throw new RuntimeError('Agent Context Resolver 未初始化', { code: 'RUNTIME_CONTEXT_INVALID' });
+        return agentContextResolverRef.resolve(input);
+      },
+    },
     // Run 一落库就绑定身份上下文：Worker 可能在 startRun 返回前就发工具请求
     onRunCreated: ({ runId, actorContext }) => { runActorContexts.set(runId, actorContext); },
   });
@@ -772,6 +786,27 @@ export function openCommittee({
       const hash = crypto.createHash('sha256').update(buf).digest('hex');
       return hash === meta.sha256 && buf.length === meta.size;
     },
+    artifactSnapshot: ({ artifactId }) => {
+      const meta = runStore.getArtifact(artifactId);
+      if (!meta) return null;
+      const file = path.join(artifactDir, meta.storageRef ?? `${artifactId}.bin`);
+      if (!fs.existsSync(file)) return null;
+      const buf = fs.readFileSync(file);
+      const hash = crypto.createHash('sha256').update(buf).digest('hex');
+      return { artifactId, sha256: hash, size: buf.length, mediaType: meta.mediaType ?? null, valid: hash === meta.sha256 && buf.length === meta.size };
+    },
+    sourceVerifier: ({ workId }) => {
+      const work = workStore.getWork(workId);
+      if (!work?.contextManifestId) return false;
+      const manifest = workStore.getManifest(work.contextManifestId);
+      if (!manifest) return false;
+      const allowed = new Set(work.allowedSourceIds ?? []);
+      if (!(manifest.payload?.sources ?? []).every((sourceRef) => allowed.has(String(sourceRef.sourceId ?? '')))) return false;
+      try {
+        const event = [...workStore.listEvents()].reverse().find((e) => e.eventType === 'WorkSourceVerified' && e.payload?.workId === workId);
+        return Boolean(event && event.payload.manifestId === work.contextManifestId && event.payload.verified === true);
+      } catch { return false; }
+    },
     toolInvocationLookup: ({ runId }) => {
       try { return journal.listInvocations({ runId, limit: 1000 }); } catch { return []; }
     },
@@ -850,6 +885,29 @@ export function openCommittee({
     });
     return fn(input);
   }
+
+  const engineBundleForContext = (() => { try { return computeEngineBundle(); } catch { return null; } })();
+  agentContextResolverRef = createAgentContextResolver({
+    orgStore: store,
+    workService,
+    knowledgeSourceService,
+    knowledgeGate,
+    toolRegistry: registry,
+    engineBuildHash: engineBundleForContext?.bundleHash ?? null,
+    budget: windowsSandboxOption?.budget ?? processSandboxOption?.budget ?? {},
+    authorizeTool: ({ actorContext, tool, committeeId }) => {
+      if (!tool.action) return false;
+      try {
+        const decision = evaluateOrganizationPolicy(store.readSnapshot(), {
+          actorContext, action: tool.action,
+          resource: { type: 'committee', id: committeeId, dataDomains: ['knowledge'] },
+          riskLevel: tool.riskLevel ?? 'low',
+        }, { now: now() });
+        return decision.outcome === 'allow';
+      } catch { return false; }
+    },
+    now,
+  });
 
   const knowledgeSources = Object.freeze({
     listSources: (actorContext, input = {}) => ksCall(
@@ -1281,6 +1339,28 @@ export function openCommittee({
       workGate(actorContext, 'knowledge.work.manage', input.committeeId);
       return workService.reopen({ workId: input.workId, actorRef: `principal:${actorContext.principalId}` });
     },
+    verifySources: async (actorContext, input = {}) => {
+      workGate(actorContext, 'knowledge.work.read', input.committeeId);
+      const work = workService.getWorkPackage(input.workId);
+      const manifest = workService.getContextManifest(input.workId);
+      if (!manifest) throw new Error('WORK_CONTEXT_MANIFEST_MISSING');
+      const allowed = new Set(work.allowedSourceIds ?? []);
+      const sources = [];
+      for (const ref of manifest.sources ?? []) {
+        const sourceId = String(ref.sourceId ?? '');
+        if (!allowed.has(sourceId)) throw new Error(`WORK_SOURCE_SCOPE_DENIED:${sourceId}`);
+        const gate = knowledgeGate.authorize({ actorContext, action: 'knowledge.document.read', committeeId: work.committeeId, sourceId });
+        const gateDecision = gate?.decision ?? gate;
+        if (gateDecision?.outcome !== 'allow') throw new Error(`WORK_SOURCE_DENIED:${sourceId}`);
+        const doc = await knowledgeSourceService.getDocument({ sourceId, path: ref.relativePath ?? ref.path });
+        const actualHash = doc?.contentHash ?? null;
+        if (!actualHash || (ref.contentHash && actualHash !== ref.contentHash)) throw new Error(`WORK_SOURCE_HASH_MISMATCH:${sourceId}`);
+        sources.push({ sourceId, path: ref.relativePath ?? ref.path, expectedHash: ref.contentHash ?? null, actualHash, verified: true });
+      }
+      const result = { workId: work.workId, manifestId: manifest.manifestId, manifestHash: manifest.manifestHash, verified: true, sources };
+      workStore.appendEvent({ eventType: 'WorkSourceVerified', actorRef: `principal:${actorContext.principalId}`, occurredAt: new Date(now()).toISOString(), payload: result });
+      return result;
+    },
     submitReview: (actorContext, input = {}) => {
       workGate(actorContext, 'knowledge.work.review', input.committeeId);
       return workService.submitReview({
@@ -1402,7 +1482,7 @@ export function openCommittee({
       importsLocked: true,
       externalRuntimeVerified: runtimeIntegration.status === 'valid' && runtimeIntegration.doc?.workerTokenVerified === true && runtimeIntegration.doc?.jobMembershipVerified === true,
       sqliteEncrypted: false,
-      agentEngineReadiness: agentSessionCount > 0 ? 'verified' : 'not_verified',
+      agentEngineReadiness: agentSessionCount > 0 ? 'execution_evidence_present' : 'not_verified',
       agentEngineDetail: agentSessionCount > 0
         ? `Committee Native Agent Engine 已有 ${agentSessionCount} 个 Session 执行证据`
         : 'Committee Native Agent Engine 尚无 Session 执行证据',
@@ -1990,7 +2070,7 @@ export function openCommittee({
         capabilities: p.capabilities,
       })),
       budgetStatus: (runId) => (modelBroker ? modelBroker.getBudgetStatus(runId) : null),
-      engineReadiness: () => {
+      engineReadiness: (options = {}) => {
         const bundle = (() => { try { return computeEngineBundle(); } catch { return null; } })();
         let sessionCount = 0; let checkpointCount = 0; let integrityOk = false;
         try { const i = agentSessionStore.checkIntegrity(); sessionCount = i.sessionCount; integrityOk = i.ok; checkpointCount = agentSessionStore.listSessions({ limit: 1000 }).filter((x) => x.lastCheckpointId).length; } catch { /* ignore */ }
@@ -2000,8 +2080,8 @@ export function openCommittee({
           engineKind: bundle?.engineKind ?? 'committee_native',
           engineBuildHash: bundle?.bundleHash ?? null,
           committee_native_engine_readiness: bundle ? 'registered' : 'missing',
-          agent_loop_readiness: sessionCount > 0 ? 'verified_by_execution_evidence' : 'not_verified',
-          session_persistence_readiness: sessionCount > 0 && integrityOk ? 'verified' : 'not_verified',
+          agent_loop_readiness: sessionCount > 0 ? 'execution_evidence_present' : 'not_verified',
+          session_persistence_readiness: sessionCount > 0 && integrityOk ? 'store_integrity_verified' : 'not_verified',
           checkpoint_recovery_readiness: checkpointCount > 0 ? 'evidence_available' : 'not_verified',
           runtime_execution_readiness: (() => { const ri = loadRuntimeIntegration({ now }); return ri.status === 'valid' && ri.doc?.workerTokenVerified === true && ri.doc?.jobMembershipVerified === true ? 'verified' : 'not_verified'; })(),
           production_readiness: 'not_ready',
@@ -2035,6 +2115,7 @@ export function openCommittee({
       events: (sessionId, options) => agentSessionStore.listEvents(sessionId, options),
       latestCheckpoint: (sessionId) => agentCheckpointManager.latest(sessionId),
       evaluateResume: (input) => agentCheckpointManager.evaluate(input),
+      restore: (input) => agentCheckpointManager.restoreSession(input),
       integrity: () => agentSessionStore.checkIntegrity(),
     }),
     // POC-10：受控外部知识来源（每个方法都过 Knowledge Policy Gate）

@@ -139,6 +139,7 @@ export function runSchemaStatements() {
 
     `CREATE INDEX IF NOT EXISTS idx_run_projection_principal ON run_projection (principal_id)`,
     `CREATE INDEX IF NOT EXISTS idx_run_projection_status ON run_projection (status)`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_run_projection_request ON run_projection (request_id)`,
 
     // Dispatch Outbox：与 RunRequested 同事务写入
     `CREATE TABLE IF NOT EXISTS run_outbox (

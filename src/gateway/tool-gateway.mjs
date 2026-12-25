@@ -140,10 +140,22 @@ export function createToolGateway({
         // 已开始但结果未知：不重试（避免重复副作用）
         return {
           outcome: 'started',
+          outcomeUnknown: true,
           invocationId,
           executed: false,
           replay: true,
           note: '执行已开始但结果未落定，不自动重试',
+        };
+      }
+      if (existing.status === 'outcome_unknown') {
+        return {
+          outcome: 'outcome_unknown',
+          outcomeUnknown: true,
+          invocationId,
+          executed: false,
+          replay: true,
+          reasonCodes: [existing.errorCode ?? 'EXECUTION_OUTCOME_UNKNOWN'],
+          note: '副作用结果未知，禁止自动重试',
         };
       }
     }
@@ -336,16 +348,26 @@ export function createToolGateway({
         approvalConsumed: Boolean(consumedApproval),
       };
     } catch (error) {
-      journalEvent(invocationId, 'ExecutionFailed', {
-        errorCode: error?.code ?? 'EXECUTION_FAILED',
+      // 区分「已开始但明确失败」与「副作用结果无法确认」：
+      // 只有错误显式声明 outcomeUnknown 或连接中断/结果未知类错误码才判 UNKNOWN；
+      // 普通工具内部异常仍按 failed 记录（如 GW14）。
+      const errorCode = error?.code ?? 'EXECUTION_FAILED';
+      const uncertain = error?.outcomeUnknown === true || [
+        'TOOL_OUTCOME_UNKNOWN', 'EXECUTION_OUTCOME_UNKNOWN', 'INVOCATION_OUTCOME_UNKNOWN',
+        'ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'CONNECTION_LOST', 'SOCKET_HANG_UP',
+      ].includes(errorCode);
+      journalEvent(invocationId, uncertain ? 'ExecutionOutcomeUnknown' : 'ExecutionFailed', {
+        errorCode,
         message: String(error?.message ?? error),
+        ...(uncertain ? { outcomeUnknown: true } : {}),
       });
-      invocations.set(invocationId, { fingerprint, status: 'failed' });
+      invocations.set(invocationId, { fingerprint, status: uncertain ? 'outcome_unknown' : 'failed' });
       return {
-        outcome: 'failed',
+        outcome: uncertain ? 'outcome_unknown' : 'failed',
+        outcomeUnknown: uncertain,
         invocationId,
         executed: true,
-        errorCode: error?.code ?? 'EXECUTION_FAILED',
+        errorCode,
       };
     }
   }

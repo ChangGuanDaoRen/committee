@@ -298,6 +298,13 @@ function applyToProjection(db, event, at) {
         at, p.errorCode ?? 'EXECUTION_FAILED', at, event.invocationId,
       );
       break;
+    case 'ExecutionOutcomeUnknown':
+      db.run(
+        `UPDATE tool_journal_invocation SET status = 'outcome_unknown', finished_at = ?, error_code = ?, updated_at = ?
+         WHERE invocation_id = ?`,
+        at, p.errorCode ?? 'EXECUTION_OUTCOME_UNKNOWN', at, event.invocationId,
+      );
+      break;
     default:
       throw new JournalError('JOURNAL_UNKNOWN_EVENT_TYPE', `投影不认识日志事件：${event.eventType}`);
   }

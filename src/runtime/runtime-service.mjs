@@ -49,7 +49,7 @@ function runRequestFingerprint({ principalId, membershipId, committeeId, adapter
  * @param {function} [deps.now]
  * @param {string} deps.artifactDir
  */
-export function createRuntimeService({ onAgentEvent = null,
+export function createRuntimeService({ onAgentEvent = null, agentContextResolver = null, actorContextOf = null,
   runStore,
   registry,
   orgStore,
@@ -110,6 +110,8 @@ export function createRuntimeService({ onAgentEvent = null,
     }
     // ---- 2) 幂等 ----
     const fingerprint = runRequestFingerprint({ principalId, membershipId: null, committeeId, adapterId, text, metadata: { ...(metadata ?? {}), workId } });
+    const persistedPrior = runStore.getRunByRequestId(runRequestId);
+    if (persistedPrior && !requestIndex.has(runRequestId)) requestIndex.set(runRequestId, persistedPrior.runId);
     const priorRunId = requestIndex.get(runRequestId);
     if (priorRunId) {
       const prior = runStore.getRun(priorRunId);
@@ -211,8 +213,9 @@ export function createRuntimeService({ onAgentEvent = null,
     // 中间崩溃会留下「有 Run 无 Outbox」的僵尸 Run——永不派发、永不到终态、
     // Recovery 也无从判断它该不该跑。POC-09 改为原子提交：
     // 事件写失败或 Outbox 写失败都整体回滚，不会留下半截状态。
+    let commit;
     try {
-      runStore.appendEventsWithOutbox(
+      commit = runStore.appendEventsWithOutbox(
         [{
           runId,
           eventType: 'RunRequested',
@@ -224,12 +227,16 @@ export function createRuntimeService({ onAgentEvent = null,
           commandId,
           runId,
           adapterId: resolved.record.adapterId,
-          payload: { runId, text, requestFingerprint: fingerprint, metadata: metadata ?? null, agentContext: metadata?.agentContext ?? null },
+          payload: { runId, text, requestFingerprint: fingerprint, metadata: { ...(metadata ?? {}), workId }, agentContext: metadata?.agentContext ?? null },
           state: 'pending',
           requestFingerprint: fingerprint,
         },
-        { expectedStreamSequence: runStore.currentStreamSequence() },
+        { expectedStreamSequence: runStore.currentStreamSequence(), admission: { maxConcurrentRuns } },
       );
+      if (commit?.replayRunId) {
+        const prior = runStore.getRun(commit.replayRunId);
+        return { runId: prior.runId, status: prior.status, replay: true, run: prior };
+      }
     } catch (error) {
       // 整体回滚：Run 事件与 Outbox 都不存在，不存在僵尸状态。
       // 不写 RunFailed（因为 Run 本身没有落库，写事件会再创建它）。
@@ -286,6 +293,34 @@ export function createRuntimeService({ onAgentEvent = null,
     const resolved = await registry.resolveForRun(run.adapterId);
     const outbox = runStore.listOutbox().find((o) => o.runId === runId);
     const commandId = outbox?.commandId;
+    if (outbox && !['pending', 'retryable'].includes(outbox.state)) {
+      const current = runStore.getRun(runId);
+      return { runId, status: current?.status ?? null, replay: true, run: current };
+    }
+    if (commandId && ['pending', 'retryable'].includes(outbox.state)) {
+      const claimed = runStore.claimOutbox({ commandId, leaseMs: 60000, claimedBy: 'runtime-supervisor' });
+      if (!claimed) {
+        const current = runStore.getRun(runId);
+        return { runId, status: current?.status ?? null, replay: true, run: current };
+      }
+    }
+    const workId = outbox?.payload?.metadata?.workId ?? null;
+    const actorContext = typeof actorContextOf === 'function' ? actorContextOf(runId) : null;
+    let launchContext = null;
+    if (agentContextResolver && (typeof agentContextResolver === 'function' || typeof agentContextResolver.resolve === 'function')) {
+      try {
+        launchContext = typeof agentContextResolver === 'function'
+          ? await agentContextResolver({ runId, run: runStore.getRun(runId), actorContext, workId })
+          : await agentContextResolver.resolve({ runId, run: runStore.getRun(runId), actorContext, workId });
+      } catch (error) {
+        if (commandId) runStore.updateOutboxState(commandId, 'blocked', { error: String(error?.code ?? error?.message ?? error).slice(0, 200), bumpAttempts: true });
+        appendRunEvent({ runId, eventType: 'RunFailed', adapterId: run.adapterId,
+          payload: { errorCode: error?.code ?? 'RUNTIME_CONTEXT_INVALID', detail: String(error?.message ?? error).slice(0, 200) } });
+        throw new RuntimeError('Parent Agent Context 构建失败，拒绝派发', {
+          code: 'RUNTIME_CONTEXT_RESOLVE_FAILED', details: { runId, reason: error?.code ?? null }, cause: error,
+        });
+      }
+    }
     const invocationContext = createInvocationContext({
       runId, principalId: run.principalId, membershipId: run.membershipId,
       committeeId: run.committeeId, mandateIds: run.mandateIds,
@@ -307,7 +342,7 @@ export function createRuntimeService({ onAgentEvent = null,
     try {
       startResult = await resolved.record.adapter.startRun({
         runId, text: run.requestText ?? '', invocationContext, proof,
-        metadata: { workId: run.requestPayload?.workId ?? outbox?.payload?.agentContext?.workId ?? null, agentContext: outbox?.payload?.agentContext ?? null },
+        metadata: { workId, agentContext: launchContext },
       });
     } catch (error) {
       runStore.updateOutboxState(commandId, 'outcome_unknown', { error: String(error?.message ?? error).slice(0, 200), bumpAttempts: true });
@@ -407,7 +442,10 @@ export function createRuntimeService({ onAgentEvent = null,
       }
       await sleep(25);
     }
-    return runStore.getRun(runId);
+    const current = runStore.getRun(runId);
+    throw new RuntimeError('等待 Run 终态超时（Run 可能仍在执行）', {
+      code: RUNTIME_ERROR.WAIT_TIMEOUT ?? 'RUNTIME_WAIT_TIMEOUT', details: { runId, status: current?.status ?? null },
+    });
   }
 
   async function inspectRunDetailed({ runId } = {}) {
@@ -440,13 +478,23 @@ export function createRuntimeService({ onAgentEvent = null,
       if (raw.kind === 'agent_event' && typeof onAgentEvent === 'function') {
         try {
           onAgentEvent({ runId, sessionId: raw.payload?.event?.sessionId ?? null, event: raw.payload?.event ?? null });
-        } catch { /* Session 记录失败不改变 Run 事实，但会在 Agent Journal 缺失中体现 */ }
+        } catch (error) {
+          appendRunEvent({ runId, eventType: 'RunOutcomeUnknown', adapterId: record.adapterId,
+            payload: { errorCode: 'AGENT_SESSION_PERSIST_FAILED', detail: String(error?.message ?? error).slice(0, 200) },
+            idempotencyKey: `agent-session-failure:${runId}` });
+          runStore.upsertObservation(runId, { phase: 'outcome_unknown', outcomeUnknown: true, lastObservedAt: nowIso() });
+        }
         continue;
       }
       if (raw.kind === 'agent_checkpoint' && typeof onAgentEvent === 'function') {
         try {
           onAgentEvent({ runId, sessionId: raw.payload?.checkpoint?.sessionId ?? null, checkpoint: raw.payload?.checkpoint ?? null });
-        } catch { /* ignore */ }
+        } catch (error) {
+          appendRunEvent({ runId, eventType: 'RunOutcomeUnknown', adapterId: record.adapterId,
+            payload: { errorCode: 'AGENT_CHECKPOINT_PERSIST_FAILED', detail: String(error?.message ?? error).slice(0, 200) },
+            idempotencyKey: `agent-checkpoint-failure:${runId}` });
+          runStore.upsertObservation(runId, { phase: 'outcome_unknown', outcomeUnknown: true, lastObservedAt: nowIso() });
+        }
         continue;
       }
       if (!shouldPersistToRunStore(raw.kind)) continue;
@@ -747,7 +795,7 @@ export function createRuntimeService({ onAgentEvent = null,
     if (!gateway || typeof gateway.invoke !== 'function') {
       throw new RuntimeError('工具代理需要 Tool Gateway', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
     }
-    return async function handleToolRequest({ runId, toolId, args, resource }) {
+    return async function handleToolRequest({ runId, toolId, args, resource, toolCallId = null }) {
       const run = runStore.getRun(runId);
       if (!run) {
         return { ok: false, error: 'Run 不存在', reasonCodes: [RUNTIME_ERROR.RUN_NOT_FOUND] };
@@ -763,7 +811,7 @@ export function createRuntimeService({ onAgentEvent = null,
         return { ok: false, error: 'Run 没有可用身份上下文', reasonCodes: ['RUN_CONTEXT_MISSING'] };
       }
 
-      const invocationId = `inv-${runId}-${crypto.randomBytes(6).toString('hex')}`;
+      const invocationId = toolCallId ? `inv-${runId}-${crypto.createHash('sha256').update(String(toolCallId)).digest('hex').slice(0, 16)}` : `inv-${runId}-${crypto.randomBytes(6).toString('hex')}`;
       try {
         const result = await gateway.invoke({
           actorContext,
@@ -776,6 +824,10 @@ export function createRuntimeService({ onAgentEvent = null,
         });
         return {
           ok: result.outcome === 'succeeded',
+          outcome: result.outcome ?? (result.ok === true ? 'succeeded' : 'failed'),
+          outcomeUnknown: result.outcome === 'started' || result.outcome === 'outcome_unknown' || result.outcomeUnknown === true,
+          invocationId: result.invocationId ?? invocationId,
+          executed: result.executed === true,
           result: result.result ?? null,
           error: result.outcome === 'succeeded' ? null : `工具未执行：${result.outcome}`,
           reasonCodes: result.reasonCodes ?? [],
