@@ -139,6 +139,46 @@ Checkpoint Manager：
 **正式多 Agent 并行执行：不具备。** 仍需真实模型/真实 Vault/生产权限/跨机器验证与生产级
 敏感数据保护。
 
-## 十一、Git 与 CI
+## 十一、测试读数（本机 + CI）
 
-见最终回填。
+| 套件 | 结果 |
+|---|---|
+| Non-Docker 本机（Windows） | 1406 tests / 1406 pass / 0 fail / 0 skip |
+| Windows sandbox | 12/12 PASS（readiness=verified） |
+| Windows AppContainer Integration | 4/4 PASS |
+| WorkPackage → Run → Review | 2/2 PASS |
+| Context Resolver CR1–CR20 | 20/20 PASS |
+| Context Authority CA1 | 1/1 PASS |
+| Request/Admission 跨进程 RID1–RID5 | 5/5 PASS |
+| Outbox Dispatch 不变量 OB1–OB9 | 9/9 PASS |
+| Durable Action DM1–DM6 | 6/6 PASS |
+| Checkpoint CP1–CP12 | 12/12 PASS |
+| 跨进程恢复 PR1–PR6 | 6/6 PASS |
+| Evidence Finalization EV1–EV6 | 6/6 PASS |
+| `npm run audit:legacy` | ok=true, findings=[] |
+| 全部 Demo（poc10–poc12:5） | 10/10 exit 0 |
+
+## 十二、Git 与 CI
+
+- 分支：`feat/poc-12-5-single-agent-proof-and-recovery-closure`
+- 基线：`fe4df6514f8c4609afd09179e68ffbc9c9ea99ba`
+- 提交：
+  - `8a85b3d` feat(agent-engine): checkpoint v3 durable actions and resume replay
+  - `096e496` feat(runtime): context identity binding, request conflict and dispatch invariants
+  - `f139745` test(poc-12.5): cover context authority, request races, dispatch invariants, durable actions, process recovery and evidence freshness
+  - `378925a` docs(poc-12.5): report, architecture, security, runbook, ADR-131..137, demo and CI
+  - `4df65cd` fix(demo): refresh workpackage evidence after source change in POC-11/12 demos
+- 代码完成 HEAD：`4df65cd`（后续仅文档回填提交，不改变代码）
+
+POC-12.2 非 Docker Workflow（`4df65cd`）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51785424532
+
+| Job | 结果 | 链接 |
+|---|---|---|
+| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51785424532/job/160094332652 |
+| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51785424532/job/160094332934 |
+| Docker scope notice | success（仅范围声明） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51785424532/job/160094332972 |
+
+POC-09 CI（Docker）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51785424409
+- Windows platform (DPAPI)：success
+- Linux unit + integration / Linux Docker (real containers)：failure（既有真实失败保留：DNS 未隔离、`/proc/1/root/etc/shadow` 可见等；未修绿、未跳过、未放宽断言）
+- P2 的 DW9/DW10 错误映射未在本阶段修改，原测试保留原样。
