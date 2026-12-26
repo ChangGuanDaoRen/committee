@@ -103,7 +103,8 @@
     "poc12:6": "node scripts/poc-12-6-demo.mjs",
     "poc12:7": "node scripts/poc-12-7-demo.mjs",
     "poc12:8": "node scripts/poc-12-8-demo.mjs",
-    "poc12:9": "node scripts/poc-12-9-demo.mjs"
+    "poc12:9": "node scripts/poc-12-9-demo.mjs",
+    "poc13": "node scripts/poc-13-demo.mjs"
   },
   "dependencies": {
     "@simplewebauthn/server": "14.2.1"

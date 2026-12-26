@@ -2,9 +2,9 @@
 
 > 一个以用户为最高治理主体、以中央委员会和多级委员会为组织结构、以多个独立智能主体为运行成员，并以正式组织制度、会议、决议、授权、任务和责任追踪为运行基础的智能组织系统。
 
-当前状态：**POC-01 ~ POC-12.9 已实现，等待用户验收。**
+当前状态：**POC-01 ~ POC-13 已实现，等待用户验收。**
 POC-12.3 建立 **Committee Native Agent Engine**：`src/agent-engine/` 自有 Agent Loop、Context Builder、Action Schema、Model Client、Tool Registry、Session/Event Journal/Checkpoint；旧 my-agent Runtime Adapter、专属测试/Demo 已退役；Runtime Supervisor 改为持久化异步（requestRun/dispatchRun/watchRun/waitForRun/cancelRun/inspectRun/reconcileRun）；WorkPackage 完成必须绑定独立 Review Record；Windows Parent 已用 Native Helper 独立验证 Worker Token/SID 与 Job 归属。
-Windows 原生隔离组件本机 12/12 判据 PASS；`runtime-integration.json` 本机 `verificationLevel=parent-independent-win32`。但：真实模型商业 API **未调用**（Fake Provider only）；真实 Vault 写入 `live_write_not_verified`；Root 未注册；正式治理未激活；Production Import 锁定；`production_readiness = not_ready`；SQLite 未加密；Docker 安全验证 `DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE`。POC-12.4 在 POC-12.3 基础上补齐 Parent-owned Agent Context、Model/Tool Invocation 事实关联、Checkpoint 真实恢复计划、原子 Admission/Dispatch Claim、WorkPackage Evidence Snapshot 与 Engine Bundle 白名单安装。POC-12.5 进一步完成 Context Resolver 身份绑定与 fail-closed、Request Fingerprint 事务内冲突裁决、Outbox Dispatch 不变量、Checkpoint v3（Action 持久化 + 跨进程 Agent Loop 恢复 + Tool Journal 对账）与异步 WorkPackage Evidence Finalization。POC-12.6 完成 Session API 权限收口、Parent-Owned 恢复事实、Deadline/Budget 连续性、Action Snapshot/Model Turn 不可变绑定、Evidence 事务一致性与 Readiness 证明来源校正。POC-12.7 完成 Session 内容独立授权、范围 Integrity、Run Deadline 持久化事实、Model Turn 结果证据不可变性与 Evidence 完整性/稳定 Hash 收口。POC-12.8 建立 Model/Usage Ledger/Session 逐请求对账、Tool Result 真 Hash/Ref 绑定、Session Integrity 深层关系校验与 Deadline/Authorization 诊断收口。POC-12.9 修复三事实源 fail-closed、请求级 Usage、按 Request ID 绑定 Provider、多 Run 聚合、Session Integrity 必需引用与 Tool 截断/损坏结果收口。全部使用合成组织 / 合成 Vault / Fake Provider / Process Sandbox test_only。
+Windows 原生隔离组件本机 12/12 判据 PASS；`runtime-integration.json` 本机 `verificationLevel=parent-independent-win32`。但：真实模型商业 API **未调用**（Fake Provider only）；真实 Vault 写入 `live_write_not_verified`；Root 未注册；正式治理未激活；Production Import 锁定；`production_readiness = not_ready`；SQLite 未加密；Docker 安全验证 `DOCKER_INTEGRATION_NOT_RUN_OR_FAILED_OUT_OF_SCOPE`。POC-12.4 在 POC-12.3 基础上补齐 Parent-owned Agent Context、Model/Tool Invocation 事实关联、Checkpoint 真实恢复计划、原子 Admission/Dispatch Claim、WorkPackage Evidence Snapshot 与 Engine Bundle 白名单安装。POC-12.5 进一步完成 Context Resolver 身份绑定与 fail-closed、Request Fingerprint 事务内冲突裁决、Outbox Dispatch 不变量、Checkpoint v3（Action 持久化 + 跨进程 Agent Loop 恢复 + Tool Journal 对账）与异步 WorkPackage Evidence Finalization。POC-12.6 完成 Session API 权限收口、Parent-Owned 恢复事实、Deadline/Budget 连续性、Action Snapshot/Model Turn 不可变绑定、Evidence 事务一致性与 Readiness 证明来源校正。POC-12.7 完成 Session 内容独立授权、范围 Integrity、Run Deadline 持久化事实、Model Turn 结果证据不可变性与 Evidence 完整性/稳定 Hash 收口。POC-12.8 建立 Model/Usage Ledger/Session 逐请求对账、Tool Result 真 Hash/Ref 绑定、Session Integrity 深层关系校验与 Deadline/Authorization 诊断收口。POC-12.9 修复三事实源 fail-closed、请求级 Usage、按 Request ID 绑定 Provider、多 Run 聚合、Session Integrity 必需引用与 Tool 截断/损坏结果收口。 POC-13 完成委员会组织模型实体化：补齐 Agenda / AgendaItem / Resolution 实体，Role 语义键唯一与 Chair≠Authority、会议开启议程冻结绑定、Resolution→Mandate 依据链、Minutes 组织关联、WorkPackage 组织引用、Committee Overview 与关系完整性审计。全部使用合成组织 / 合成 Vault / Fake Provider / Process Sandbox test_only。
 
 ---
 
@@ -155,6 +155,7 @@ POC-11.1（已实现，待验收）
 | [`docs/poc/poc-12-7-session-content-and-evidence-integrity.md`](docs/poc/poc-12-7-session-content-and-evidence-integrity.md) | POC-12.7 Session 内容与运行证据完整性报告 |
 | [`docs/poc/poc-12-8-evidence-source-reconciliation.md`](docs/poc/poc-12-8-evidence-source-reconciliation.md) | POC-12.8 多事实源对账与深层完整性报告 |
 | [`docs/poc/poc-12-9-evidence-fail-closed-hardening.md`](docs/poc/poc-12-9-evidence-fail-closed-hardening.md) | POC-12.9 Evidence Fail-Closed 加固报告 |
+| [`docs/poc/poc-13-organization-model.md`](docs/poc/poc-13-organization-model.md) | POC-13 Committee Organization Model 报告 |
 | [`docs/operations/poc-12-1-acceptance-runbook.md`](docs/operations/poc-12-1-acceptance-runbook.md) | POC-12.1 验收手册 |
 | [`docs/security/poc-12-1-security-audit.md`](docs/security/poc-12-1-security-audit.md) | POC-12.1 安全审计 |
 | [`docs/operations/poc-12-acceptance-runbook.md`](docs/operations/poc-12-acceptance-runbook.md) | POC-12 验收手册 |
@@ -165,7 +166,7 @@ POC-11.1（已实现，待验收）
 | [`docs/operations/poc-11-operations-runbook.md`](docs/operations/poc-11-operations-runbook.md) | POC-11 运维手册 |
 | [`docs/operations/poc-10-operations-runbook.md`](docs/operations/poc-10-operations-runbook.md) | POC-10 运维手册 |
 | [`docs/operations/poc-09-operations-runbook.md`](docs/operations/poc-09-operations-runbook.md) | 运维手册 |
-| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-157） |
+| [`docs/adr/`](docs/adr/) | 技术决策记录（ADR-001 ~ ADR-160） |
 
 ## 六、当前正在做什么
 
@@ -367,6 +368,7 @@ npm run poc10
 | POC-12.7 | Session 内容独立授权、范围 Integrity、Run Deadline 持久化、Model Turn 证据不可变性与 Evidence 完整性/稳定 Hash | 已实现，待验收 |
 | POC-12.8 | Model/Usage Ledger/Session 逐请求对账、Tool Result Hash/Ref 绑定、Session Integrity 深层校验与 Deadline 诊断 | 已实现，待验收 |
 | POC-12.9 | 三事实源 fail-closed、请求级 Usage、按 Request ID 绑定 Provider、多 Run 聚合与 Integrity 必需引用 | 已实现，待验收 |
+| POC-13 | 委员会组织模型实体化：Agenda/AgendaItem/Resolution、Role 语义键与 Chair≠Authority、议程冻结绑定、Resolution→Mandate、Minutes/WorkPackage 组织关联、Overview 与完整性审计 | 已实现，待验收 |
 
 每一阶段开始前都需要你确认，不自动推进。
 

@@ -43,6 +43,7 @@
 | POC-12.7 | Session 内容独立授权、范围 Integrity、Run Deadline 持久化、Model Turn 证据不可变性与 Evidence 完整性/稳定 Hash | **已实现，待验收** |
 | POC-12.8 | Model/Usage Ledger/Session 逐请求对账、Tool Result Hash/Ref 绑定、Session Integrity 深层校验与 Deadline 诊断 | **已实现，待验收** |
 | POC-12.9 | 三事实源 fail-closed、请求级 Usage、按 Request ID 绑定 Provider、多 Run 聚合与 Integrity 必需引用 | **已实现，待验收** |
+| POC-13 | 委员会组织模型实体化：Agenda/AgendaItem/Resolution、Role 语义键与 Chair≠Authority、议程冻结绑定、Resolution→Mandate、Minutes/WorkPackage 组织关联、Overview 与完整性审计 | **已实现，待验收** |
 
 ## 三、逐阶段说明
 
