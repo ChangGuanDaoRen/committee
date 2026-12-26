@@ -51,7 +51,28 @@ Model 对账 `conflict`/`unavailable`、Tool Result 缺失或 Hash 不可验证�
 
 本机：`npm run test:non-docker` **1478 tests / 1472 pass / 0 fail / 6 skip**；Windows sandbox **12/12**；AppContainer Integration **4/4**；WorkPackage→Run→Review **2/2**；全部 Demo（poc10–poc12:8）**13/13 exit 0**；`audit:legacy` ok=true。
 
-CI 与最终 HEAD 见最终回填。
+## 六、Git 与 CI
+
+- 分支：`feat/poc-12-8-evidence-source-reconciliation`
+- 基线：`726de2220890425b0f1af0b84dc22d2b32f4bfb2`
+- 提交：
+  - `0915af0` feat(poc-12.8): evidence source reconciliation and deep session integrity
+  - `b367c36` test(poc-12.8): add MSR/SID/DAR fault injection tests
+  - `619200a` docs(poc-12.8): report, architecture, security, runbook, ADR-151..154, demo and CI
+- 代码完成 HEAD：`619200a`（后续仅文档回填提交，不改变代码）
+
+POC-12.2 非 Docker Workflow（`619200a`）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51901151430
+
+| Job | 结果 | 链接 |
+|---|---|---|
+| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51901151430/job/160464683909 |
+| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51901151430/job/160464684170 |
+| Docker scope notice | success（仅范围声明） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51901151430/job/160464684326 |
+
+POC-09 CI（Docker，`619200a`）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51901151600
+- Windows platform (DPAPI)：success
+- Linux unit + integration / Linux Docker (real containers)：failure（既有真实失败保留：DNS 未隔离、`/proc/1/root/etc/shadow` 可见、Root Filesystem UNKNOWN；未修绿、未跳过、未放宽断言）
+- DW9/DW10 错误映射未在本阶段修改，原测试保留原样。
 
 ## 七、未验证 / 仍受限能力
 
