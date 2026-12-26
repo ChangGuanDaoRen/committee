@@ -67,15 +67,20 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
     if (expected.workId && checkpoint.workId && checkpoint.workId !== expected.workId) reasons.push('WORK_ID_MISMATCH');
     if (expected.manifestId && checkpoint.contextManifestId && checkpoint.contextManifestId !== expected.manifestId) reasons.push('CONTEXT_MANIFEST_ID_MISMATCH');
 
-    // Snapshot / Action Hash 完整性
+    // Snapshot / Action Hash 完整性（POC-12.9：内容与 Hash 缺一不可，Hash 格式必须合法）
+    const isSha = (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
     if (checkpoint.conversationSnapshot !== null && checkpoint.conversationSnapshot !== undefined) {
       const actual = sha256(JSON.stringify(checkpoint.conversationSnapshot));
       if (!checkpoint.snapshotHash) reasons.push('SNAPSHOT_HASH_MISSING');
+      else if (!isSha(checkpoint.snapshotHash)) reasons.push('SNAPSHOT_HASH_INVALID');
       else if (checkpoint.snapshotHash !== actual) reasons.push('SNAPSHOT_HASH_MISMATCH');
-      if (checkpoint.conversationHash !== actual) reasons.push('CONVERSATION_HASH_MISMATCH');
-    } else if (checkpoint.snapshotHash || checkpoint.conversationHash) {
+      if (!checkpoint.conversationHash) reasons.push('CONVERSATION_HASH_MISSING');
+      else if (!isSha(checkpoint.conversationHash)) reasons.push('CONVERSATION_HASH_INVALID');
+      else if (checkpoint.conversationHash !== actual) reasons.push('CONVERSATION_HASH_MISMATCH');
+    } else {
       // 无 Snapshot 但有 Hash：无法证明内容，拒绝恢复
       if (checkpoint.snapshotHash) reasons.push('SNAPSHOT_MISSING');
+      if (checkpoint.conversationHash) reasons.push('CONVERSATION_SNAPSHOT_MISSING');
     }
     if (conversationHash && checkpoint.conversationHash && checkpoint.conversationHash !== conversationHash) {
       reasons.push('CONVERSATION_HASH_MISMATCH');
@@ -105,6 +110,19 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
           if (checkpoint.engineBuildHash && snap.engineBuildHash && snap.engineBuildHash !== checkpoint.engineBuildHash) reasons.push('ACTION_SNAPSHOT_BUILD_MISMATCH');
           if (checkpoint.responseHash && snap.responseHash !== checkpoint.responseHash) reasons.push('ACTION_SNAPSHOT_RESPONSE_MISMATCH');
         }
+      }
+    }
+    // POC-12.9：即使没有 pendingAction，Checkpoint 引用的 Action Snapshot 也必须完整绑定。
+    if (!checkpoint.pendingAction && checkpoint.actionSnapshotId && typeof store.getActionSnapshotById === 'function') {
+      const snap = store.getActionSnapshotById(checkpoint.actionSnapshotId);
+      if (!snap) reasons.push('ACTION_SNAPSHOT_MISSING');
+      else {
+        if (snap.sessionId !== checkpoint.sessionId) reasons.push('ACTION_SNAPSHOT_SESSION_MISMATCH');
+        if ((snap.runId ?? null) !== (checkpoint.runId ?? null)) reasons.push('ACTION_SNAPSHOT_RUN_MISMATCH');
+        if (Number(snap.turn) !== Number(checkpoint.pendingActionTurn ?? checkpoint.turn)) reasons.push('ACTION_SNAPSHOT_TURN_MISMATCH');
+        if (checkpoint.actionHash && snap.actionHash !== checkpoint.actionHash) reasons.push('ACTION_SNAPSHOT_HASH_MISMATCH');
+        if (checkpoint.responseHash && snap.responseHash !== checkpoint.responseHash) reasons.push('ACTION_SNAPSHOT_RESPONSE_MISMATCH');
+        if (checkpoint.engineBuildHash && snap.engineBuildHash && snap.engineBuildHash !== checkpoint.engineBuildHash) reasons.push('ACTION_SNAPSHOT_BUILD_MISMATCH');
       }
     }
     if (manifestHash && checkpoint.contextManifestHash && checkpoint.contextManifestHash !== manifestHash) {

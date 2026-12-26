@@ -595,33 +595,56 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
     } else {
       problems.push('TOOL_JOURNAL_UNAVAILABLE');
     }
+    const corruptToolResults = toolInvocations.filter((x) => x.resultState === 'corrupt');
+    if (corruptToolResults.length > 0) {
+      toolEvidenceStatus = 'unavailable';
+      for (const c of corruptToolResults) problems.push(`TOOL_RESULT_CORRUPT:${c.runId}:${c.invocationId ?? 'unknown'}`);
+    }
     const toolEvidenceAvailable = toolEvidenceStatus === 'available' && !toolEvidenceTruncated;
 
-    // POC-12.8：Parent-Owned Model Evidence Collector 逐 Request ID 对账 Usage Ledger / Session Store / Events。
-    let modelEvidenceStatus = runLinks.length === 0 ? 'no_requests' : 'unavailable';
-    let modelReconciliation = null;
+    // POC-12.9：Parent-Owned Model Evidence Collector 三事实源逐 Request ID 对账；状态单调聚合。
+    const MODEL_STATUS_RANK = { no_requests: 0, available: 1, conflict: 2, unavailable: 3 };
+    let modelEvidenceStatus = runLinks.length === 0 ? 'no_requests' : 'no_requests';
+    const modelReconciliations = [];
     const modelRequests = [];
     if (modelEvidenceCollector) {
       for (const link of runLinks) {
         try {
           const collected = modelEvidenceCollector.collect({ runId: link.refId, sessionId: `session-${link.refId}` });
-          modelReconciliation = collected;
+          const summary = {
+            runId: link.refId,
+            status: collected.status,
+            conflicts: collected.conflicts,
+            ledgerStatus: collected.ledgerStatus,
+            sessionStatus: collected.sessionStatus,
+            eventsStatus: collected.eventsStatus,
+            unavailableSources: collected.unavailableSources ?? [],
+            settlementsAvailable: collected.settlementsAvailable === true,
+            ledgerVersion: collected.ledgerVersion ?? null,
+            ledgerRequestCount: collected.ledgerRequestCount,
+            modelTurnCount: collected.modelTurnCount,
+            eventRequestCount: collected.eventRequestCount ?? 0,
+          };
+          modelReconciliations.push(summary);
+          const mappedStatus = collected.status === 'consistent' ? 'available' : collected.status;
+          if ((MODEL_STATUS_RANK[mappedStatus] ?? 3) > (MODEL_STATUS_RANK[modelEvidenceStatus] ?? 0)) {
+            modelEvidenceStatus = mappedStatus;
+          }
           if (collected.status === 'unavailable') {
-            modelEvidenceStatus = 'unavailable';
-            problems.push(`MODEL_EVIDENCE_UNAVAILABLE:${link.refId}`);
-            break;
+            problems.push(`MODEL_EVIDENCE_UNAVAILABLE:${link.refId}:${(collected.unavailableSources ?? []).join('+') || 'unknown'}`);
+            continue;
           }
           if (collected.status === 'conflict') {
-            modelEvidenceStatus = 'conflict';
-            for (const c of collected.conflicts) problems.push(`MODEL_RECONCILE_CONFLICT:${link.refId}:${c.requestId}:${c.flag}`);
-          } else if (modelEvidenceStatus !== 'conflict') {
-            modelEvidenceStatus = collected.status === 'no_requests' ? 'no_requests' : 'available';
+            for (const c of collected.conflicts) problems.push(`MODEL_RECONCILE_CONFLICT:${link.refId}:${c.requestId ?? '-'}:${c.flag}`);
           }
           for (const rec of collected.records) {
             modelRequests.push({
               runId: link.refId, sessionId: rec.sessionId, requestId: rec.requestId, turn: rec.turn,
-              provider: rec.providerId, providerVerified: rec.providerVerified,
+              provider: rec.providerId, parentProviderId: rec.parentProviderId ?? null,
+              ledgerProviderId: rec.ledgerProviderId ?? null, providerVerified: rec.providerVerified,
               state: rec.turnState, ledgerState: rec.ledgerState, ledgerUnknown: rec.ledgerUnknown,
+              ledgerSettled: rec.ledgerSettled ?? null, ledgerDispatchStarted: rec.ledgerDispatchStarted ?? null,
+              ledgerUsage: rec.ledgerUsage ?? null, ledgerUsageSource: rec.ledgerUsageSource ?? null,
               providerResultState: rec.providerResultState,
               responseRef: rec.responseRef, responseHash: rec.responseHash,
               actionSnapshotId: rec.actionSnapshotId, actionHash: rec.actionHash,
@@ -631,35 +654,17 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
           }
         } catch {
           modelEvidenceStatus = 'unavailable';
+          modelReconciliations.push({ runId: link.refId, status: 'unavailable', conflicts: [], unavailableSources: ['collector_exception'] });
           problems.push(`MODEL_EVIDENCE_UNAVAILABLE:${link.refId}`);
-          break;
         }
       }
-    } else if (typeof modelRequestLookup === 'function') {
+    } else if (runLinks.length > 0) {
+      // 没有 Collector 就不能证明 Model Evidence 一致 → fail-closed。
+      modelEvidenceStatus = 'unavailable';
+      problems.push('MODEL_EVIDENCE_UNAVAILABLE:COLLECTOR_NOT_CONFIGURED');
       for (const link of runLinks) {
-        try {
-          const turns = modelRequestLookup({ runId: link.refId });
-          if (!Array.isArray(turns)) throw new Error('MODEL_EVIDENCE_INVALID_RESULT');
-          modelEvidenceStatus = 'available';
-          for (const turn of turns) {
-            modelRequests.push({
-              runId: link.refId, sessionId: turn.sessionId ?? null, requestId: turn.requestId, turn: turn.turn,
-              provider: turn.providerId ?? turn.provider ?? null, providerVerified: false,
-              state: turn.state, providerResultState: turn.providerResultState ?? null,
-              responseRef: turn.responseRef ?? null, responseHash: turn.responseHash ?? null,
-              actionSnapshotId: turn.actionSnapshotId ?? null, actionHash: turn.actionHash ?? null,
-              engineBuildHash: turn.engineBuildHash ?? null, usage: turn.usage ?? null,
-              flags: [], consistent: true,
-            });
-          }
-        } catch {
-          modelEvidenceStatus = 'unavailable';
-          problems.push(`MODEL_EVIDENCE_UNAVAILABLE:${link.refId}`);
-          break;
-        }
+        modelReconciliations.push({ runId: link.refId, status: 'unavailable', conflicts: [], unavailableSources: ['collector_not_configured'] });
       }
-    } else {
-      problems.push('MODEL_EVIDENCE_UNAVAILABLE');
     }
     const modelEvidenceAvailable = ['available', 'no_requests'].includes(modelEvidenceStatus)
       && !problems.some((p) => p.startsWith('MODEL_RECONCILE_CONFLICT'));
@@ -670,7 +675,7 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       finalizedAt: iso(),
       manifest: manifest ? { ...manifest, valid: manifestValid } : null,
       sources, artifacts, runs, toolInvocations, toolEvidenceStatus, toolEvidenceAvailable, toolEvidenceTruncated,
-      modelEvidenceStatus, modelEvidenceAvailable, modelReconciliation, modelRequests,
+      modelEvidenceStatus, modelEvidenceAvailable, modelReconciliations, modelRequests,
       criteria: {
         definitionHash: criteriaDefinitionHash(work),
         evaluationHash: criteriaDefinitionHash({ ...work, acceptanceCriteria: criteriaEvaluation }),
@@ -699,17 +704,26 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       toolEvidenceTruncated: snapshot.toolEvidenceTruncated,
       modelEvidenceStatus: snapshot.modelEvidenceStatus,
       modelEvidenceAvailable: snapshot.modelEvidenceAvailable,
-      modelReconciliation: snapshot.modelReconciliation ? { status: snapshot.modelReconciliation.status, conflicts: snapshot.modelReconciliation.conflicts, ledgerStatus: snapshot.modelReconciliation.ledgerStatus, sessionStatus: snapshot.modelReconciliation.sessionStatus } : null,
+      modelReconciliations: snapshot.modelReconciliations.map((x) => ({
+        runId: x.runId, status: x.status, conflicts: x.conflicts,
+        ledgerStatus: x.ledgerStatus, sessionStatus: x.sessionStatus, eventsStatus: x.eventsStatus,
+        unavailableSources: x.unavailableSources ?? [], settlementsAvailable: x.settlementsAvailable === true,
+        ledgerVersion: x.ledgerVersion ?? null,
+        ledgerRequestCount: x.ledgerRequestCount, modelTurnCount: x.modelTurnCount, eventRequestCount: x.eventRequestCount,
+      })).sort((a, b) => String(a.runId).localeCompare(String(b.runId))),
       modelRequests: snapshot.modelRequests.map((x) => ({
         runId: x.runId, sessionId: x.sessionId, requestId: x.requestId, turn: x.turn,
         state: x.state, ledgerState: x.ledgerState, ledgerUnknown: x.ledgerUnknown,
-        provider: x.provider, providerVerified: x.providerVerified,
+        ledgerSettled: x.ledgerSettled, ledgerDispatchStarted: x.ledgerDispatchStarted,
+        ledgerUsage: x.ledgerUsage ?? null, ledgerUsageSource: x.ledgerUsageSource ?? null,
+        provider: x.provider, parentProviderId: x.parentProviderId ?? null,
+        ledgerProviderId: x.ledgerProviderId ?? null, providerVerified: x.providerVerified,
         providerResultState: x.providerResultState,
         responseRef: x.responseRef, responseHash: x.responseHash,
         actionSnapshotId: x.actionSnapshotId, actionHash: x.actionHash,
         engineBuildHash: x.engineBuildHash, usage: x.usage ?? null,
         dispatchedInEvents: x.dispatchedInEvents, flags: x.flags, consistent: x.consistent,
-      })).sort((a, b) => String(a.requestId).localeCompare(String(b.requestId))),
+      })).sort((a, b) => `${a.runId}:${a.requestId}`.localeCompare(`${b.runId}:${b.requestId}`)),
       criteria: { definitionHash: snapshot.criteria.definitionHash, evaluation: snapshot.criteria.evaluation.filter((c) => c.verificationKind !== 'manual_review') },
       problems: [...snapshot.problems].sort(),
     };

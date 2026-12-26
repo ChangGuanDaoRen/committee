@@ -54,6 +54,7 @@ export function createModelBroker({
   now = () => Date.now(),
   loadLedger = null,
   saveLedger = null,
+  onRequestProvider = null,
 } = {}) {
   if (!registry || typeof registry.resolve !== 'function') {
     throw new ModelError('Model Broker 需要 Provider Registry', { code: MODEL_ERROR.REQUEST_INVALID });
@@ -177,16 +178,17 @@ export function createModelBroker({
       return { ok: false, errorCode: error.code ?? 'LEDGER_PERSIST_FAILED', message: error.message, budget: ledger.status() };
     }
     try {
-      ledger.markDispatchStarted(requestId);
+      ledger.markDispatchStarted(requestId, { providerId: request.providerId });
       persist(runId, ledger);
+      if (typeof onRequestProvider === 'function') onRequestProvider({ runId, requestId, providerId: request.providerId });
     } catch (error) {
-      try { ledger.fail(requestId, { unknown: false, reason: 'dispatch_persist_failed' }); } catch { /* ignore */ }
+      try { ledger.fail(requestId, { unknown: false, reason: 'dispatch_persist_failed', providerId: request.providerId }); } catch { /* ignore */ }
       return { ok: false, errorCode: error.code ?? 'LEDGER_PERSIST_FAILED', message: error.message, budget: ledger.status() };
     }
 
     let providerRecord;
     try { providerRecord = registry.resolve(request.providerId); } catch (error) {
-      ledger.fail(requestId, { unknown: false, reason: 'provider_resolve_failed' });
+      ledger.fail(requestId, { unknown: false, reason: 'provider_resolve_failed', providerId: request.providerId });
       persist(runId, ledger);
       return { ok: false, errorCode: error.code ?? MODEL_ERROR.PROVIDER_NOT_FOUND, message: error.message,
         budget: ledger.status() };
@@ -224,7 +226,7 @@ export function createModelBroker({
       const aborted = controller.signal.aborted;
       const unknown = aborted || error?.code === MODEL_ERROR.TIMEOUT
         || error?.code === MODEL_ERROR.PROVIDER_ERROR || error?.code === MODEL_ERROR.OUTCOME_UNKNOWN;
-      ledger.fail(requestId, { unknown, reason: aborted ? 'aborted' : String(error?.code ?? 'provider_error') });
+      ledger.fail(requestId, { unknown, reason: aborted ? 'aborted' : String(error?.code ?? 'provider_error'), providerId: request.providerId });
       persist(runId, ledger);
       return {
         ok: false,
@@ -241,7 +243,7 @@ export function createModelBroker({
     const text = String(response?.text ?? '');
     const outputBytes = Buffer.byteLength(text, 'utf8');
     if (outputBytes > (ledger.status().maxOutputBytes ?? Infinity)) {
-      ledger.fail(requestId, { unknown: true, reason: 'response_too_large' });
+      ledger.fail(requestId, { unknown: true, reason: 'response_too_large', providerId: request.providerId });
       persist(runId, ledger);
       return { ok: false, errorCode: MODEL_ERROR.RESPONSE_TOO_LARGE, message: '模型输出超过上限',
         outcomeUnknown: true, budget: ledger.status() };
@@ -249,7 +251,10 @@ export function createModelBroker({
     const reported = validateProviderUsage(response?.usage);
     const fallback = { inputTokens, outputTokens: estimateTokensConservative(text) };
     const usage = reported ?? { ...fallback, totalTokens: fallback.inputTokens + fallback.outputTokens };
-    ledger.settle(requestId, usage);
+    ledger.settle(requestId, usage, {
+      providerId: request.providerId,
+      usageSource: reported ? 'provider_reported' : 'estimated',
+    });
     try { persist(runId, ledger); } catch (error) {
       return { ok: false, errorCode: 'LEDGER_SETTLE_FAILED', message: error.message,
         outcomeUnknown: true, response: null, budget: ledger.status() };

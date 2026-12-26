@@ -25,8 +25,12 @@ export function createFileLedgerStore({ dir }) {
       try { snapshot = JSON.parse(text); } catch (error) {
         throw new LedgerStoreError('LEDGER_CORRUPT', `Ledger 文件损坏：${error?.message ?? error}`, error);
       }
-      if (!snapshot || snapshot.version !== 1 || !Array.isArray(snapshot.reservations) || !Array.isArray(snapshot.attempts)) {
+      if (!snapshot || (snapshot.version !== 1 && snapshot.version !== 2)
+        || !Array.isArray(snapshot.reservations) || !Array.isArray(snapshot.attempts)) {
         throw new LedgerStoreError('LEDGER_CORRUPT', 'Ledger 结构非法');
+      }
+      if (snapshot.version === 2 && snapshot.settlements !== undefined && !Array.isArray(snapshot.settlements)) {
+        throw new LedgerStoreError('LEDGER_CORRUPT', 'Ledger 结算证据结构非法');
       }
       return { status: 'ok', snapshot };
     },

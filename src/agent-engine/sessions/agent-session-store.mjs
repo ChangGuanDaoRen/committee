@@ -548,8 +548,7 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     };
   }
 
-  /** 范围内只读完整性检查；不泄露范围外数据，不修复/删除任何事实。 */
-  /** 深度关系、内容 Hash 与引用一致性校验（只读）。 */
+  /** 深度关系、内容 Hash 与引用一致性校验（只读；畸形 JSON 返回稳定问题，不抛出）。 */
   function checkDetailedRelationships(scope = null) {
     const scoped = scope && typeof scope === 'object'
       && (scope.principalId !== undefined || scope.committeeId !== undefined || Array.isArray(scope.sessionIds));
@@ -566,6 +565,7 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const sessions = db.prepare(`SELECT * FROM agent_session ${clause}`).all(...params);
     const ids = sessions.map((r) => r.session_id);
+    const sessionById = new Map(sessions.map((s) => [s.session_id, s]));
     const inIds = ids.length ? `(${ids.map(() => '?').join(',')})` : '(NULL)';
     const checkpoints = db.prepare(`SELECT * FROM agent_checkpoint WHERE session_id IN ${inIds}`).all(...ids);
     const cpById = new Map(checkpoints.map((c) => [c.checkpoint_id, c]));
@@ -573,59 +573,140 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     const actById = new Map(actions.map((a) => [a.snapshot_id, a]));
     const turns = db.prepare(`SELECT * FROM agent_model_turn WHERE session_id IN ${inIds}`).all(...ids);
     const events = db.prepare(`SELECT session_id, sequence FROM agent_event WHERE session_id IN ${inIds} ORDER BY session_id, sequence`).all(...ids);
+    const push = (type, sid) => problems.push({ type, sessionIds: [sid] });
+    const isSha256 = (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+    const safeJsonParse = (text) => {
+      try { return { ok: true, value: JSON.parse(text) }; }
+      catch { return { ok: false, value: null }; }
+    };
 
-    // A/B/C：Session ↔ Checkpoint，实际 Conversation Snapshot JSON 重算 Hash，Checkpoint ↔ Action Snapshot 全字段
+    // A：Session ↔ Checkpoint 引用归属（latest checkpoint 不可跨 Session/Principal/Committee/Run）
     for (const s of sessions) {
-      if (s.last_checkpoint_id && !cpById.has(s.last_checkpoint_id)) {
-        problems.push({ type: 'MISSING_CHECKPOINT', sessionIds: [s.session_id] });
-      }
+      if (!s.last_checkpoint_id) continue;
       const cp = cpById.get(s.last_checkpoint_id);
-      if (cp) {
-        if (cp.session_id !== s.session_id) problems.push({ type: 'CHECKPOINT_CROSS_SESSION', sessionIds: [s.session_id] });
-        if (cp.agent_principal_id && cp.agent_principal_id !== s.agent_principal_id) problems.push({ type: 'CHECKPOINT_PRINCIPAL_MISMATCH', sessionIds: [s.session_id] });
-        if (cp.committee_id && cp.committee_id !== s.committee_id) problems.push({ type: 'CHECKPOINT_COMMITTEE_MISMATCH', sessionIds: [s.session_id] });
-        if (s.current_run_id && cp.run_id && cp.run_id !== s.current_run_id) problems.push({ type: 'CHECKPOINT_RUN_MISMATCH', sessionIds: [s.session_id] });
-        if (cp.conversation_snapshot_json) {
-          let parsed;
-          try { parsed = JSON.parse(cp.conversation_snapshot_json); }
-          catch { problems.push({ type: 'CONVERSATION_SNAPSHOT_INVALID_JSON', sessionIds: [s.session_id] }); }
-          if (parsed !== undefined) {
-            if (!Array.isArray(parsed)) problems.push({ type: 'CONVERSATION_SNAPSHOT_INVALID_STRUCTURE', sessionIds: [s.session_id] });
-            const actual = sha256(JSON.stringify(parsed));
-            if (cp.conversation_hash && cp.conversation_hash !== actual) problems.push({ type: 'CONVERSATION_HASH_MISMATCH', sessionIds: [s.session_id] });
-            if (cp.snapshot_hash && cp.snapshot_hash !== actual) problems.push({ type: 'SNAPSHOT_HASH_MISMATCH', sessionIds: [s.session_id] });
-          }
+      if (!cp) { push('MISSING_CHECKPOINT', s.session_id); continue; }
+      if (cp.session_id !== s.session_id) push('CHECKPOINT_CROSS_SESSION', s.session_id);
+      if (cp.agent_principal_id && cp.agent_principal_id !== s.agent_principal_id) push('CHECKPOINT_PRINCIPAL_MISMATCH', s.session_id);
+      if (cp.committee_id && cp.committee_id !== s.committee_id) push('CHECKPOINT_COMMITTEE_MISMATCH', s.session_id);
+      if (s.current_run_id && cp.run_id && cp.run_id !== s.current_run_id) push('CHECKPOINT_RUN_MISMATCH', s.session_id);
+    }
+
+    // B/C：每个 Checkpoint 的内容 Hash、引用字段与 Action Snapshot 全字段绑定
+    for (const cp of checkpoints) {
+      const sid = cp.session_id;
+      const s = sessionById.get(sid);
+      if (s) {
+        if (cp.agent_principal_id && cp.agent_principal_id !== s.agent_principal_id) push('CHECKPOINT_PRINCIPAL_MISMATCH', sid);
+        if (cp.committee_id && cp.committee_id !== s.committee_id) push('CHECKPOINT_COMMITTEE_MISMATCH', sid);
+        if (s.current_run_id && cp.run_id && cp.run_id !== s.current_run_id) push('CHECKPOINT_RUN_MISMATCH', sid);
+      }
+      if (!cp.engine_build_hash) push('CHECKPOINT_ENGINE_BUILD_MISSING', sid);
+
+      const hasContent = typeof cp.conversation_snapshot_json === 'string' && cp.conversation_snapshot_json !== '';
+      const hasConvHash = typeof cp.conversation_hash === 'string' && cp.conversation_hash !== '';
+      const hasSnapHash = typeof cp.snapshot_hash === 'string' && cp.snapshot_hash !== '';
+      let actual = null;
+      if (hasContent) {
+        const parsed = safeJsonParse(cp.conversation_snapshot_json);
+        if (!parsed.ok) push('CONVERSATION_SNAPSHOT_INVALID_JSON', sid);
+        else {
+          if (!Array.isArray(parsed.value)) push('CONVERSATION_SNAPSHOT_INVALID_STRUCTURE', sid);
+          actual = sha256(JSON.stringify(parsed.value));
         }
-        if (cp.action_snapshot_id) {
-          const act = actById.get(cp.action_snapshot_id);
-          if (!act) problems.push({ type: 'MISSING_ACTION_SNAPSHOT', sessionIds: [s.session_id] });
+      }
+      if (hasConvHash && !isSha256(cp.conversation_hash)) push('CONVERSATION_HASH_INVALID', sid);
+      if (hasSnapHash && !isSha256(cp.snapshot_hash)) push('SNAPSHOT_HASH_INVALID', sid);
+      if (hasContent) {
+        if (!hasConvHash) push('CONVERSATION_HASH_MISSING', sid);
+        else if (isSha256(cp.conversation_hash) && actual && cp.conversation_hash !== actual) push('CONVERSATION_HASH_MISMATCH', sid);
+        if (!hasSnapHash) push('SNAPSHOT_HASH_MISSING', sid);
+        else if (isSha256(cp.snapshot_hash) && actual && cp.snapshot_hash !== actual) push('SNAPSHOT_HASH_MISMATCH', sid);
+      } else {
+        if (hasConvHash) push('CONVERSATION_SNAPSHOT_MISSING', sid);
+        if (hasSnapHash) push('SNAPSHOT_MISSING', sid);
+        if (!hasConvHash && !hasSnapHash && (cp.action_snapshot_id || cp.pending_action_json) && Number(cp.schema_version) >= 3) {
+          push('CHECKPOINT_SNAPSHOT_MISSING', sid);
+        }
+      }
+
+      let pendingAction = null;
+      if (cp.pending_action_json) {
+        const parsed = safeJsonParse(cp.pending_action_json);
+        if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object') push('PENDING_ACTION_INVALID_JSON', sid);
+        else {
+          pendingAction = parsed.value;
+          if (cp.pending_action_turn !== null && cp.pending_action_turn !== undefined
+            && pendingAction.turn !== null && pendingAction.turn !== undefined
+            && Number(pendingAction.turn) !== Number(cp.pending_action_turn)) push('PENDING_ACTION_TURN_MISMATCH', sid);
+          const storedPendingHash = cp.pending_action_hash;
+          if (!storedPendingHash) push('PENDING_ACTION_HASH_MISSING', sid);
+          else if (!isSha256(storedPendingHash)) push('PENDING_ACTION_HASH_INVALID', sid);
           else {
-            if (act.session_id !== cp.session_id || act.run_id !== cp.run_id) problems.push({ type: 'ACTION_SNAPSHOT_REFERENCE_MISMATCH', sessionIds: [s.session_id] });
-            if (cp.action_hash && act.action_hash !== cp.action_hash) problems.push({ type: 'ACTION_SNAPSHOT_HASH_MISMATCH', sessionIds: [s.session_id] });
-            if (cp.response_hash && act.response_hash !== cp.response_hash) problems.push({ type: 'ACTION_SNAPSHOT_RESPONSE_MISMATCH', sessionIds: [s.session_id] });
-            if (cp.pending_action_turn && Number(act.turn) !== Number(cp.pending_action_turn)) problems.push({ type: 'ACTION_SNAPSHOT_TURN_MISMATCH', sessionIds: [s.session_id] });
-            if (cp.engine_build_hash && act.engine_build_hash && act.engine_build_hash !== cp.engine_build_hash) problems.push({ type: 'ACTION_SNAPSHOT_BUILD_MISMATCH', sessionIds: [s.session_id] });
-            const recomputedActionHash = sha256(canonicalJson(JSON.parse(act.action_json)));
-            if (act.action_hash !== recomputedActionHash) problems.push({ type: 'ACTION_SNAPSHOT_CONTENT_MISMATCH', sessionIds: [s.session_id] });
+            let recomputedPending = null;
+            try { recomputedPending = sha256(canonicalJson(pendingAction)); } catch { recomputedPending = null; }
+            if (!recomputedPending) push('PENDING_ACTION_INVALID_JSON', sid);
+            else if (storedPendingHash !== recomputedPending) push('PENDING_ACTION_HASH_MISMATCH', sid);
+          }
+        }
+      }
+      if ((cp.pending_action_json || cp.action_snapshot_id)) {
+        if (!cp.action_hash) push('ACTION_HASH_MISSING', sid);
+        else if (!isSha256(cp.action_hash)) push('ACTION_HASH_INVALID', sid);
+        if (!cp.response_hash) push('RESPONSE_HASH_MISSING', sid);
+        else if (!isSha256(cp.response_hash)) push('RESPONSE_HASH_INVALID', sid);
+      }
+      if (pendingAction && !cp.action_snapshot_id) push('CHECKPOINT_ACTION_SNAPSHOT_MISSING', sid);
+      if (cp.action_snapshot_id) {
+        const act = actById.get(cp.action_snapshot_id);
+        if (!act) push('MISSING_ACTION_SNAPSHOT', sid);
+        else {
+          if (act.session_id !== cp.session_id || act.run_id !== cp.run_id) push('ACTION_SNAPSHOT_REFERENCE_MISMATCH', sid);
+          if (pendingAction?.requestId && act.request_id !== pendingAction.requestId) push('ACTION_SNAPSHOT_REQUEST_MISMATCH', sid);
+          if (cp.action_hash && act.action_hash !== cp.action_hash) push('ACTION_SNAPSHOT_HASH_MISMATCH', sid);
+          if (cp.response_hash && act.response_hash !== cp.response_hash) push('ACTION_SNAPSHOT_RESPONSE_MISMATCH', sid);
+          if (pendingAction?.turn !== undefined && pendingAction?.turn !== null && Number(act.turn) !== Number(pendingAction.turn)) push('ACTION_SNAPSHOT_TURN_MISMATCH', sid);
+          if (cp.pending_action_turn !== null && cp.pending_action_turn !== undefined && Number(act.turn) !== Number(cp.pending_action_turn)) push('ACTION_SNAPSHOT_TURN_MISMATCH', sid);
+          if (cp.engine_build_hash && act.engine_build_hash && act.engine_build_hash !== cp.engine_build_hash) push('ACTION_SNAPSHOT_BUILD_MISMATCH', sid);
+          const actionParsed = safeJsonParse(act.action_json);
+          if (!actionParsed.ok || !actionParsed.value || typeof actionParsed.value !== 'object') {
+            push('ACTION_SNAPSHOT_INVALID_JSON', sid);
+          } else {
+            let recomputed = null;
+            try { recomputed = sha256(canonicalJson(actionParsed.value)); } catch { recomputed = null; }
+            if (!recomputed) push('ACTION_SNAPSHOT_INVALID_JSON', sid);
+            else if (act.action_hash !== recomputed) push('ACTION_SNAPSHOT_CONTENT_MISMATCH', sid);
+            if (act.action_type && actionParsed.value.type && act.action_type !== actionParsed.value.type) push('ACTION_SNAPSHOT_TYPE_MISMATCH', sid);
+            if (pendingAction?.actionHash && actionParsed.value && pendingAction.actionHash !== recomputed) push('ACTION_SNAPSHOT_CONTENT_MISMATCH', sid);
           }
         }
       }
     }
-    // D：Model Turn ↔ Action Snapshot
-    const persistedStates = new Set(['action_persisted', 'action_applied', 'settled', 'outcome_unknown', 'failed']);
+
+    // D：Model Turn ↔ Action Snapshot（必需引用不能通过 null/空字符串绕过）
+    const requiredSnapshotStates = new Set(['action_persisted', 'action_applied']);
     for (const t of turns) {
-      if (persistedStates.has(t.state) && t.action_snapshot_id) {
-        const act = actById.get(t.action_snapshot_id);
-        if (!act) problems.push({ type: 'MISSING_TURN_ACTION_SNAPSHOT', sessionIds: [t.session_id] });
-        else if (act.session_id !== t.session_id || act.run_id !== t.run_id
-          || Number(act.turn) !== Number(t.turn) || act.request_id !== t.request_id
-          || (t.action_hash && act.action_hash !== t.action_hash)
-          || (t.response_hash && act.response_hash !== t.response_hash)
-          || (t.engine_build_hash && act.engine_build_hash && act.engine_build_hash !== t.engine_build_hash)) {
-          problems.push({ type: 'TURN_ACTION_SNAPSHOT_MISMATCH', sessionIds: [t.session_id] });
-        }
+      const sid = t.session_id;
+      const hasSnapshotRef = typeof t.action_snapshot_id === 'string' && t.action_snapshot_id !== '';
+      if (requiredSnapshotStates.has(t.state) && !hasSnapshotRef) {
+        push('TURN_REQUIRED_ACTION_SNAPSHOT_MISSING', sid);
+        continue;
+      }
+      if (!hasSnapshotRef) continue;
+      const act = actById.get(t.action_snapshot_id);
+      if (!act) { push('MISSING_TURN_ACTION_SNAPSHOT', sid); continue; }
+      if (act.session_id !== t.session_id || (act.run_id ?? null) !== (t.run_id ?? null)
+        || Number(act.turn) !== Number(t.turn) || act.request_id !== t.request_id
+        || (t.action_hash && act.action_hash !== t.action_hash)
+        || (t.response_hash && act.response_hash !== t.response_hash)
+        || (t.engine_build_hash && act.engine_build_hash && act.engine_build_hash !== t.engine_build_hash)) {
+        push('TURN_ACTION_SNAPSHOT_MISMATCH', sid);
+      }
+      if (requiredSnapshotStates.has(t.state)) {
+        if (!t.action_hash) push('TURN_ACTION_HASH_MISSING', sid);
+        if (!t.response_hash) push('TURN_RESPONSE_HASH_MISSING', sid);
       }
     }
+
     // E：Event Sequence 连续性
     const bySession = new Map();
     for (const e of events) {
@@ -633,13 +714,12 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
       bySession.get(e.session_id).push(e.sequence);
     }
     for (const [sid, seqs] of bySession) {
+      let broken = false;
       for (let i = 1; i < seqs.length; i += 1) {
-        if (Number(seqs[i]) !== Number(seqs[i - 1]) + 1) {
-          problems.push({ type: 'EVENT_SEQUENCE_GAP_OR_DUPLICATE', sessionIds: [sid] });
-          break;
-        }
+        if (Number(seqs[i]) !== Number(seqs[i - 1]) + 1) { broken = true; break; }
       }
-      if (seqs.length && Number(seqs[0]) !== 1) problems.push({ type: 'EVENT_SEQUENCE_GAP_OR_DUPLICATE', sessionIds: [sid] });
+      if (seqs.length && Number(seqs[0]) !== 1) broken = true;
+      if (broken) push('EVENT_SEQUENCE_GAP_OR_DUPLICATE', sid);
     }
     return problems;
   }
@@ -709,7 +789,11 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     if (badAction.length > 0) problems.push({ type: 'MISSING_ACTION_SNAPSHOT', count: badAction.length });
     const badTurnAction = turns.filter((t) => t.action_snapshot_id && !actIds.has(t.action_snapshot_id));
     if (badTurnAction.length > 0) problems.push({ type: 'MISSING_TURN_ACTION_SNAPSHOT', count: badTurnAction.length });
-    problems.push(...checkDetailedRelationships(scope));
+    try {
+      problems.push(...checkDetailedRelationships(scope));
+    } catch {
+      problems.push({ type: 'INTEGRITY_RELATION_CHECK_FAILED' });
+    }
     return {
       scope: scoped ? 'scoped' : 'global', ok: problems.length === 0, status: 'ok', unavailable: false, problems,
       schemaVersion: AGENT_SESSION_SCHEMA_VERSION,

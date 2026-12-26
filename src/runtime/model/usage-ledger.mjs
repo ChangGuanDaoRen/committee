@@ -72,7 +72,11 @@ export function createUsageLedger({
     reservations: new Map(),
     settled: new Set(),
     dispatchStarted: new Set(),
-    version: 1,
+    // POC-12.9：按 Request ID 归属的结算证据（v2）；v1 历史快照无此证据 → settlementsAvailable=false。
+    settlements: new Map(),
+    requestProviders: new Map(),
+    settlementsAvailable: true,
+    version: 2,
   };
   if (snapshot) restore(snapshot);
 
@@ -130,17 +134,21 @@ export function createUsageLedger({
   }
 
   /** 标记已真实派发 Provider 之前的状态；必须先持久化。 */
-  function markDispatchStarted(requestId) {
+  function markDispatchStarted(requestId, { providerId = null } = {}) {
     const reservation = state.reservations.get(requestId);
     if (!reservation) throw new ModelError('没有对应的预算预留', { code: MODEL_ERROR.REQUEST_INVALID, details: { requestId } });
     state.dispatchStarted.add(requestId);
+    if (providerId !== null && providerId !== undefined) state.requestProviders.set(requestId, providerId);
     const attempt = state.attempts.find((a) => a.requestId === requestId && a.outcome === 'pending');
-    if (attempt) { attempt.phase = 'dispatch_started'; attempt.dispatchStartedAt = new Date(now()).toISOString(); }
+    if (attempt) {
+      attempt.phase = 'dispatch_started'; attempt.dispatchStartedAt = new Date(now()).toISOString();
+      if (providerId !== null && providerId !== undefined) attempt.providerId = providerId;
+    }
     return true;
   }
 
   /** 成功响应结算（幂等）。usage 必须已通过 validateProviderUsage。 */
-  function settle(requestId, usage) {
+  function settle(requestId, usage, { providerId = null, usageSource = 'estimated' } = {}) {
     if (state.settled.has(requestId)) return { replay: true };
     const reservation = state.reservations.get(requestId);
     if (!reservation) {
@@ -148,26 +156,54 @@ export function createUsageLedger({
     }
     state.reservations.delete(requestId);
     state.settled.add(requestId);
-    state.inputTokens += finiteNonNegativeInt(usage?.inputTokens, reservation.inputTokens);
-    state.outputTokens += finiteNonNegativeInt(usage?.outputTokens, reservation.maxOutputTokens);
-    state.totalTokens += finiteNonNegativeInt(usage?.totalTokens,
-      state.inputTokens + state.outputTokens);
+    const inputAdd = finiteNonNegativeInt(usage?.inputTokens, reservation.inputTokens);
+    const outputAdd = finiteNonNegativeInt(usage?.outputTokens, reservation.maxOutputTokens);
+    const totalAdd = finiteNonNegativeInt(usage?.totalTokens, inputAdd + outputAdd);
+    state.inputTokens += inputAdd;
+    state.outputTokens += outputAdd;
+    state.totalTokens += totalAdd;
+    if (providerId !== null && providerId !== undefined) state.requestProviders.set(requestId, providerId);
+    state.settlements.set(requestId, {
+      requestId, outcome: 'settled',
+      usage: { inputTokens: inputAdd, outputTokens: outputAdd, totalTokens: totalAdd },
+      usageSource: usageSource === 'provider_reported' ? 'provider_reported' : 'estimated',
+      providerId: providerId ?? state.requestProviders.get(requestId) ?? null,
+      at: new Date(now()).toISOString(),
+    });
     markAttempt(requestId, 'settled');
     return { replay: false };
   }
 
   /** 失败/取消结算：请求数已计入；token 预留释放；unknown 保守计入预留。 */
-  function fail(requestId, { unknown = false, reason = null } = {}) {
+  function fail(requestId, { unknown = false, reason = null, providerId = null } = {}) {
     if (state.settled.has(requestId)) return { replay: true };
     const reservation = state.reservations.get(requestId);
     if (!reservation) throw new ModelError('没有对应的预算预留', { code: MODEL_ERROR.REQUEST_INVALID, details: { requestId } });
     state.reservations.delete(requestId);
     state.settled.add(requestId);
+    if (providerId !== null && providerId !== undefined) state.requestProviders.set(requestId, providerId);
     if (unknown) {
       state.unknownRequests += 1;
       state.inputTokens += reservation.inputTokens;
       state.outputTokens += reservation.maxOutputTokens;
       state.totalTokens += reservation.inputTokens + reservation.maxOutputTokens;
+      state.settlements.set(requestId, {
+        requestId, outcome: 'unknown',
+        usage: {
+          inputTokens: reservation.inputTokens,
+          outputTokens: reservation.maxOutputTokens,
+          totalTokens: reservation.inputTokens + reservation.maxOutputTokens,
+        },
+        usageSource: 'reserved_unknown',
+        providerId: providerId ?? state.requestProviders.get(requestId) ?? null,
+        at: new Date(now()).toISOString(), reason: reason ?? null,
+      });
+    } else {
+      state.settlements.set(requestId, {
+        requestId, outcome: 'failed', usage: null, usageSource: null,
+        providerId: providerId ?? state.requestProviders.get(requestId) ?? null,
+        at: new Date(now()).toISOString(), reason: reason ?? null,
+      });
     }
     markAttempt(requestId, unknown ? 'unknown' : 'failed', reason);
     return { replay: false, unknown };
@@ -201,22 +237,26 @@ export function createUsageLedger({
       deadlineAt: new Date(state.deadlineAt).toISOString(),
       remainingMs: Math.max(0, deadlineRemaining()),
       attempts: state.attempts.slice(),
+      settlementsAvailable: state.settlementsAvailable,
       usageConfidence: 'estimated',
     });
   }
 
   function snapshotState() {
     return {
-      version: 1, budget: state.budget, startedAt: state.startedAt, deadlineAt: state.deadlineAt,
+      version: 2, budget: state.budget, startedAt: state.startedAt, deadlineAt: state.deadlineAt,
       requests: state.requests, inputTokens: state.inputTokens, outputTokens: state.outputTokens,
       totalTokens: state.totalTokens, unknownRequests: state.unknownRequests,
       attempts: state.attempts.slice(), reservations: [...state.reservations.values()],
       settled: [...state.settled], dispatchStarted: [...state.dispatchStarted],
+      settlements: [...state.settlements.values()].map((x) => ({ ...x, usage: x.usage ? { ...x.usage } : null })),
+      requestProviders: Object.fromEntries(state.requestProviders.entries()),
+      settlementsAvailable: state.settlementsAvailable,
     };
   }
 
   function restore(snap) {
-    if (!snap || snap.version !== 1) return false;
+    if (!snap || (snap.version !== 1 && snap.version !== 2)) return false;
     state.startedAt = snap.startedAt ?? state.startedAt;
     state.deadlineAt = snap.deadlineAt ?? state.deadlineAt;
     state.requests = finiteNonNegativeInt(snap.requests, 0);
@@ -228,8 +268,23 @@ export function createUsageLedger({
     state.reservations = new Map((snap.reservations ?? []).map((r) => [r.requestId, r]));
     state.settled = new Set(snap.settled ?? []);
     state.dispatchStarted = new Set(snap.dispatchStarted ?? []);
+    if (snap.version === 2) {
+      state.settlements = new Map((Array.isArray(snap.settlements) ? snap.settlements : []).map((x) => [x.requestId, x]));
+      state.requestProviders = new Map(Object.entries(snap.requestProviders ?? {}));
+      state.settlementsAvailable = snap.settlementsAvailable !== false;
+    } else {
+      // 历史 v1 快照没有请求级结算证据：保留预算/状态，不伪造明细。
+      state.settlements = new Map();
+      state.requestProviders = new Map();
+      state.settlementsAvailable = false;
+    }
     return true;
   }
 
-  return Object.freeze({ reserve, markDispatchStarted, settle, fail, status, snapshot: snapshotState, restore, deadlineRemaining, estimateTokensConservative });
+  function getSettlement(requestId) {
+    const s = state.settlements.get(requestId);
+    return s ? { ...s, usage: s.usage ? { ...s.usage } : null } : null;
+  }
+
+  return Object.freeze({ reserve, markDispatchStarted, settle, fail, status, snapshot: snapshotState, restore, getSettlement, deadlineRemaining, estimateTokensConservative });
 }

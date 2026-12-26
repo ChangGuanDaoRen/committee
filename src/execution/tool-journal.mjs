@@ -181,6 +181,20 @@ export function openToolJournal({ file, busyTimeoutMs = 5000 } = {}) {
 }
 
 function rowToInvocation(row) {
+  // POC-12.9：损坏的结果 JSON 不得让读取整体抛出或伪装为空结果；显式标记 corrupt。
+  let result = null; let resultCorrupt = false; let resultHash = null; let resultRef = null;
+  if (row.result_json !== null && row.result_json !== undefined && row.result_json !== '') {
+    try {
+      result = JSON.parse(row.result_json);
+      resultHash = hashOf(result);
+      resultRef = `tool-result:${row.invocation_id}:${resultHash.slice(0, 16)}`;
+    } catch {
+      resultCorrupt = true;
+    }
+  }
+  const resultState = row.status === 'succeeded'
+    ? (resultCorrupt ? 'corrupt' : (row.result_json !== null && row.result_json !== undefined && row.result_json !== '' ? 'available' : 'missing'))
+    : (row.status === 'outcome_unknown' ? 'unknown' : 'no_result');
   return {
     invocationId: row.invocation_id,
     principalId: row.principal_id,
@@ -200,12 +214,13 @@ function rowToInvocation(row) {
     status: row.status,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
-    // POC-12.8：真实持久化结果的可重复计算 Hash / 唯一引用；不暴露原始正文。
-    resultHash: row.result_json ? hashOf(JSON.parse(row.result_json)) : null,
-    resultRef: row.result_json ? `tool-result:${row.invocation_id}:${hashOf(JSON.parse(row.result_json)).slice(0, 16)}` : null,
-    result: row.result_json ? JSON.parse(row.result_json) : null,
-    resultAvailable: row.status === 'succeeded' ? Boolean(row.result_json) : false,
-    resultState: row.status === 'succeeded' ? (row.result_json ? 'available' : 'missing') : (row.status === 'outcome_unknown' ? 'unknown' : 'no_result'),
+    // POC-12.8/12.9：真实持久化结果的可重复计算 Hash / 唯一引用；不暴露原始正文。
+    resultHash,
+    resultRef,
+    result,
+    resultCorrupt,
+    resultAvailable: row.status === 'succeeded' && resultState === 'available',
+    resultState,
     errorCode: row.error_code,
     createdAt: row.created_at,
     updatedAt: row.updated_at,

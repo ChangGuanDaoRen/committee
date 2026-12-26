@@ -260,9 +260,6 @@ export function openCommittee({
   const engineBundle = (() => { try { return computeEngineBundle(); } catch { return null; } })();
   const engineBuildHash = engineBundle?.bundleHash ?? null;
 
-  // POC-12.8：Provider 身份只由 Parent 从 Model Provider Registry 首先注册的 Provider 选取；
-  // Worker/响应正文不可自报 Provider 身份。
-  const parentProviderId = String(modelProvidersOption?.[0]?.providerId ?? '') || null;
   // POC-12.5：Checkpoint Manager 必须绑定真实 Engine Build Hash；缺失时拒绝恢复。
   const agentCheckpointManager = createCheckpointManager({ store: agentSessionStore, engineBuildHash, now });
   const agentEngineRegistry = createEngineRegistry();
@@ -318,13 +315,14 @@ export function openCommittee({
         actionSnapshotId = savedAction.snapshotId;
         actionHash = savedAction.actionHash;
         responseHash = savedAction.responseHash;
+        const snapProviderId = providerForRequest(runId, snap.requestId);
         const priorTurn = agentSessionStore.getModelTurn(snap.requestId);
         if (priorTurn && priorTurn.state === 'dispatch_started') {
           agentSessionStore.upsertModelTurn({
             requestId: snap.requestId, sessionId, runId, turn: snap.turn, state: 'response_received',
             providerResultState: 'response_received', responseHash: savedAction.responseHash,
             usage: snap.usage ?? null, engineBuildHash: savedAction.engineBuildHash ?? checkpoint.engineBuildHash ?? engineBuildHash,
-            providerId: parentProviderId,
+            providerId: snapProviderId,
           });
         }
         agentSessionStore.upsertModelTurn({
@@ -333,7 +331,7 @@ export function openCommittee({
           responseHash: savedAction.responseHash, actionSnapshotId: savedAction.snapshotId,
           actionHash: savedAction.actionHash, usage: snap.usage ?? null,
           engineBuildHash: savedAction.engineBuildHash ?? checkpoint.engineBuildHash ?? engineBuildHash,
-          providerId: parentProviderId,
+          providerId: snapProviderId,
         });
       }
       if (!actionSnapshotId && checkpoint.actionSnapshot?.snapshotId && checkpoint.actionSnapshotId) {
@@ -380,20 +378,20 @@ export function openCommittee({
       // POC-12.5/12.6：Model Turn 状态机（只记录已发生的真实事实；持久化失败不得静默）
       const p = event.payload ?? {};
       if (event.eventType === 'AgentModelRequestDispatched' && p.requestId) {
-        agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'dispatch_started', engineBuildHash, providerId: parentProviderId });
+        agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'dispatch_started', engineBuildHash, providerId: providerForRequest(runId, p.requestId) });
       } else if (event.eventType === 'AgentModelResponseReceived' && p.requestId) {
-        agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'response_received', providerResultState: 'response_received', responseHash: p.responseHash ?? null, usage: p.usage ?? null, engineBuildHash, providerId: parentProviderId });
+        agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'response_received', providerResultState: 'response_received', responseHash: p.responseHash ?? null, usage: p.usage ?? null, engineBuildHash, providerId: providerForRequest(runId, p.requestId) });
       } else if (event.eventType === 'AgentToolResultReceived' && p.ok === true) {
         const latest = agentSessionStore.listModelTurns(sessionId).at(-1);
-        if (latest) agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'action_applied', engineBuildHash, providerId: parentProviderId });
+        if (latest) agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'action_applied', engineBuildHash, providerId: providerForRequest(runId, latest.requestId) });
       } else if (terminalMap[event.eventType]) {
         const latest = agentSessionStore.listModelTurns(sessionId).at(-1);
         if (latest && event.eventType === 'AgentRunCompleted') {
-          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'settled', settledAt: new Date(now()).toISOString(), engineBuildHash, providerId: parentProviderId });
+          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'settled', settledAt: new Date(now()).toISOString(), engineBuildHash, providerId: providerForRequest(runId, latest.requestId) });
         } else if (latest && event.eventType === 'AgentRunOutcomeUnknown') {
-          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'outcome_unknown', engineBuildHash, providerId: parentProviderId });
+          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'outcome_unknown', engineBuildHash, providerId: providerForRequest(runId, latest.requestId) });
         } else if (latest && event.eventType === 'AgentRunFailed') {
-          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'failed', engineBuildHash, providerId: parentProviderId });
+          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'failed', engineBuildHash, providerId: providerForRequest(runId, latest.requestId) });
         }
       }
     }
@@ -421,6 +419,15 @@ export function openCommittee({
 
   // ---- POC-12：Controlled Worker / Model Broker（仅 test_only） ----
   const parentLedgerStore = createFileLedgerStore({ dir: path.join(path.dirname(file), 'model-usage') });
+  // POC-12.9：Parent 在 Broker 校验/派发后按 Request ID 绑定实际 Provider；不使用配置列表首项推断。
+  const modelRequestProviders = new Map();
+  const providerForRequest = (runId, requestId) => {
+    if (!runId || !requestId) return null;
+    return modelRequestProviders.get(`${runId}::${requestId}`) ?? null;
+  };
+  const onRequestProvider = ({ runId, requestId, providerId }) => {
+    if (runId && requestId && providerId) modelRequestProviders.set(`${runId}::${requestId}`, providerId);
+  };
 
 
   const modelRegistry = createModelProviderRegistry({ mode });
@@ -495,6 +502,7 @@ export function openCommittee({
       allowedProviderIds: [providerId],
       defaultBudget: windowsSandboxOption.budget ?? {},
       now,
+      onRequestProvider,
     });
     const proxyHandler = runtime.createToolProxyHandler({
       gateway,
@@ -539,6 +547,7 @@ export function openCommittee({
       loadLedger: (runId) => ledgerStore.load(runId),
       saveLedger: (runId, snapshot) => ledgerStore.save(runId, snapshot),
       mode, allowedProviderIds: [providerId], defaultBudget: processSandboxOption.budget ?? {}, now,
+      onRequestProvider,
     });
     const proxyHandler = runtime.createToolProxyHandler({ gateway, actorContextOf: (runId) => runActorContexts.get(runId) ?? null });
     controlledWorkerAdapter = createControlledWorkerAdapter({
@@ -911,7 +920,7 @@ export function openCommittee({
       loadLedger: (runId) => parentLedgerStore.load(runId),
       listModelTurns: (sessionId) => agentSessionStore.listModelTurns(sessionId),
       listEvents: (sessionId) => agentSessionStore.listEvents(sessionId),
-      expectedProviderId: () => parentProviderId,
+      expectedProviderId: (runId, requestId) => providerForRequest(runId, requestId),
     }),
     getMembership: ({ principalId, committeeId }) => {
       const snap = store.readSnapshot();
@@ -1154,6 +1163,7 @@ export function openCommittee({
         contextOk, contextUnavailable, contextReason,
         contextManifestHash, contextEngineBuildHash,
         originalDeadlineAt,
+        originalDeadlineUnavailable: originalDeadlineAt === null,
       },
     };
   }
@@ -1169,12 +1179,17 @@ export function openCommittee({
       membershipId: facts.run?.membershipId ?? undefined,
       workId: facts.session.workId ?? undefined,
     };
-    const result = agentCheckpointManager.restoreSession({
-      sessionId,
-      runStatus: facts.runtimeFacts?.runStatus ?? null,
-      runtimeFacts: facts.runtimeFacts,
-      expected,
-    });
+    let result;
+    try {
+      result = agentCheckpointManager.restoreSession({
+        sessionId,
+        runStatus: facts.runtimeFacts?.runStatus ?? null,
+        runtimeFacts: facts.runtimeFacts,
+        expected,
+      });
+    } catch {
+      result = { mode: 'quarantine', canResume: false, reasons: ['CHECKPOINT_CORRUPT'], checkpoint: null };
+    }
     return { facts, result };
   }
 
