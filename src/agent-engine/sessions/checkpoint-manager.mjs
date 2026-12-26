@@ -9,6 +9,7 @@
 //   - 只有全部通过才返回 resumeFrom，由 Agent Loop 真正继续执行。
 import crypto from 'node:crypto';
 import { canonicalJson } from '../contracts/canonical-json.mjs';
+import { AGENT_SESSION_SCHEMA_VERSION } from './agent-session-store.mjs';
 import { AgentEngineError, ENGINE_ERROR } from '../contracts/engine-errors.mjs';
 
 function sha256(text) { return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex'); }
@@ -27,7 +28,7 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
     const reasons = [];
     if (!checkpoint) return { ok: false, reasons: ['NO_CHECKPOINT'] };
     if (!engineBuild) reasons.push('ENGINE_BUILD_HASH_MISSING');
-    if (checkpoint.schemaVersion !== 3) reasons.push('CHECKPOINT_SCHEMA_UNSUPPORTED');
+    if (checkpoint.schemaVersion < 3 || checkpoint.schemaVersion > AGENT_SESSION_SCHEMA_VERSION) reasons.push('CHECKPOINT_SCHEMA_UNSUPPORTED');
     if (!checkpoint.engineBuildHash) reasons.push('CHECKPOINT_ENGINE_BUILD_MISSING');
     else if (engineBuild && checkpoint.engineBuildHash !== engineBuild) reasons.push('ENGINE_BUILD_MISMATCH');
 
@@ -48,9 +49,13 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
         const code = `RUN_${String(runtimeFacts.runStatus).toUpperCase()}`;
         if (!reasons.includes(code)) reasons.push(code);
       }
-      if (runtimeFacts.originalDeadlineUnavailable === true) reasons.push('ORIGINAL_RUN_DEADLINE_UNAVAILABLE');
-      if (Number.isFinite(runtimeFacts.originalDeadlineAt) && Number.isFinite(checkpoint.deadlineAt)
-        && checkpoint.deadlineAt > runtimeFacts.originalDeadlineAt + 5000) reasons.push('DEADLINE_EXTENDED');
+      const rawOriginal = runtimeFacts.originalDeadlineAt;
+      const originalValid = runtimeFacts.originalDeadlineUnavailable !== true
+        && rawOriginal !== null && rawOriginal !== undefined && rawOriginal !== ''
+        && Number.isFinite(Number(rawOriginal)) && Number(rawOriginal) > 0;
+      if (!originalValid) reasons.push('ORIGINAL_RUN_DEADLINE_UNAVAILABLE');
+      if (originalValid && Number.isFinite(checkpoint.deadlineAt)
+        && checkpoint.deadlineAt > Number(rawOriginal) + 5000) reasons.push('DEADLINE_EXTENDED');
     }
 
     // 身份 / 业务关系绑定
@@ -198,7 +203,10 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
     if (!validation.ok) return { mode: 'quarantine', canResume: false, reasons: validation.reasons, checkpoint };
     if (!checkpoint.conversationSnapshot) return { mode: 'quarantine', canResume: false, reasons: ['NO_CONVERSATION_SNAPSHOT'], checkpoint };
     // 有效 Deadline = min(checkpointDeadline, originalRunDeadline, currentAuthorizedDeadline)
-    if (runtimeFacts?.originalDeadlineUnavailable === true || !Number.isFinite(runtimeFacts?.originalDeadlineAt)) {
+    const rawOriginal = runtimeFacts?.originalDeadlineAt;
+    if (runtimeFacts?.originalDeadlineUnavailable === true
+      || rawOriginal === null || rawOriginal === undefined || rawOriginal === ''
+      || !Number.isFinite(Number(rawOriginal)) || Number(rawOriginal) <= 0) {
       return { mode: 'quarantine', canResume: false, reasons: ['ORIGINAL_RUN_DEADLINE_UNAVAILABLE'], checkpoint };
     }
     const deadlineCandidates = [checkpoint.deadlineAt, runtimeFacts.originalDeadlineAt];

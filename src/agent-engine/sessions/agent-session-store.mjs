@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalJson } from '../contracts/canonical-json.mjs';
 
-export const AGENT_SESSION_SCHEMA_VERSION = 3;
+export const AGENT_SESSION_SCHEMA_VERSION = 4;
 export const MAX_CONVERSATION_SNAPSHOT_BYTES = 512 * 1024;
 export const MODEL_TURN_STATES = Object.freeze([
   'prepared', 'dispatch_started', 'response_received', 'action_persisted',
@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS agent_model_turn (
   action_hash TEXT,
   usage_json TEXT,
   engine_build_hash TEXT,
+  provider_id TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   settled_at TEXT
@@ -163,6 +164,7 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
   }
   const turnCols = new Set(db.prepare('PRAGMA table_info(agent_model_turn)').all().map((r) => r.name));
   if (!turnCols.has('engine_build_hash')) db.exec('ALTER TABLE agent_model_turn ADD COLUMN engine_build_hash TEXT');
+  if (!turnCols.has('provider_id')) db.exec('ALTER TABLE agent_model_turn ADD COLUMN provider_id TEXT');
   db.prepare("INSERT INTO agent_session_meta (key,value) VALUES ('schema_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     .run(String(AGENT_SESSION_SCHEMA_VERSION));
 
@@ -334,7 +336,7 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     requestId, sessionId, runId = null, turn, state,
     providerResultState = null, responseRef = null, responseHash = null,
     actionSnapshotId = null, actionHash = null, usage = null, settledAt = null,
-    engineBuildHash = null,
+    engineBuildHash = null, providerId = null,
   }) {
     if (typeof requestId !== 'string' || requestId === '') throw storeError('MODEL_TURN_INVALID', 'Model Turn 需要 requestId');
     if (!MODEL_TURN_STATES.includes(state)) throw storeError('MODEL_TURN_INVALID', `非法 Model Turn 状态：${state}`);
@@ -346,10 +348,10 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
         if (!existing) {
           db.prepare(`INSERT INTO agent_model_turn
             (request_id, session_id, run_id, turn, state, provider_result_state, response_ref, response_hash,
-             action_snapshot_id, action_hash, usage_json, engine_build_hash, created_at, updated_at, settled_at)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+             action_snapshot_id, action_hash, usage_json, engine_build_hash, provider_id, created_at, updated_at, settled_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
             requestId, sessionId, runId, turn, state, providerResultState, responseRef, responseHash,
-            actionSnapshotId, actionHash, usageJson, engineBuildHash, at, at, settledAt,
+            actionSnapshotId, actionHash, usageJson, engineBuildHash, providerId, at, at, settledAt,
           );
           const created = getModelTurn(requestId);
           db.exec('COMMIT');
@@ -361,6 +363,7 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
         if ((existing.runId ?? null) !== (runId ?? null)) conflicts.push('runId');
         if (Number(existing.turn) !== turn) conflicts.push('turn');
         if (engineBuildHash !== null && existing.engineBuildHash !== null && existing.engineBuildHash !== engineBuildHash) conflicts.push('engineBuildHash');
+        if (providerId !== null && existing.providerId !== null && existing.providerId !== providerId) conflicts.push('providerId');
         // 不可变结果证据字段：null → 确定值允许补充；已确定值再次写入必须逐字段相同
         const evidenceFields = [
           ['providerResultState', providerResultState ?? null],
@@ -405,10 +408,10 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
           response_ref=COALESCE(?, response_ref), response_hash=COALESCE(?, response_hash),
           action_snapshot_id=COALESCE(?, action_snapshot_id), action_hash=COALESCE(?, action_hash),
           usage_json=COALESCE(?, usage_json), engine_build_hash=COALESCE(?, engine_build_hash),
-          updated_at=?, settled_at=COALESCE(?, settled_at)
+          provider_id=COALESCE(?, provider_id), updated_at=?, settled_at=COALESCE(?, settled_at)
           WHERE request_id=?`).run(
           state, providerResultState, responseRef, responseHash, actionSnapshotId, actionHash,
-          usageJson, engineBuildHash, at, settledAt, requestId,
+          usageJson, engineBuildHash, providerId, at, settledAt, requestId,
         );
         const updated = getModelTurn(requestId);
         db.exec('COMMIT');
@@ -426,6 +429,7 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
       state: row.state, providerResultState: row.provider_result_state, responseRef: row.response_ref,
       responseHash: row.response_hash, actionSnapshotId: row.action_snapshot_id, actionHash: row.action_hash,
       engineBuildHash: row.engine_build_hash ?? null,
+      providerId: row.provider_id ?? null,
       usage: row.usage_json ? JSON.parse(row.usage_json) : null,
       createdAt: row.created_at, updatedAt: row.updated_at, settledAt: row.settled_at,
     };
@@ -545,6 +549,101 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
   }
 
   /** 范围内只读完整性检查；不泄露范围外数据，不修复/删除任何事实。 */
+  /** 深度关系、内容 Hash 与引用一致性校验（只读）。 */
+  function checkDetailedRelationships(scope = null) {
+    const scoped = scope && typeof scope === 'object'
+      && (scope.principalId !== undefined || scope.committeeId !== undefined || Array.isArray(scope.sessionIds));
+    const problems = [];
+    const where = [];
+    const params = [];
+    if (scoped && scope.principalId !== undefined) { where.push('agent_principal_id = ?'); params.push(scope.principalId); }
+    if (scoped && scope.committeeId !== undefined) { where.push('committee_id = ?'); params.push(scope.committeeId); }
+    if (scoped && Array.isArray(scope.sessionIds)) {
+      if (scope.sessionIds.length === 0) return problems;
+      where.push(`session_id IN (${scope.sessionIds.map(() => '?').join(',')})`);
+      params.push(...scope.sessionIds);
+    }
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const sessions = db.prepare(`SELECT * FROM agent_session ${clause}`).all(...params);
+    const ids = sessions.map((r) => r.session_id);
+    const inIds = ids.length ? `(${ids.map(() => '?').join(',')})` : '(NULL)';
+    const checkpoints = db.prepare(`SELECT * FROM agent_checkpoint WHERE session_id IN ${inIds}`).all(...ids);
+    const cpById = new Map(checkpoints.map((c) => [c.checkpoint_id, c]));
+    const actions = db.prepare(`SELECT * FROM agent_action_snapshot WHERE session_id IN ${inIds}`).all(...ids);
+    const actById = new Map(actions.map((a) => [a.snapshot_id, a]));
+    const turns = db.prepare(`SELECT * FROM agent_model_turn WHERE session_id IN ${inIds}`).all(...ids);
+    const events = db.prepare(`SELECT session_id, sequence FROM agent_event WHERE session_id IN ${inIds} ORDER BY session_id, sequence`).all(...ids);
+
+    // A/B/C：Session ↔ Checkpoint，实际 Conversation Snapshot JSON 重算 Hash，Checkpoint ↔ Action Snapshot 全字段
+    for (const s of sessions) {
+      if (s.last_checkpoint_id && !cpById.has(s.last_checkpoint_id)) {
+        problems.push({ type: 'MISSING_CHECKPOINT', sessionIds: [s.session_id] });
+      }
+      const cp = cpById.get(s.last_checkpoint_id);
+      if (cp) {
+        if (cp.session_id !== s.session_id) problems.push({ type: 'CHECKPOINT_CROSS_SESSION', sessionIds: [s.session_id] });
+        if (cp.agent_principal_id && cp.agent_principal_id !== s.agent_principal_id) problems.push({ type: 'CHECKPOINT_PRINCIPAL_MISMATCH', sessionIds: [s.session_id] });
+        if (cp.committee_id && cp.committee_id !== s.committee_id) problems.push({ type: 'CHECKPOINT_COMMITTEE_MISMATCH', sessionIds: [s.session_id] });
+        if (s.current_run_id && cp.run_id && cp.run_id !== s.current_run_id) problems.push({ type: 'CHECKPOINT_RUN_MISMATCH', sessionIds: [s.session_id] });
+        if (cp.conversation_snapshot_json) {
+          let parsed;
+          try { parsed = JSON.parse(cp.conversation_snapshot_json); }
+          catch { problems.push({ type: 'CONVERSATION_SNAPSHOT_INVALID_JSON', sessionIds: [s.session_id] }); }
+          if (parsed !== undefined) {
+            if (!Array.isArray(parsed)) problems.push({ type: 'CONVERSATION_SNAPSHOT_INVALID_STRUCTURE', sessionIds: [s.session_id] });
+            const actual = sha256(JSON.stringify(parsed));
+            if (cp.conversation_hash && cp.conversation_hash !== actual) problems.push({ type: 'CONVERSATION_HASH_MISMATCH', sessionIds: [s.session_id] });
+            if (cp.snapshot_hash && cp.snapshot_hash !== actual) problems.push({ type: 'SNAPSHOT_HASH_MISMATCH', sessionIds: [s.session_id] });
+          }
+        }
+        if (cp.action_snapshot_id) {
+          const act = actById.get(cp.action_snapshot_id);
+          if (!act) problems.push({ type: 'MISSING_ACTION_SNAPSHOT', sessionIds: [s.session_id] });
+          else {
+            if (act.session_id !== cp.session_id || act.run_id !== cp.run_id) problems.push({ type: 'ACTION_SNAPSHOT_REFERENCE_MISMATCH', sessionIds: [s.session_id] });
+            if (cp.action_hash && act.action_hash !== cp.action_hash) problems.push({ type: 'ACTION_SNAPSHOT_HASH_MISMATCH', sessionIds: [s.session_id] });
+            if (cp.response_hash && act.response_hash !== cp.response_hash) problems.push({ type: 'ACTION_SNAPSHOT_RESPONSE_MISMATCH', sessionIds: [s.session_id] });
+            if (cp.pending_action_turn && Number(act.turn) !== Number(cp.pending_action_turn)) problems.push({ type: 'ACTION_SNAPSHOT_TURN_MISMATCH', sessionIds: [s.session_id] });
+            if (cp.engine_build_hash && act.engine_build_hash && act.engine_build_hash !== cp.engine_build_hash) problems.push({ type: 'ACTION_SNAPSHOT_BUILD_MISMATCH', sessionIds: [s.session_id] });
+            const recomputedActionHash = sha256(canonicalJson(JSON.parse(act.action_json)));
+            if (act.action_hash !== recomputedActionHash) problems.push({ type: 'ACTION_SNAPSHOT_CONTENT_MISMATCH', sessionIds: [s.session_id] });
+          }
+        }
+      }
+    }
+    // D：Model Turn ↔ Action Snapshot
+    const persistedStates = new Set(['action_persisted', 'action_applied', 'settled', 'outcome_unknown', 'failed']);
+    for (const t of turns) {
+      if (persistedStates.has(t.state) && t.action_snapshot_id) {
+        const act = actById.get(t.action_snapshot_id);
+        if (!act) problems.push({ type: 'MISSING_TURN_ACTION_SNAPSHOT', sessionIds: [t.session_id] });
+        else if (act.session_id !== t.session_id || act.run_id !== t.run_id
+          || Number(act.turn) !== Number(t.turn) || act.request_id !== t.request_id
+          || (t.action_hash && act.action_hash !== t.action_hash)
+          || (t.response_hash && act.response_hash !== t.response_hash)
+          || (t.engine_build_hash && act.engine_build_hash && act.engine_build_hash !== t.engine_build_hash)) {
+          problems.push({ type: 'TURN_ACTION_SNAPSHOT_MISMATCH', sessionIds: [t.session_id] });
+        }
+      }
+    }
+    // E：Event Sequence 连续性
+    const bySession = new Map();
+    for (const e of events) {
+      if (!bySession.has(e.session_id)) bySession.set(e.session_id, []);
+      bySession.get(e.session_id).push(e.sequence);
+    }
+    for (const [sid, seqs] of bySession) {
+      for (let i = 1; i < seqs.length; i += 1) {
+        if (Number(seqs[i]) !== Number(seqs[i - 1]) + 1) {
+          problems.push({ type: 'EVENT_SEQUENCE_GAP_OR_DUPLICATE', sessionIds: [sid] });
+          break;
+        }
+      }
+      if (seqs.length && Number(seqs[0]) !== 1) problems.push({ type: 'EVENT_SEQUENCE_GAP_OR_DUPLICATE', sessionIds: [sid] });
+    }
+    return problems;
+  }
+
   function checkIntegrity(scope = null) {
     const scoped = scope && typeof scope === 'object'
       && (scope.principalId !== undefined || scope.committeeId !== undefined || Array.isArray(scope.sessionIds));
@@ -610,6 +709,7 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     if (badAction.length > 0) problems.push({ type: 'MISSING_ACTION_SNAPSHOT', count: badAction.length });
     const badTurnAction = turns.filter((t) => t.action_snapshot_id && !actIds.has(t.action_snapshot_id));
     if (badTurnAction.length > 0) problems.push({ type: 'MISSING_TURN_ACTION_SNAPSHOT', count: badTurnAction.length });
+    problems.push(...checkDetailedRelationships(scope));
     return {
       scope: scoped ? 'scoped' : 'global', ok: problems.length === 0, status: 'ok', unavailable: false, problems,
       schemaVersion: AGENT_SESSION_SCHEMA_VERSION,
@@ -626,7 +726,7 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     saveActionSnapshot, getActionSnapshot, getActionSnapshotById,
     upsertModelTurn, getModelTurn, listModelTurns,
     saveCheckpoint, getCheckpoint, latestCheckpoint,
-    checkIntegrity, close,
+    checkIntegrity, checkDetailedRelationships, close,
     __rawDatabaseForTests: db,
   };
 }

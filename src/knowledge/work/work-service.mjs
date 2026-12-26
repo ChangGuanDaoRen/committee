@@ -59,7 +59,7 @@ function normalizeCriteria(input = []) {
  * @param {function} [deps.getRunStatus] (runId) => { status } | null（注入运行时查询）
  * @param {function} [deps.now]
  */
-export function createWorkService({ store, getRunStatus = null, artifactVerifier = null, artifactSnapshot = null, toolInvocationLookup = null, modelRequestLookup = null, sourceVerifier = null, authorizeReview = null, getMembership = null, now = () => Date.now() }) {
+export function createWorkService({ store, getRunStatus = null, artifactVerifier = null, artifactSnapshot = null, toolInvocationLookup = null, modelRequestLookup = null, modelEvidenceCollector = null, sourceVerifier = null, authorizeReview = null, getMembership = null, now = () => Date.now() }) {
   function iso() { return new Date(now()).toISOString(); }
 
   function requireWork(workId) {
@@ -397,8 +397,12 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
     if (snap.toolEvidenceAvailable !== true || snap.toolEvidenceTruncated === true) {
       throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Tool Journal 不可用或被截断');
     }
-    if (snap.modelEvidenceAvailable !== true) {
-      throw workError(WORK_ERROR.EVIDENCE_INVALID, `Model Request Evidence 不可用（${snap.modelEvidenceStatus ?? 'unavailable'}）`);
+    if (snap.modelEvidenceAvailable !== true || snap.modelEvidenceStatus === 'conflict') {
+      throw workError(WORK_ERROR.EVIDENCE_INVALID, `Model Request Evidence 不可用或不一致（${snap.modelEvidenceStatus ?? 'unavailable'}）`);
+    }
+    const badToolResults = (snap.toolInvocations ?? []).filter((x) => x.outcome === 'succeeded' && (!x.resultHash || x.resultState !== 'available'));
+    if (badToolResults.length > 0) {
+      throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Tool Result 缺失或 Hash 不可验证', { invocations: badToolResults.map((x) => x.invocationId) });
     }
   }
 
@@ -561,21 +565,24 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
     if (toolEvidenceStatus === 'available') {
       for (const link of runLinks) {
         try {
-          const list = toolInvocationLookup({ runId: link.refId }) ?? [];
-          if (list.truncated === true || list.length >= 1000) toolEvidenceTruncated = true;
+          const result = toolInvocationLookup({ runId: link.refId });
+          const list = Array.isArray(result) ? result : (result?.invocations ?? []);
+          if (result?.truncated === true || result?.complete === false) toolEvidenceTruncated = true;
           for (const inv of list) {
             const invId = String(inv.invocationId ?? '');
             if (!invId.startsWith(`inv-${link.refId}-`) && inv.runId !== link.refId) continue;
             const outcome = inv.outcome ?? inv.status ?? null;
             toolInvocations.push({
               runId: link.refId, invocationId: invId || null, toolId: inv.toolId ?? null, outcome,
-              authorizationDecisionRef: inv.authorizationDecisionRef ?? inv.permitId ?? null,
-              resultRef: inv.resultRef ?? inv.storageRef ?? null,
+              authorizationDecisionRef: inv.authorizationDecisionRef ?? inv.approvalId ?? inv.permitId ?? null,
+              resultRef: inv.resultRef ?? null,
               resultHash: inv.resultHash ?? null,
-              startedAt: inv.startedAt ?? inv.started_at ?? null,
-              finishedAt: inv.finishedAt ?? inv.finished_at ?? null,
+              resultState: inv.resultState ?? (outcome === 'succeeded' ? (inv.resultHash ? 'available' : 'missing') : (outcome === 'outcome_unknown' ? 'unknown' : 'no_result')),
+              startedAt: inv.startedAt ?? null,
+              finishedAt: inv.finishedAt ?? null,
               permitId: inv.permitId ?? null,
               permitConsumed: inv.permitConsumed ?? null,
+              requestFingerprint: inv.requestFingerprint ?? null,
               recoverable: ['succeeded', 'failed', 'outcome_unknown', 'started'].includes(outcome),
             });
           }
@@ -590,23 +597,59 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
     }
     const toolEvidenceAvailable = toolEvidenceStatus === 'available' && !toolEvidenceTruncated;
 
-    // Model Request 事实：区分「查询成功且无记录」与「查询失败/不可用」，绝不把异常包装为空数组。
-    let modelEvidenceStatus = typeof modelRequestLookup === 'function' ? 'available' : 'unavailable';
+    // POC-12.8：Parent-Owned Model Evidence Collector 逐 Request ID 对账 Usage Ledger / Session Store / Events。
+    let modelEvidenceStatus = runLinks.length === 0 ? 'no_requests' : 'unavailable';
+    let modelReconciliation = null;
     const modelRequests = [];
-    if (modelEvidenceStatus === 'available') {
+    if (modelEvidenceCollector) {
+      for (const link of runLinks) {
+        try {
+          const collected = modelEvidenceCollector.collect({ runId: link.refId, sessionId: `session-${link.refId}` });
+          modelReconciliation = collected;
+          if (collected.status === 'unavailable') {
+            modelEvidenceStatus = 'unavailable';
+            problems.push(`MODEL_EVIDENCE_UNAVAILABLE:${link.refId}`);
+            break;
+          }
+          if (collected.status === 'conflict') {
+            modelEvidenceStatus = 'conflict';
+            for (const c of collected.conflicts) problems.push(`MODEL_RECONCILE_CONFLICT:${link.refId}:${c.requestId}:${c.flag}`);
+          } else if (modelEvidenceStatus !== 'conflict') {
+            modelEvidenceStatus = collected.status === 'no_requests' ? 'no_requests' : 'available';
+          }
+          for (const rec of collected.records) {
+            modelRequests.push({
+              runId: link.refId, sessionId: rec.sessionId, requestId: rec.requestId, turn: rec.turn,
+              provider: rec.providerId, providerVerified: rec.providerVerified,
+              state: rec.turnState, ledgerState: rec.ledgerState, ledgerUnknown: rec.ledgerUnknown,
+              providerResultState: rec.providerResultState,
+              responseRef: rec.responseRef, responseHash: rec.responseHash,
+              actionSnapshotId: rec.actionSnapshotId, actionHash: rec.actionHash,
+              engineBuildHash: rec.engineBuildHash, usage: rec.usage,
+              dispatchedInEvents: rec.dispatchedInEvents, flags: rec.flags, consistent: rec.consistent,
+            });
+          }
+        } catch {
+          modelEvidenceStatus = 'unavailable';
+          problems.push(`MODEL_EVIDENCE_UNAVAILABLE:${link.refId}`);
+          break;
+        }
+      }
+    } else if (typeof modelRequestLookup === 'function') {
       for (const link of runLinks) {
         try {
           const turns = modelRequestLookup({ runId: link.refId });
           if (!Array.isArray(turns)) throw new Error('MODEL_EVIDENCE_INVALID_RESULT');
+          modelEvidenceStatus = 'available';
           for (const turn of turns) {
             modelRequests.push({
               runId: link.refId, sessionId: turn.sessionId ?? null, requestId: turn.requestId, turn: turn.turn,
-              state: turn.state, provider: turn.provider ?? null,
-              providerResultState: turn.providerResultState ?? null,
+              provider: turn.providerId ?? turn.provider ?? null, providerVerified: false,
+              state: turn.state, providerResultState: turn.providerResultState ?? null,
               responseRef: turn.responseRef ?? null, responseHash: turn.responseHash ?? null,
               actionSnapshotId: turn.actionSnapshotId ?? null, actionHash: turn.actionHash ?? null,
-              engineBuildHash: turn.engineBuildHash ?? null,
-              usage: turn.usage ?? null,
+              engineBuildHash: turn.engineBuildHash ?? null, usage: turn.usage ?? null,
+              flags: [], consistent: true,
             });
           }
         } catch {
@@ -618,7 +661,8 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
     } else {
       problems.push('MODEL_EVIDENCE_UNAVAILABLE');
     }
-    const modelEvidenceAvailable = modelEvidenceStatus === 'available';
+    const modelEvidenceAvailable = ['available', 'no_requests'].includes(modelEvidenceStatus)
+      && !problems.some((p) => p.startsWith('MODEL_RECONCILE_CONFLICT'));
     const criteriaEvaluation = evaluateCriteriaAgainst(work, { manifestValid, sources, artifacts, runs, toolInvocations, toolEvidenceAvailable });
     const snapshot = {
       schemaVersion: 2,
@@ -626,7 +670,7 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       finalizedAt: iso(),
       manifest: manifest ? { ...manifest, valid: manifestValid } : null,
       sources, artifacts, runs, toolInvocations, toolEvidenceStatus, toolEvidenceAvailable, toolEvidenceTruncated,
-      modelEvidenceStatus, modelEvidenceAvailable, modelRequests,
+      modelEvidenceStatus, modelEvidenceAvailable, modelReconciliation, modelRequests,
       criteria: {
         definitionHash: criteriaDefinitionHash(work),
         evaluationHash: criteriaDefinitionHash({ ...work, acceptanceCriteria: criteriaEvaluation }),
@@ -647,20 +691,24 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       toolInvocations: snapshot.toolInvocations.map((x) => ({
         runId: x.runId, invocationId: x.invocationId, toolId: x.toolId, outcome: x.outcome,
         authorizationDecisionRef: x.authorizationDecisionRef, permitId: x.permitId, permitConsumed: x.permitConsumed,
-        resultRef: x.resultRef, resultHash: x.resultHash,
-        startedAt: x.startedAt, finishedAt: x.finishedAt,
+        resultRef: x.resultRef, resultHash: x.resultHash, resultState: x.resultState,
+        startedAt: x.startedAt, finishedAt: x.finishedAt, requestFingerprint: x.requestFingerprint,
       })).sort((a, b) => String(a.invocationId).localeCompare(String(b.invocationId))),
       toolEvidenceStatus: snapshot.toolEvidenceStatus,
       toolEvidenceAvailable: snapshot.toolEvidenceAvailable,
       toolEvidenceTruncated: snapshot.toolEvidenceTruncated,
       modelEvidenceStatus: snapshot.modelEvidenceStatus,
       modelEvidenceAvailable: snapshot.modelEvidenceAvailable,
+      modelReconciliation: snapshot.modelReconciliation ? { status: snapshot.modelReconciliation.status, conflicts: snapshot.modelReconciliation.conflicts, ledgerStatus: snapshot.modelReconciliation.ledgerStatus, sessionStatus: snapshot.modelReconciliation.sessionStatus } : null,
       modelRequests: snapshot.modelRequests.map((x) => ({
         runId: x.runId, sessionId: x.sessionId, requestId: x.requestId, turn: x.turn,
-        state: x.state, provider: x.provider, providerResultState: x.providerResultState,
+        state: x.state, ledgerState: x.ledgerState, ledgerUnknown: x.ledgerUnknown,
+        provider: x.provider, providerVerified: x.providerVerified,
+        providerResultState: x.providerResultState,
         responseRef: x.responseRef, responseHash: x.responseHash,
         actionSnapshotId: x.actionSnapshotId, actionHash: x.actionHash,
         engineBuildHash: x.engineBuildHash, usage: x.usage ?? null,
+        dispatchedInEvents: x.dispatchedInEvents, flags: x.flags, consistent: x.consistent,
       })).sort((a, b) => String(a.requestId).localeCompare(String(b.requestId))),
       criteria: { definitionHash: snapshot.criteria.definitionHash, evaluation: snapshot.criteria.evaluation.filter((c) => c.verificationKind !== 'manual_review') },
       problems: [...snapshot.problems].sort(),

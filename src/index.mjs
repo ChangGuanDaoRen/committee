@@ -25,6 +25,7 @@ import { createApprovalService, createUnavailableApprovalProvider, createTestApp
 import { createSimulatedToolRegistry } from './gateway/tool-registry.mjs';
 import { createToolGateway } from './gateway/tool-gateway.mjs';
 import { openToolJournal } from './execution/tool-journal.mjs';
+import { createModelEvidenceCollector } from './knowledge/work/evidence-reconciliation.mjs';
 import { OrgDomainError, ORG_ERROR } from './domain/errors.mjs';
 import { AuthError, AUTH_ERROR, authError } from './authorization/errors.mjs';
 import { DB_SCHEMA_VERSION, EVENT_SCHEMA_VERSION, STREAM_ID } from './persistence/schema.mjs';
@@ -258,6 +259,10 @@ export function openCommittee({
   const agentSessionStore = openAgentSessionStore({ file: agentSessionFile, busyTimeoutMs });
   const engineBundle = (() => { try { return computeEngineBundle(); } catch { return null; } })();
   const engineBuildHash = engineBundle?.bundleHash ?? null;
+
+  // POC-12.8：Provider 身份只由 Parent 从 Model Provider Registry 首先注册的 Provider 选取；
+  // Worker/响应正文不可自报 Provider 身份。
+  const parentProviderId = String(modelProvidersOption?.[0]?.providerId ?? '') || null;
   // POC-12.5：Checkpoint Manager 必须绑定真实 Engine Build Hash；缺失时拒绝恢复。
   const agentCheckpointManager = createCheckpointManager({ store: agentSessionStore, engineBuildHash, now });
   const agentEngineRegistry = createEngineRegistry();
@@ -319,6 +324,7 @@ export function openCommittee({
             requestId: snap.requestId, sessionId, runId, turn: snap.turn, state: 'response_received',
             providerResultState: 'response_received', responseHash: savedAction.responseHash,
             usage: snap.usage ?? null, engineBuildHash: savedAction.engineBuildHash ?? checkpoint.engineBuildHash ?? engineBuildHash,
+            providerId: parentProviderId,
           });
         }
         agentSessionStore.upsertModelTurn({
@@ -327,6 +333,7 @@ export function openCommittee({
           responseHash: savedAction.responseHash, actionSnapshotId: savedAction.snapshotId,
           actionHash: savedAction.actionHash, usage: snap.usage ?? null,
           engineBuildHash: savedAction.engineBuildHash ?? checkpoint.engineBuildHash ?? engineBuildHash,
+          providerId: parentProviderId,
         });
       }
       if (!actionSnapshotId && checkpoint.actionSnapshot?.snapshotId && checkpoint.actionSnapshotId) {
@@ -373,20 +380,20 @@ export function openCommittee({
       // POC-12.5/12.6：Model Turn 状态机（只记录已发生的真实事实；持久化失败不得静默）
       const p = event.payload ?? {};
       if (event.eventType === 'AgentModelRequestDispatched' && p.requestId) {
-        agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'dispatch_started', engineBuildHash });
+        agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'dispatch_started', engineBuildHash, providerId: parentProviderId });
       } else if (event.eventType === 'AgentModelResponseReceived' && p.requestId) {
-        agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'response_received', providerResultState: 'response_received', responseHash: p.responseHash ?? null, usage: p.usage ?? null, engineBuildHash });
+        agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'response_received', providerResultState: 'response_received', responseHash: p.responseHash ?? null, usage: p.usage ?? null, engineBuildHash, providerId: parentProviderId });
       } else if (event.eventType === 'AgentToolResultReceived' && p.ok === true) {
         const latest = agentSessionStore.listModelTurns(sessionId).at(-1);
-        if (latest) agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'action_applied', engineBuildHash });
+        if (latest) agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'action_applied', engineBuildHash, providerId: parentProviderId });
       } else if (terminalMap[event.eventType]) {
         const latest = agentSessionStore.listModelTurns(sessionId).at(-1);
         if (latest && event.eventType === 'AgentRunCompleted') {
-          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'settled', settledAt: new Date(now()).toISOString(), engineBuildHash });
+          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'settled', settledAt: new Date(now()).toISOString(), engineBuildHash, providerId: parentProviderId });
         } else if (latest && event.eventType === 'AgentRunOutcomeUnknown') {
-          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'outcome_unknown', engineBuildHash });
+          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'outcome_unknown', engineBuildHash, providerId: parentProviderId });
         } else if (latest && event.eventType === 'AgentRunFailed') {
-          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'failed', engineBuildHash });
+          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'failed', engineBuildHash, providerId: parentProviderId });
         }
       }
     }
@@ -413,6 +420,8 @@ export function openCommittee({
   });
 
   // ---- POC-12：Controlled Worker / Model Broker（仅 test_only） ----
+  const parentLedgerStore = createFileLedgerStore({ dir: path.join(path.dirname(file), 'model-usage') });
+
 
   const modelRegistry = createModelProviderRegistry({ mode });
   let controlledWorkerAdapter = null;
@@ -476,7 +485,7 @@ export function openCommittee({
       maxAgeDays: windowsSandboxOption.maxAgeDays ?? 7,
     });
     const providerId = windowsSandboxOption.providerId ?? 'fake-model';
-    const ledgerStore = createFileLedgerStore({ dir: path.join(path.dirname(file), 'model-usage') });
+    const ledgerStore = parentLedgerStore;
     modelBroker = createModelBroker({
       registry: modelRegistry,
       getRun: (runId) => runStore.getRun(runId),
@@ -523,7 +532,7 @@ export function openCommittee({
     const provider = createProcessSandboxProvider({
       runRoot: processSandboxOption.runRoot ?? path.join(path.dirname(file), 'process-sandbox-runs'),
     });
-    const ledgerStore = createFileLedgerStore({ dir: path.join(path.dirname(file), 'model-usage') });
+    const ledgerStore = parentLedgerStore;
     modelBroker = createModelBroker({
       registry: modelRegistry,
       getRun: (runId) => runStore.getRun(runId),
@@ -897,6 +906,13 @@ export function openCommittee({
         .filter((inv) => String(inv.invocationId ?? '').startsWith(`inv-${runId}-`));
     },
     modelRequestLookup: ({ runId }) => agentSessionStore.listModelTurns(`session-${runId}`),
+    modelEvidenceCollector: createModelEvidenceCollector({
+      // 读取真实持久化 Ledger；无 modelBroker 时也要从 FileLedgerStore 读取，不能把缺失 Broker 当作无请求。
+      loadLedger: (runId) => parentLedgerStore.load(runId),
+      listModelTurns: (sessionId) => agentSessionStore.listModelTurns(sessionId),
+      listEvents: (sessionId) => agentSessionStore.listEvents(sessionId),
+      expectedProviderId: () => parentProviderId,
+    }),
     getMembership: ({ principalId, committeeId }) => {
       const snap = store.readSnapshot();
       const m = snap.memberships.find((x) => x.principal_id === principalId && x.committee_id === committeeId);
@@ -1121,7 +1137,10 @@ export function openCommittee({
       if (contextReason === 'RUNTIME_CONTEXT_UNAVAILABLE') contextUnavailable = true;
     }
     // POC-12.7：原始 Deadline 只来自 Run 持久化事实；当前全局配置不得补造或延长。
-    const originalDeadlineAt = Number.isFinite(Number(run.originalDeadlineAt)) ? Number(run.originalDeadlineAt) : null;
+    // POC-12.8：Number(null)===0 不能当作有效历史时间；缺失即为 unavailable。
+    const originalDeadlineAt = run.originalDeadlineAt !== null && run.originalDeadlineAt !== undefined
+      && Number.isFinite(Number(run.originalDeadlineAt)) && Number(run.originalDeadlineAt) > 0
+      ? Number(run.originalDeadlineAt) : null;
     return {
       session, run, runId: effectiveRunId,
       runtimeFacts: {
@@ -1290,11 +1309,13 @@ export function openCommittee({
           status: report.status, ok: report.ok, unavailable: report.unavailable, reasons: report.reasons,
           sessionCount: report.sessionCount, eventCount: report.eventCount, checkpointCount: report.checkpointCount,
           actionSnapshotCount: report.actionSnapshotCount, modelTurnCount: report.modelTurnCount,
+          problems: report.problems ?? [], reasons: report.problems ?? [],
         };
       } catch (error) {
         return {
           scope: 'scoped', integrityScope: 'scoped', committeeId, principalId: context.principalId,
           status: 'unavailable', ok: null, unavailable: true, reasons: [error?.code ?? 'SESSION_INTEGRITY_UNAVAILABLE'],
+          problems: [error?.code ?? 'SESSION_INTEGRITY_UNAVAILABLE'],
           sessionCount: null, eventCount: null, checkpointCount: null,
         };
       }

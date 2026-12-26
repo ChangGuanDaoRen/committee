@@ -200,7 +200,12 @@ function rowToInvocation(row) {
     status: row.status,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
+    // POC-12.8：真实持久化结果的可重复计算 Hash / 唯一引用；不暴露原始正文。
+    resultHash: row.result_json ? hashOf(JSON.parse(row.result_json)) : null,
+    resultRef: row.result_json ? `tool-result:${row.invocation_id}:${hashOf(JSON.parse(row.result_json)).slice(0, 16)}` : null,
     result: row.result_json ? JSON.parse(row.result_json) : null,
+    resultAvailable: row.status === 'succeeded' ? Boolean(row.result_json) : false,
+    resultState: row.status === 'succeeded' ? (row.result_json ? 'available' : 'missing') : (row.status === 'outcome_unknown' ? 'unknown' : 'no_result'),
     errorCode: row.error_code,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
