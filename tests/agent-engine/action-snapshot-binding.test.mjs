@@ -67,10 +67,10 @@ test('ASB3：Checkpoint 引用的 Action Snapshot Request/Session/Run/Turn/Hash 
     snapshotHash, JSON.stringify(snap), snapshotHash, JSON.stringify(pendingAction), sha256(canonicalJson(pendingAction)), 1, actionHash, responseHash, deadline, build, now);
   store.upsertModelTurn({ requestId: 'mreq-r1-1', sessionId: 's1', runId: 'r1', turn: 1, state: 'action_persisted', actionSnapshotId: saved.snapshotId, actionHash, responseHash, engineBuildHash: build });
   const manager = createCheckpointManager({ store, engineBuildHash: build });
-  assert.equal(manager.restoreSession({ sessionId: 's1', runStatus: 'running' }).mode, 'resume');
+  assert.equal(manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: deadline } }).mode, 'resume');
   db.exec('DROP TRIGGER agent_checkpoint_no_update');
   db.exec("UPDATE agent_checkpoint SET action_snapshot_id = 'act-other' WHERE checkpoint_id = 'cp-1'");
-  const bad = manager.restoreSession({ sessionId: 's1', runStatus: 'running' });
+  const bad = manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: deadline } });
   assert.equal(bad.mode, 'quarantine');
   assert.ok(bad.reasons.includes('ACTION_SNAPSHOT_MISSING'));
 });

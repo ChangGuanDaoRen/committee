@@ -73,7 +73,7 @@ test('PR1：参考执行（无故障）与故障恢复结果一致（action_pers
   // 父进程重新打开 Store：CheckpointManager 必须给出真实可恢复计划
   const store = openAgentSessionStore({ file: path.join(dir, 'agent.db') });
   const manager = createCheckpointManager({ store, engineBuildHash: BUILD });
-  const restored = manager.restoreSession({ sessionId: spec.sessionId, runStatus: 'running' });
+  const restored = manager.restoreSession({ sessionId: spec.sessionId, runStatus: 'running', runtimeFacts: { originalDeadlineAt: Date.now() + 60000 } });
   assert.equal(restored.mode, 'resume', JSON.stringify(restored.reasons));
   assert.equal(restored.resumeFrom.pendingAction.action.type, 'tool_call');
   assert.equal(restored.resumeFrom.pendingAction.requestId, 'mreq-run-proc-1-1');

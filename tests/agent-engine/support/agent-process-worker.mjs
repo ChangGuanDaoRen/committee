@@ -153,7 +153,7 @@ async function main() {
     const restored = manager.restoreSession({
       sessionId: spec.sessionId, runStatus: 'running',
       expected: { principalId: spec.agent.principalId, committeeId: spec.agent.committeeId },
-      runtimeFacts: { runStatus: 'running', ledger, journal: invs },
+      runtimeFacts: { runStatus: 'running', originalDeadlineAt: Math.max(Date.now() + 60000, cp.deadlineAt ?? 0), ledger, journal: invs },
     });
     if (!restored.canResume) {
       fs.writeFileSync(outFile, JSON.stringify({ status: 'quarantine', mode: restored.mode, reasons: restored.reasons }));

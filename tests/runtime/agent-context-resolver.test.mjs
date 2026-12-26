@@ -64,6 +64,7 @@ function setup(t, opts = {}) {
   const run = {
     runId: 'r1', principalId: 'agent-1', membershipId: 'm1', committeeId: 'c1', adapterId: 'fake',
     mandateIds: ['md-1'], createdAt: new Date().toISOString(), requestText: 'task',
+    originalMaxWallClockMs: 120000, originalDeadlineAt: Date.now() + 120000,
     ...(opts.run ?? {}),
   };
   const actor = opts.actorContext ?? { principalId: 'agent-1' };
@@ -221,7 +222,7 @@ test('CR18：Engine Build Hash / Budget / Deadline 缺失或非法拒绝', async
   await assert.rejects(() => resolveWith(noBudget), (e) => e.code === 'RUNTIME_CONTEXT_BUDGET_INVALID');
   const badDeadline = setup(t, { run: { createdAt: 'not-a-date' } });
   await assert.rejects(() => resolveWith(badDeadline), (e) => e.code === 'RUNTIME_CONTEXT_DEADLINE_INVALID');
-  const expired = setup(t, { run: { createdAt: new Date(Date.now() - 3600000).toISOString() } });
+  const expired = setup(t, { run: { createdAt: new Date(Date.now() - 3600000).toISOString(), originalDeadlineAt: Date.now() - 60000 } });
   await assert.rejects(() => resolveWith(expired), (e) => e.code === 'RUNTIME_CONTEXT_DEADLINE_INVALID');
 });
 

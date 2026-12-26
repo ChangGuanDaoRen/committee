@@ -23,7 +23,7 @@ async function setup(t) {
   const seed = c.bootstrap.seedSyntheticOrganization();
   const root = await c.authenticator.authenticate({ principalId: seed.rootPrincipal });
   const now = Date.now();
-  const actions = ['runtime.run.start', 'runtime.run.read', 'runtime.run.result.read', 'runtime.run.artifact.read', 'runtime.run.inspect', 'runtime.run.events.read', 'runtime.run.resume'];
+  const actions = ['runtime.run.start', 'runtime.run.read', 'runtime.run.result.read', 'runtime.run.artifact.read', 'runtime.run.inspect', 'runtime.run.events.read', 'runtime.run.resume', 'runtime.run.checkpoint.content.read'];
   function addMember(principalId) {
     c.commands.registerPrincipal(root, { principalId, kind: 'service', displayName: principalId });
     const membershipId = c.commands.grantMembership(root, { principalId, committeeId: seed.committeeId }).payload.membershipId;
@@ -110,7 +110,12 @@ test('SA7：Integrity 只返回当前主体/委员会范围，不泄漏全库结
   assert.throws(() => c.agentSessions.integrity(agent), (e) => e.code === 'RUNTIME_SESSION_SCOPE_REQUIRED');
   const mine = c.agentSessions.integrity(agent, { committeeId });
   assert.equal(mine.scope, 'scoped');
-  assert.equal(mine.sessionCount >= 1, true);
+  assert.equal(mine.sessionCount >= 1, true, JSON.stringify(mine));
+
+  assert.equal(mine.integrityScope, 'scoped');
+  assert.equal(mine.ok, true, JSON.stringify(mine));
+  assert.equal(mine.unavailable, false);
+  assert.equal(mine.status, 'ok');
   const theirs = c.agentSessions.integrity(other, { committeeId });
   assert.equal(theirs.sessionCount, 0);
   assert.equal(theirs.scope, 'scoped');

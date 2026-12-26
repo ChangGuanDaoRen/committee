@@ -31,9 +31,9 @@ test('CP2：已 DISPATCHED 未结算 → quarantine；已完成可恢复', (t) =
   const { manager } = setup(t);
   const snap = [{ role: 'user', content: 'x' }];
   manager.save({ sessionId: 's1', runId: 'r1', turn: 1, state: 'ready', completedToolCallIds: ['t1'], conversationSnapshot: snap, deadlineAt: FUTURE() });
-  assert.equal(manager.evaluate({ sessionId: 's1', runStatus: 'running' }).mode, 'resume');
+  assert.equal(manager.evaluate({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: FUTURE() } }).mode, 'resume');
   manager.save({ sessionId: 's1', runId: 'r1', turn: 2, state: 'processing_tool_result', unsettledRequestIds: ['m2'], conversationSnapshot: snap, deadlineAt: FUTURE() });
-  const e = manager.evaluate({ sessionId: 's1', runStatus: 'running' });
+  const e = manager.evaluate({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: FUTURE() } });
   assert.equal(e.mode, 'quarantine');
   assert.ok(e.reasons.includes('UNSETTLED_MODEL_REQUESTS'));
 });
@@ -69,12 +69,12 @@ test('CP5：restoreSession 返回真实 Conversation/IDs，缺 Snapshot 拒绝',
   const { manager } = setup(t);
   const snap = [{ role: 'user', content: 'hello' }];
   manager.save({ sessionId: 's1', runId: 'r1', turn: 2, state: 'ready', completedToolCallIds: ['t1'], conversationSnapshot: snap, deadlineAt: FUTURE() });
-  const r = manager.restoreSession({ sessionId: 's1', runStatus: 'running' });
+  const r = manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: FUTURE() } });
   assert.equal(r.mode, 'resume');
   assert.equal(r.resumeFrom.conversation[0].content, 'hello');
   assert.deepEqual(r.resumeFrom.completedToolCallIds, ['t1']);
   manager.save({ sessionId: 's1', runId: 'r1', turn: 3, state: 'ready', deadlineAt: FUTURE() });
-  assert.equal(manager.restoreSession({ sessionId: 's1', runStatus: 'running' }).reasons.includes('NO_CONVERSATION_SNAPSHOT'), true);
+  assert.equal(manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: FUTURE() } }).reasons.includes('NO_CONVERSATION_SNAPSHOT'), true);
 });
 
 test('CP6：Snapshot 被篡改（Hash 与内容不一致）拒绝恢复', (t) => {
@@ -85,7 +85,7 @@ test('CP6：Snapshot 被篡改（Hash 与内容不一致）拒绝恢复', (t) =>
   // 直接改底层文件（绕过 append-only 触发器：先删触发器再改）
   raw.exec('DROP TRIGGER agent_checkpoint_no_update');
   raw.exec(`UPDATE agent_checkpoint SET conversation_snapshot_json = '${JSON.stringify([{ role: 'user', content: 'tampered' }]).replace(/'/g, "''")}' WHERE checkpoint_id = '${cp.checkpointId}'`);
-  const r = manager.restoreSession({ sessionId: 's1', runStatus: 'running' });
+  const r = manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: FUTURE() } });
   assert.equal(r.mode, 'quarantine');
   assert.ok(r.reasons.includes('SNAPSHOT_HASH_MISMATCH') || r.reasons.includes('CONVERSATION_HASH_MISMATCH'));
 });
@@ -94,13 +94,13 @@ test('CP7：Deadline 缺失/过期/外部延长均拒绝恢复', (t) => {
   const { manager } = setup(t);
   const snap = [{ role: 'user', content: 'x' }];
   manager.save({ sessionId: 's1', runId: 'r1', turn: 1, state: 'ready', conversationSnapshot: snap, deadlineAt: Date.now() - 1000 });
-  assert.ok(manager.restoreSession({ sessionId: 's1', runStatus: 'running' }).reasons.includes('DEADLINE_EXPIRED'));
+  assert.ok(manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: FUTURE() } }).reasons.includes('DEADLINE_EXPIRED'));
   manager.save({ sessionId: 's1', runId: 'r1', turn: 2, state: 'ready', conversationSnapshot: snap, deadlineAt: null });
-  assert.ok(manager.restoreSession({ sessionId: 's1', runStatus: 'running' }).reasons.includes('CHECKPOINT_DEADLINE_MISSING'));
+  assert.ok(manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: FUTURE() } }).reasons.includes('CHECKPOINT_DEADLINE_MISSING'));
   const deadline = FUTURE();
   manager.save({ sessionId: 's1', runId: 'r1', turn: 3, state: 'ready', conversationSnapshot: snap, deadlineAt: deadline });
-  assert.ok(manager.restoreSession({ sessionId: 's1', runStatus: 'running', deadlineAt: deadline + 60000 }).reasons.includes('DEADLINE_EXTEND_FORBIDDEN'));
-  assert.equal(manager.restoreSession({ sessionId: 's1', runStatus: 'running', deadlineAt: deadline }).mode, 'resume');
+  assert.ok(manager.restoreSession({ sessionId: 's1', runStatus: 'running', deadlineAt: deadline + 60000, runtimeFacts: { originalDeadlineAt: deadline } }).reasons.includes('DEADLINE_EXTEND_FORBIDDEN'));
+  assert.equal(manager.restoreSession({ sessionId: 's1', runStatus: 'running', deadlineAt: deadline, runtimeFacts: { originalDeadlineAt: deadline } }).mode, 'resume');
 });
 
 test('CP8：Run outcome_unknown / completed / cancelled 不自动恢复', (t) => {
@@ -108,7 +108,7 @@ test('CP8：Run outcome_unknown / completed / cancelled 不自动恢复', (t) =>
   const snap = [{ role: 'user', content: 'x' }];
   manager.save({ sessionId: 's1', runId: 'r1', turn: 1, state: 'ready', conversationSnapshot: snap, deadlineAt: FUTURE() });
   for (const status of ['outcome_unknown', 'completed', 'cancelled', 'failed']) {
-    const r = manager.restoreSession({ sessionId: 's1', runStatus: status });
+    const r = manager.restoreSession({ sessionId: 's1', runStatus: status, runtimeFacts: { originalDeadlineAt: FUTURE() } });
     assert.equal(r.mode, 'quarantine');
   }
 });
@@ -128,11 +128,11 @@ test('CP9：Pending Action Hash 不一致 / Action Snapshot 缺失拒绝恢复',
     settledModelRequestIds: [],
   });
   store.upsertModelTurn({ requestId: 'mreq-r1-1', sessionId: 's1', runId: 'r1', turn: 1, state: 'action_persisted', actionSnapshotId: saved.snapshotId, actionHash: saved.actionHash, responseHash: saved.responseHash });
-  assert.equal(manager.restoreSession({ sessionId: 's1', runStatus: 'running' }).mode, 'resume');
+  assert.equal(manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: FUTURE() } }).mode, 'resume');
   const raw = store.__rawDatabaseForTests;
   raw.exec('DROP TRIGGER agent_checkpoint_no_update');
   raw.exec(`UPDATE agent_checkpoint SET pending_action_json = '{"type":"final","text":"evil"}' WHERE checkpoint_id = '${cp.checkpointId}'`);
-  const r = manager.restoreSession({ sessionId: 's1', runStatus: 'running' });
+  const r = manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: FUTURE() } });
   assert.equal(r.mode, 'quarantine');
   assert.ok(r.reasons.includes('PENDING_ACTION_HASH_MISMATCH'));
 });
@@ -146,6 +146,7 @@ test('CP10：身份绑定与 Runtime 实时事实不一致拒绝恢复', (t) => 
   });
   const mismatch = manager.restoreSession({
     sessionId: 's1', runStatus: 'running',
+    runtimeFacts: { originalDeadlineAt: FUTURE() },
     expected: { principalId: 'p2', committeeId: 'c2', membershipId: 'm2', workId: 'w2', manifestId: 'cmf-2' },
   });
   assert.equal(mismatch.mode, 'quarantine');
@@ -156,15 +157,15 @@ test('CP10：身份绑定与 Runtime 实时事实不一致拒绝恢复', (t) => 
   assert.ok(mismatch.reasons.includes('CONTEXT_MANIFEST_ID_MISMATCH'));
   const ledgerBad = manager.restoreSession({
     sessionId: 's1', runStatus: 'running',
-    runtimeFacts: { ledger: { settled: [], dispatchStarted: ['mreq-r1-1'] } },
+    runtimeFacts: { originalDeadlineAt: FUTURE(), ledger: { settled: [], dispatchStarted: ['mreq-r1-1'] } },
   });
   assert.ok(ledgerBad.reasons.includes('LEDGER_DISPATCH_UNSETTLED'));
   const journalBad = manager.restoreSession({
     sessionId: 's1', runStatus: 'running',
-    runtimeFacts: { journal: [{ invocationId: 'inv-1', status: 'started' }] },
+    runtimeFacts: { originalDeadlineAt: FUTURE(), journal: [{ invocationId: 'inv-1', status: 'started' }] },
   });
   assert.ok(journalBad.reasons.includes('TOOL_JOURNAL_UNSETTLED'));
-  const contextBad = manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { contextOk: false } });
+  const contextBad = manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: FUTURE(), contextOk: false } });
   assert.ok(contextBad.reasons.includes('CONTEXT_AUTHORITY_CHANGED'));
 });
 
@@ -173,7 +174,7 @@ test('CP11：Model Turn dispatch_started / response_received 拒绝恢复', (t) 
   const snap = [{ role: 'user', content: 'x' }];
   manager.save({ sessionId: 's1', runId: 'r1', turn: 1, state: 'ready', conversationSnapshot: snap, deadlineAt: FUTURE() });
   store.upsertModelTurn({ requestId: 'mreq-r1-1', sessionId: 's1', runId: 'r1', turn: 1, state: 'dispatch_started' });
-  assert.ok(manager.restoreSession({ sessionId: 's1', runStatus: 'running' }).reasons.includes('MODEL_TURN_DISPATCH_STARTED'));
+  assert.ok(manager.restoreSession({ sessionId: 's1', runStatus: 'running', runtimeFacts: { originalDeadlineAt: FUTURE() } }).reasons.includes('MODEL_TURN_DISPATCH_STARTED'));
 });
 
 test('CP12：Snapshot 超限拒绝保存（不静默截断）', (t) => {

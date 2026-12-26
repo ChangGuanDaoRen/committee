@@ -27,7 +27,7 @@ async function setup(t) {
   const membershipId = c.commands.grantMembership(root, { principalId: 'agent-1', committeeId: seed.committeeId }).payload.membershipId;
   const mandate = c.commands.issueMandate(root, {
     granteePrincipalId: 'agent-1', committeeId: seed.committeeId, membershipId,
-    actions: ['runtime.run.start', 'runtime.run.read', 'runtime.run.events.read', 'runtime.run.resume', 'runtime.run.inspect'],
+    actions: ['runtime.run.start', 'runtime.run.read', 'runtime.run.events.read', 'runtime.run.checkpoint.content.read', 'runtime.run.resume', 'runtime.run.inspect'],
     toolIds: [],
     resourceScope: { resourceTypes: ['committee', 'runtime_adapter', 'runtime_run'], resourceIds: [], dataDomains: [], sourceIds: [] },
     constraints: { maxRisk: 'medium', maxInvocationMs: 30000, maxOutputBytes: 1048576, networkAllowed: false },
@@ -89,4 +89,14 @@ test('RA5：调用者伪造 runtimeFacts / expected / runStatus 不改变实际�
   assert.deepEqual(a.reasons, b.reasons);
   assert.equal(b.mode, 'quarantine');
   assert.ok(b.reasons.includes('RUN_COMPLETED'));
+});
+
+test('RA6：调用者传入 deadlineAt / authorizedDeadlineAt 不能延长原 Run Deadline', async (t) => {
+  const { c, agent, sessionId } = await setup(t);
+  const real = await c.agentSessions.inspectRecoveryEligibility(agent, { sessionId });
+  const forged = await c.agentSessions.inspectRecoveryEligibility(agent, {
+    sessionId, deadlineAt: Date.now() + 999999999, authorizedDeadlineAt: Date.now() + 999999999,
+    runtimeFacts: { originalDeadlineAt: Date.now() + 999999999 },
+  });
+  assert.deepEqual(forged.reasons, real.reasons);
 });
