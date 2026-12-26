@@ -74,9 +74,25 @@ Chair ≠ Authority、层级不隐式继承、Resolution 不自动签发 Mandate
 
 - 分支：`feat/poc-13-organization-model`
 - 基线：`0f5c0e5094ca40884a3ffacec5bdb981efa31d8a`
-- 代码完成 HEAD：见本文件提交后的 `docs(poc-13)` 提交说明回填（后续仅文档回填提交，不改变代码）。
+- 提交：
+  - `493ee51` feat(poc-13): materialize organization model entities and cross-domain relations
+  - `00ba411` test(poc-13): add organization model entity, relation and resolution tests
+  - `6eabb42` docs(poc-13): report, runbook, security audit, ADR-158..160, demo and CI
+- 代码完成 HEAD：`6eabb42`（后续仅文档回填提交，不改变代码）
 
-（CI 运行链接与 Job 结论在推送后回填。）
+POC-12.2 非 Docker Workflow（`6eabb42`）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51924077515
+
+| Job | 结果 | 链接 |
+|---|---|---|
+| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51924077515/job/160537928228 |
+| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51924077515/job/160537928300 |
+| Docker scope notice | success（仅范围声明） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51924077515/job/160537928042 |
+
+POC-09 CI（Docker，`6eabb42`）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51924077493
+- Windows platform (DPAPI)：**success**
+- Linux unit + integration：**failure**（既有 Docker 相关单测失败保留：DW9/DW10 错误映射）
+- Linux Docker (real containers)：**failure**（真实隔离失败保留：DNS 未隔离、`/proc/1/root/etc/shadow` 可见、Root Filesystem UNKNOWN）
+- 未修绿、未跳过、未放宽断言。
 
 ## 七、已完成但仅 Fake Provider 验证 / 历史不可验证 / 仍未验证 / 已知失败
 
