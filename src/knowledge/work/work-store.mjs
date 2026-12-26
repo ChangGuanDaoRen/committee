@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import { openDatabase } from '../../persistence/database-adapter.mjs';
 import { canonicalJson } from '../../persistence/canonical-json.mjs';
 
-export const WORK_DB_SCHEMA_VERSION = 5;
+export const WORK_DB_SCHEMA_VERSION = 6;
 
 export const WORK_STATUS = Object.freeze({
   DRAFT: 'draft',
@@ -144,6 +144,8 @@ function schemaStatements() {
        snapshot_id TEXT PRIMARY KEY,
        work_id TEXT NOT NULL,
        evidence_hash TEXT NOT NULL,
+       snapshot_hash TEXT,
+       event_id TEXT,
        snapshot_json TEXT NOT NULL,
        created_at TEXT NOT NULL
      )`,
@@ -199,6 +201,9 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
   if (reviewCols.size > 0 && !reviewCols.has('snapshot_json')) {
     db.exec(`ALTER TABLE work_review ADD COLUMN snapshot_json TEXT`);
   }
+  const evidenceCols = new Set(db.all('PRAGMA table_info(work_evidence_snapshot)').map((r) => r.name));
+  if (evidenceCols.size > 0 && !evidenceCols.has('snapshot_hash')) db.exec('ALTER TABLE work_evidence_snapshot ADD COLUMN snapshot_hash TEXT');
+  if (evidenceCols.size > 0 && !evidenceCols.has('event_id')) db.exec('ALTER TABLE work_evidence_snapshot ADD COLUMN event_id TEXT');
   db.transaction(() => {
     for (const sql of filterStatements(schemaStatements())) db.exec(sql);
     for (const sql of appendOnlyTriggers()) db.exec(sql);
@@ -275,21 +280,40 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
     return db.all('SELECT review_id FROM work_review WHERE work_id = ? ORDER BY created_at ASC, rowid ASC', workId).map((r) => getReview(r.review_id));
   }
 
-  function insertEvidenceSnapshot({ snapshotId, workId, evidenceHash, snapshot, createdAt }) {
+  function insertEvidenceSnapshot({ snapshotId, workId, evidenceHash, snapshotHash, eventId = null, snapshot, createdAt }) {
+    const fullHash = snapshotHash ?? sha256(canonicalJson(snapshot));
     db.run(
-      `INSERT INTO work_evidence_snapshot (snapshot_id, work_id, evidence_hash, snapshot_json, created_at)
-       VALUES (?,?,?,?,?)`,
-      snapshotId, workId, evidenceHash, canonicalJson(snapshot), createdAt,
+      `INSERT INTO work_evidence_snapshot (snapshot_id, work_id, evidence_hash, snapshot_hash, event_id, snapshot_json, created_at)
+       VALUES (?,?,?,?,?,?,?)`,
+      snapshotId, workId, evidenceHash, fullHash, eventId, canonicalJson(snapshot), createdAt,
     );
     return getEvidenceSnapshot(snapshotId);
   }
 
+  /** Snapshot + Event 必须同一事务；失败整体回滚。 */
+  function insertEvidenceSnapshotWithEvent({ snapshotId, workId, evidenceHash, snapshotHash, snapshot, createdAt, event }) {
+    return db.transaction(() => {
+      const eventId = event?.eventId ?? `wev-${crypto.randomBytes(10).toString('hex')}`;
+      const record = insertEvidenceSnapshot({
+        snapshotId, workId, evidenceHash, snapshotHash, eventId, snapshot, createdAt,
+      });
+      appendEvent({ ...event, eventId });
+      return record;
+    });
+  }
+
   function getEvidenceSnapshot(snapshotId) {
     const r = db.get('SELECT * FROM work_evidence_snapshot WHERE snapshot_id = ?', snapshotId);
-    return r ? {
+    if (!r) return null;
+    const snapshot = JSON.parse(r.snapshot_json);
+    const expectedSnapshotHash = sha256(canonicalJson(snapshot));
+    return {
       snapshotId: r.snapshot_id, workId: r.work_id, evidenceHash: r.evidence_hash,
-      snapshot: JSON.parse(r.snapshot_json), createdAt: r.created_at,
-    } : null;
+      snapshotHash: r.snapshot_hash ?? expectedSnapshotHash,
+      snapshotHashValid: (r.snapshot_hash ?? expectedSnapshotHash) === expectedSnapshotHash,
+      eventId: r.event_id ?? null,
+      snapshot, createdAt: r.created_at,
+    };
   }
 
   function latestEvidenceSnapshot(workId) {
@@ -449,7 +473,7 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
     insertManifest, getManifest, listManifests,
     addLink, listLinks,
     insertReview, insertReviewWithEvent, getReview, listReviews,
-    insertEvidenceSnapshot, getEvidenceSnapshot, latestEvidenceSnapshot,
+    insertEvidenceSnapshot, insertEvidenceSnapshotWithEvent, getEvidenceSnapshot, latestEvidenceSnapshot,
     transaction: (fn) => db.transaction(fn),
     rebuildProjection, checkIntegrity, backupTo, close,
     __rawDatabaseForTests: db,

@@ -112,6 +112,7 @@ CREATE TABLE IF NOT EXISTS agent_model_turn (
   action_snapshot_id TEXT,
   action_hash TEXT,
   usage_json TEXT,
+  engine_build_hash TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   settled_at TEXT
@@ -160,6 +161,8 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
   ]) {
     if (!cols.has(name)) db.exec(`ALTER TABLE agent_checkpoint ADD COLUMN ${name} ${type}`);
   }
+  const turnCols = new Set(db.prepare('PRAGMA table_info(agent_model_turn)').all().map((r) => r.name));
+  if (!turnCols.has('engine_build_hash')) db.exec('ALTER TABLE agent_model_turn ADD COLUMN engine_build_hash TEXT');
   db.prepare("INSERT INTO agent_session_meta (key,value) VALUES ('schema_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     .run(String(AGENT_SESSION_SCHEMA_VERSION));
 
@@ -244,24 +247,40 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
 
   // ---- Model Action Snapshot（Append-only）----
 
+  function storeError(code, message) {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+  }
+
   function saveActionSnapshot({
     snapshotId = `act-${crypto.randomBytes(10).toString('hex')}`, requestId, sessionId, runId = null,
     turn, action, responseHash, engineBuildHash = null, createdAt = nowIso(),
   }) {
-    if (typeof requestId !== 'string' || requestId === '') throw new Error('Action Snapshot 需要 requestId');
-    if (typeof sessionId !== 'string' || sessionId === '') throw new Error('Action Snapshot 需要 sessionId');
-    if (!Number.isInteger(turn) || turn < 1) throw new Error('Action Snapshot 需要合法 turn');
-    if (!action || typeof action !== 'object' || typeof action.type !== 'string') throw new Error('Action Snapshot 需要合法 Action');
-    if (typeof responseHash !== 'string' || !/^[0-9a-f]{64}$/.test(responseHash)) throw new Error('Action Snapshot 需要合法 responseHash');
+    if (typeof requestId !== 'string' || requestId === '') throw storeError('ACTION_SNAPSHOT_INVALID', 'Action Snapshot 需要 requestId');
+    if (typeof sessionId !== 'string' || sessionId === '') throw storeError('ACTION_SNAPSHOT_INVALID', 'Action Snapshot 需要 sessionId');
+    if (!Number.isInteger(turn) || turn < 1) throw storeError('ACTION_SNAPSHOT_INVALID', 'Action Snapshot 需要合法 turn');
+    if (!action || typeof action !== 'object' || typeof action.type !== 'string') throw storeError('ACTION_SNAPSHOT_INVALID', 'Action Snapshot 需要合法 Action');
+    if (typeof responseHash !== 'string' || !/^[0-9a-f]{64}$/.test(responseHash)) throw storeError('ACTION_SNAPSHOT_INVALID', 'Action Snapshot 需要合法 responseHash');
     const actionJson = canonicalJson(action);
     const actionHash = sha256(actionJson);
     db.exec('BEGIN IMMEDIATE');
     try {
       const prior = db.prepare('SELECT * FROM agent_action_snapshot WHERE request_id=?').get(requestId);
       if (prior) {
+        // 所有不可变绑定字段必须一致；任何不一致都不得当作 Replay 成功。
+        const conflicts = [];
+        if (prior.snapshot_id !== snapshotId) conflicts.push('snapshotId');
+        if (prior.session_id !== sessionId) conflicts.push('sessionId');
+        if ((prior.run_id ?? null) !== (runId ?? null)) conflicts.push('runId');
+        if (Number(prior.turn) !== turn) conflicts.push('turn');
+        if (prior.action_type !== action.type) conflicts.push('actionType');
+        if (prior.action_hash !== actionHash) conflicts.push('actionHash');
+        if (prior.response_hash !== responseHash) conflicts.push('responseHash');
+        if ((prior.engine_build_hash ?? null) !== (engineBuildHash ?? null)) conflicts.push('engineBuildHash');
         db.exec('COMMIT');
-        if (prior.action_hash !== actionHash || prior.session_id !== sessionId) {
-          throw new Error(`Action Snapshot 冲突：${requestId}`);
+        if (conflicts.length > 0) {
+          throw storeError('ACTION_SNAPSHOT_CONFLICT', `Action Snapshot 不可变绑定冲突：${requestId}（${conflicts.join(',')}）`);
         }
         return rowToActionSnapshot(prior);
       }
@@ -300,39 +319,68 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
 
   // ---- Model Turn State（持久化状态机）----
 
+  const TURN_TRANSITIONS = Object.freeze({
+    prepared: ['dispatch_started', 'failed', 'outcome_unknown'],
+    dispatch_started: ['response_received', 'failed', 'outcome_unknown'],
+    response_received: ['action_persisted', 'failed', 'outcome_unknown'],
+    action_persisted: ['action_applied', 'settled', 'failed', 'outcome_unknown'],
+    action_applied: ['settled', 'failed', 'outcome_unknown'],
+    settled: [],
+    failed: [],
+    outcome_unknown: [],
+  });
+
   function upsertModelTurn({
     requestId, sessionId, runId = null, turn, state,
     providerResultState = null, responseRef = null, responseHash = null,
     actionSnapshotId = null, actionHash = null, usage = null, settledAt = null,
+    engineBuildHash = null,
   }) {
-    if (typeof requestId !== 'string' || requestId === '') throw new Error('Model Turn 需要 requestId');
-    if (!MODEL_TURN_STATES.includes(state)) throw new Error(`非法 Model Turn 状态：${state}`);
+    if (typeof requestId !== 'string' || requestId === '') throw storeError('MODEL_TURN_INVALID', 'Model Turn 需要 requestId');
+    if (!MODEL_TURN_STATES.includes(state)) throw storeError('MODEL_TURN_INVALID', `非法 Model Turn 状态：${state}`);
     const at = nowIso();
     const existing = getModelTurn(requestId);
     if (!existing) {
+      // 首次出现：直接记录当前已知状态；之后的更新受严格状态机约束。
       db.prepare(`INSERT INTO agent_model_turn
         (request_id, session_id, run_id, turn, state, provider_result_state, response_ref, response_hash,
-         action_snapshot_id, action_hash, usage_json, created_at, updated_at, settled_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+         action_snapshot_id, action_hash, usage_json, engine_build_hash, created_at, updated_at, settled_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         requestId, sessionId, runId, turn, state, providerResultState, responseRef, responseHash,
-        actionSnapshotId, actionHash, usage === null ? null : canonicalJson(usage), at, at, settledAt,
+        actionSnapshotId, actionHash, usage === null ? null : canonicalJson(usage),
+        engineBuildHash, at, at, settledAt,
       );
       return getModelTurn(requestId);
     }
-    // 状态单调推进：后到达的旧事件（异步事件泵）不能把状态回退
-    const rank = { prepared: 0, dispatch_started: 1, response_received: 2, action_persisted: 3, action_applied: 4, settled: 5, failed: 6, outcome_unknown: 6 };
-    const nextRank = rank[state] ?? 0;
-    const existingRank = rank[existing.state] ?? 0;
-    const effectiveState = (existing.state === 'settled' || existing.state === 'failed' || existing.state === 'outcome_unknown')
-      ? existing.state
-      : (nextRank >= existingRank ? state : existing.state);
+    // 不可变绑定：任何身份字段变化都拒绝
+    const conflicts = [];
+    if (existing.sessionId !== sessionId) conflicts.push('sessionId');
+    if ((existing.runId ?? null) !== (runId ?? null)) conflicts.push('runId');
+    if (Number(existing.turn) !== turn) conflicts.push('turn');
+    if (engineBuildHash !== null && existing.engineBuildHash !== null && existing.engineBuildHash !== engineBuildHash) conflicts.push('engineBuildHash');
+    if (conflicts.length > 0) {
+      throw storeError('MODEL_TURN_CONFLICT', `Model Turn 不可变绑定冲突：${requestId}（${conflicts.join(',')}）`);
+    }
+    if (state === existing.state) return existing;
+    const allowed = TURN_TRANSITIONS[existing.state] ?? [];
+    if (!allowed.includes(state)) {
+      const RANK = { prepared: 0, dispatch_started: 1, response_received: 2, action_persisted: 3, action_applied: 4, settled: 5, failed: 6, outcome_unknown: 6 };
+      const terminal = ['settled', 'failed', 'outcome_unknown'].includes(existing.state);
+      // 迟到的旧事件（rank 更低）不回退状态，也不覆盖终态；非法前进/终态改写仍抛错。
+      if (!terminal && (RANK[state] ?? 0) < (RANK[existing.state] ?? 0)) return existing;
+      if (terminal) {
+        throw storeError('MODEL_TURN_TERMINAL', `Model Turn 已终态（${existing.state}），拒绝改为 ${state}：${requestId}`);
+      }
+      throw storeError('MODEL_TURN_INVALID_TRANSITION', `非法 Model Turn 状态转移：${existing.state} → ${state}（${requestId}）`);
+    }
     db.prepare(`UPDATE agent_model_turn SET state=?, provider_result_state=COALESCE(?, provider_result_state),
       response_ref=COALESCE(?, response_ref), response_hash=COALESCE(?, response_hash),
       action_snapshot_id=COALESCE(?, action_snapshot_id), action_hash=COALESCE(?, action_hash),
-      usage_json=COALESCE(?, usage_json), updated_at=?, settled_at=COALESCE(?, settled_at)
+      usage_json=COALESCE(?, usage_json), engine_build_hash=COALESCE(?, engine_build_hash),
+      updated_at=?, settled_at=COALESCE(?, settled_at)
       WHERE request_id=?`).run(
-      effectiveState, providerResultState, responseRef, responseHash, actionSnapshotId, actionHash,
-      usage === null ? null : canonicalJson(usage), at, settledAt, requestId,
+      state, providerResultState, responseRef, responseHash, actionSnapshotId, actionHash,
+      usage === null ? null : canonicalJson(usage), engineBuildHash, at, settledAt, requestId,
     );
     return getModelTurn(requestId);
   }
@@ -342,6 +390,7 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
       requestId: row.request_id, sessionId: row.session_id, runId: row.run_id, turn: row.turn,
       state: row.state, providerResultState: row.provider_result_state, responseRef: row.response_ref,
       responseHash: row.response_hash, actionSnapshotId: row.action_snapshot_id, actionHash: row.action_hash,
+      engineBuildHash: row.engine_build_hash ?? null,
       usage: row.usage_json ? JSON.parse(row.usage_json) : null,
       createdAt: row.created_at, updatedAt: row.updated_at, settledAt: row.settled_at,
     };

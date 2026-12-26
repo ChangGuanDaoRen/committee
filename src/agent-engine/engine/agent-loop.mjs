@@ -38,23 +38,66 @@ export function createAgentLoop({
   async function run({ runId, sessionId, task, agent = {}, sources = [], history = [], budget = {}, signal = null, engineBuildHash = null, resumeFrom = null } = {}) {
     const state = createExecutionStateMachine();
     const startedAt = now();
-    const deadlineAt = Number.isFinite(budget.deadlineAt) ? budget.deadlineAt : startedAt + Math.min(Number(budget.maxWallClockMs ?? cfg.maxWallClockMs), cfg.maxWallClockMs);
-    const maxTurns = Math.min(Number(budget.maxAgentTurns ?? cfg.maxAgentTurns), cfg.maxAgentTurns);
-    const maxModelRequests = Math.min(Number(budget.maxModelRequests ?? cfg.maxModelRequests), cfg.maxModelRequests);
-    const maxToolInvocations = Math.min(Number(budget.maxToolInvocations ?? cfg.maxToolInvocations), cfg.maxToolInvocations);
+    // POC-12.6：恢复时不得通过新的 Budget 延长 Deadline 或扩大预算。
+    const callerMaxWallClock = Math.min(Number(budget.maxWallClockMs ?? cfg.maxWallClockMs), cfg.maxWallClockMs);
+    const callerDeadline = Number.isFinite(budget.deadlineAt) ? budget.deadlineAt : startedAt + callerMaxWallClock;
+    let deadlineAt = callerDeadline;
+    let maxTurns = Math.min(Number(budget.maxAgentTurns ?? cfg.maxAgentTurns), cfg.maxAgentTurns);
+    let maxModelRequests = Math.min(Number(budget.maxModelRequests ?? cfg.maxModelRequests), cfg.maxModelRequests);
+    let maxToolInvocations = Math.min(Number(budget.maxToolInvocations ?? cfg.maxToolInvocations), cfg.maxToolInvocations);
+    if (resumeFrom) {
+      // 恢复必须携带原始 Deadline 与预算快照；缺失即拒绝恢复。
+      if (!Number.isFinite(resumeFrom.deadlineAt)) {
+        throw new AgentEngineError('恢复缺少原始 Deadline，拒绝继续', { code: ENGINE_ERROR.CHECKPOINT_INVALID });
+      }
+      if (resumeFrom.deadlineAt <= startedAt) {
+        throw new AgentEngineError('恢复时原始 Deadline 已过期', { code: ENGINE_ERROR.BUDGET_EXHAUSTED });
+      }
+      if (!resumeFrom.budget || typeof resumeFrom.budget !== 'object') {
+        throw new AgentEngineError('恢复缺少预算快照，拒绝继续', { code: ENGINE_ERROR.CHECKPOINT_INVALID });
+      }
+      if (engineBuildHash && resumeFrom.engineBuildHash && resumeFrom.engineBuildHash !== engineBuildHash) {
+        throw new AgentEngineError('恢复 Engine Build Hash 不一致', { code: ENGINE_ERROR.CHECKPOINT_INVALID });
+      }
+      if (runId && resumeFrom.runId && resumeFrom.runId !== runId) {
+        throw new AgentEngineError('恢复 Run ID 不一致', { code: ENGINE_ERROR.CHECKPOINT_INVALID });
+      }
+      if (sessionId && resumeFrom.sessionId && resumeFrom.sessionId !== sessionId) {
+        throw new AgentEngineError('恢复 Session ID 不一致', { code: ENGINE_ERROR.CHECKPOINT_INVALID });
+      }
+      // 有效 Deadline = min(原始 Run Deadline, Checkpoint Deadline, 当前调用方 Deadline)
+      deadlineAt = Math.min(callerDeadline, resumeFrom.deadlineAt);
+      maxTurns = Math.min(maxTurns, Number(resumeFrom.budget.maxAgentTurns ?? maxTurns));
+      maxModelRequests = Math.min(maxModelRequests, Number(resumeFrom.budget.maxModelRequests ?? maxModelRequests));
+      maxToolInvocations = Math.min(maxToolInvocations, Number(resumeFrom.budget.maxToolInvocations ?? maxToolInvocations));
+    }
     const emitted = [];
     let turn = Number(resumeFrom?.turn ?? 0);
-    let modelRequests = Array.isArray(resumeFrom?.settledModelRequestIds) ? resumeFrom.settledModelRequestIds.length : 0;
-    let toolInvocations = Array.isArray(resumeFrom?.completedToolCallIds) ? resumeFrom.completedToolCallIds.length : 0;
+    const resumeSettled = Array.isArray(resumeFrom?.settledModelRequestIds) ? resumeFrom.settledModelRequestIds : [];
+    const resumeUnsettled = Array.isArray(resumeFrom?.unsettledRequestIds) ? resumeFrom.unsettledRequestIds : [];
+    const resumeCompletedTools = Array.isArray(resumeFrom?.completedToolCallIds) ? resumeFrom.completedToolCallIds : [];
+    const resumePendingTools = Array.isArray(resumeFrom?.pendingToolInvocationIds) ? resumeFrom.pendingToolInvocationIds : [];
+    const budgetSnapshot = resumeFrom?.budget ?? {};
+    // 已消耗预算：已完成 + 未结算 + Pending（UNKNOWN 以 pending 计入，不释放）
+    let modelRequests = Math.max(
+      resumeSettled.length + resumeUnsettled.length,
+      Number.isFinite(budgetSnapshot.usedModelRequests) ? budgetSnapshot.usedModelRequests : 0,
+    );
+    let toolInvocations = Math.max(
+      resumeCompletedTools.length + resumePendingTools.length,
+      Number.isFinite(budgetSnapshot.usedToolInvocations) ? budgetSnapshot.usedToolInvocations : 0,
+    );
     const toolResults = [...(resumeFrom?.toolResults ?? [])];
-    const completedToolCallIds = [...(resumeFrom?.completedToolCallIds ?? [])];
+    const completedToolCallIds = [...resumeCompletedTools];
     const toolInvocationRefs = [...(resumeFrom?.toolInvocationRefs ?? [])];
     const toolCallInvocations = [...(resumeFrom?.toolCallInvocations ?? [])];
-    const settledModelRequestIds = [...(resumeFrom?.settledModelRequestIds ?? [])];
-    let unsettledModelRequestIds = [];
-    const pendingToolInvocationIds = [];
+    const settledModelRequestIds = [...resumeSettled];
+    let unsettledModelRequestIds = [...resumeUnsettled];
+    const pendingToolInvocationIds = [...resumePendingTools];
     const conversation = [...(resumeFrom?.conversation ?? history)];
     let pendingAction = resumeFrom?.pendingAction ? { ...resumeFrom.pendingAction } : null;
+    let activeActionSnapshot = null;
+    if (pendingAction?.snapshotId) activeActionSnapshot = { snapshotId: pendingAction.snapshotId, actionHash: pendingAction.actionHash ?? null, responseHash: pendingAction.responseHash ?? null };
     if (pendingAction) turn = Math.max(turn, Number(pendingAction.turn ?? turn));
     let resumedFromStore = Boolean(resumeFrom);
 
@@ -91,10 +134,13 @@ export function createAgentLoop({
         pendingToolInvocationIds: [...pendingToolInvocationIds],
         pendingAction: extra.pendingAction !== undefined ? extra.pendingAction : pendingAction,
         actionSnapshot: extra.actionSnapshot ?? null,
-        actionSnapshotId: extra.actionSnapshot?.snapshotId ?? null,
-        actionHash: extra.actionSnapshot?.actionHash ?? null,
-        responseHash: extra.actionSnapshot?.responseHash ?? null,
-        budgetSnapshot: { maxModelRequests, maxToolInvocations, maxAgentTurns: maxTurns, deadlineAt },
+        actionSnapshotId: extra.actionSnapshot?.snapshotId ?? activeActionSnapshot?.snapshotId ?? null,
+        actionHash: extra.actionSnapshot?.actionHash ?? activeActionSnapshot?.actionHash ?? null,
+        responseHash: extra.actionSnapshot?.responseHash ?? activeActionSnapshot?.responseHash ?? null,
+        budgetSnapshot: {
+          maxModelRequests, maxToolInvocations, maxAgentTurns: maxTurns, deadlineAt,
+          usedModelRequests: modelRequests, usedToolInvocations: toolInvocations,
+        },
         deadlineAt, engineBuildHash, phase,
       };
       await checkpoint(payload);
@@ -149,6 +195,7 @@ export function createAgentLoop({
           const snapshotId = `act-${sha256(`${runId}:${requestId}`).slice(0, 20)}`;
           conversation.push({ role: 'assistant', content: JSON.stringify(action) });
           pendingAction = { requestId, turn, action, actionHash, snapshotId, responseHash };
+          activeActionSnapshot = { snapshotId, actionHash, responseHash };
           settledModelRequestIds.push(requestId);
           unsettledModelRequestIds = [];
           emit('AgentModelResponseReceived', { turn, requestId, finishReason: result.response.finishReason, usage: result.response.usage, parseError: false, responseHash });
@@ -167,7 +214,8 @@ export function createAgentLoop({
         if (action.type === 'final') {
           state.transition('completed');
           pendingAction = null;
-          await saveCheckpoint('completed', { pendingAction: null });
+          await saveCheckpoint('completed', { pendingAction: null, actionSnapshot: activeActionSnapshot });
+          activeActionSnapshot = null;
           emit('AgentRunCompleted', { turn, modelRequests, toolInvocations, text: action.text });
           return { status: 'completed', text: action.text, turn, modelRequests, toolInvocations, toolResults, events: emitted, stateHistory: state.history };
         }
@@ -178,7 +226,8 @@ export function createAgentLoop({
           state.transition('continuing');
           conversation.push({ role: 'user', content: 'Continue the task.' });
           pendingAction = null;
-          await saveCheckpoint('after_continue', { pendingAction: null });
+          await saveCheckpoint('after_continue', { pendingAction: null, actionSnapshot: activeActionSnapshot });
+          activeActionSnapshot = null;
           context = contextBuilder.build({ task, agent, allowedSources: task.allowedSources ?? [], sources, history: conversation, toolResults, remainingBudget: { maxModelRequests: maxModelRequests - modelRequests, maxToolInvocations: maxToolInvocations - toolInvocations } });
           continue;
         }
@@ -204,7 +253,7 @@ export function createAgentLoop({
           if (!toolCallInvocations.some((x) => x.toolCallId === toolCallId)) {
             toolCallInvocations.push({ toolCallId, invocationId });
           }
-          await saveCheckpoint('before_tool_call', { pendingAction });
+          await saveCheckpoint('before_tool_call', { pendingAction, actionSnapshot: activeActionSnapshot });
           emit('AgentToolCallRequested', { turn, toolId: call.toolId, callId: toolCallId, toolCallId, invocationId });
 
           let raw = null;
@@ -255,7 +304,8 @@ export function createAgentLoop({
           emit('AgentToolResultReceived', { turn, toolId: call.toolId, toolCallId, invocationId: effectiveInvocationId, ok: true, outcome: normalized.outcome });
           pendingAction = null;
           // 关键：Tool 结果完整落盘后才进入下一轮上下文
-          await saveCheckpoint('after_tool_result', { pendingAction: null });
+          await saveCheckpoint('after_tool_result', { pendingAction: null, actionSnapshot: activeActionSnapshot });
+          activeActionSnapshot = null;
           state.transition('continuing');
           context = contextBuilder.build({ task, agent, allowedSources: task.allowedSources ?? [], sources, history: conversation, toolResults, remainingBudget: { maxModelRequests: maxModelRequests - modelRequests, maxToolInvocations: maxToolInvocations - toolInvocations } });
           continue;

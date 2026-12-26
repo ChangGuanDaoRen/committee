@@ -594,6 +594,7 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
         try {
           onAgentEvent({ runId, sessionId: raw.payload?.event?.sessionId ?? null, event: raw.payload?.event ?? null });
         } catch (error) {
+          if (process.env.DEBUG_AGENT_EVENT) console.error('DEBUG agent event persist', error);
           appendRunEvent({ runId, eventType: 'RunOutcomeUnknown', adapterId: record.adapterId,
             payload: { errorCode: 'AGENT_SESSION_PERSIST_FAILED', detail: String(error?.message ?? error).slice(0, 200) },
             idempotencyKey: `agent-session-failure:${runId}` });
@@ -605,6 +606,7 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
         try {
           onAgentEvent({ runId, sessionId: raw.payload?.checkpoint?.sessionId ?? null, checkpoint: raw.payload?.checkpoint ?? null });
         } catch (error) {
+          if (process.env.DEBUG_AGENT_EVENT) console.error('DEBUG checkpoint persist', error);
           appendRunEvent({ runId, eventType: 'RunOutcomeUnknown', adapterId: record.adapterId,
             payload: { errorCode: 'AGENT_CHECKPOINT_PERSIST_FAILED', detail: String(error?.message ?? error).slice(0, 200) },
             idempotencyKey: `agent-checkpoint-failure:${runId}` });

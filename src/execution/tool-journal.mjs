@@ -129,6 +129,11 @@ export function openToolJournal({ file, busyTimeoutMs = 5000 } = {}) {
     return rows.map(rowToInvocation);
   }
 
+  /** 完整读取全部 Invocation（无分页截断）；供 Evidence / Recovery 使用。 */
+  function listAllInvocations() {
+    return db.all('SELECT * FROM tool_journal_invocation ORDER BY created_at ASC, rowid ASC').map(rowToInvocation);
+  }
+
   function rebuildProjection() {
     return db.transaction(() => {
       db.exec('DELETE FROM tool_journal_invocation');
@@ -163,6 +168,7 @@ export function openToolJournal({ file, busyTimeoutMs = 5000 } = {}) {
     readAllEvents,
     getInvocation,
     listInvocations,
+    listAllInvocations,
     rebuildProjection,
     checkIntegrity,
     backupTo,

@@ -11,16 +11,20 @@ export function createEngineRegistry({ entries = [] } = {}) {
     register: registerEngine,
     get: (engineId) => ENGINES.get(engineId) ?? null,
     list: () => [...ENGINES.values()],
-    readiness({ sessionStore = null, runtimeEvidence = null, checkpointRecoveryVerified = false } = {}) {
+    readiness({ sessionStore = null, runtimeEvidence = null, evidenceSummary = null } = {}) {
       const engine = ENGINES.get(NATIVE_ENGINE_ID) ?? null;
       let sessionCount = 0;
       let checkpointCount = 0;
       let integrityOk = false;
+      let eventCount = 0;
+      let actionSnapshotCount = 0;
       if (sessionStore) {
         try {
           const integrity = sessionStore.checkIntegrity();
           sessionCount = integrity.sessionCount;
           integrityOk = integrity.ok === true;
+          eventCount = integrity.eventCount ?? 0;
+          actionSnapshotCount = integrity.actionSnapshotCount ?? 0;
           checkpointCount = sessionStore.listSessions({ limit: 1000 }).filter((s) => s.lastCheckpointId).length;
         } catch { /* 不可用 */ }
       }
@@ -34,10 +38,13 @@ export function createEngineRegistry({ entries = [] } = {}) {
         committee_native_engine_readiness: engine ? 'registered' : 'missing',
         agent_loop_readiness: sessionCount > 0 ? 'execution_evidence_present' : 'not_verified',
         session_persistence_readiness: sessionCount > 0 && integrityOk ? 'store_integrity_verified' : 'not_verified',
-        checkpoint_recovery_readiness: checkpointCount > 0 && checkpointRecoveryVerified ? 'verified' : 'not_verified',
+        checkpoint_recovery_readiness: checkpointCount > 0 ? 'evidence_available' : 'not_verified',
+        action_persistence_readiness: actionSnapshotCount > 0 ? 'action_snapshot_evidence_present' : 'not_verified',
+        context_provenance_readiness: (evidenceSummary?.workEvidenceCount ?? 0) > 0 ? 'source_verification_evidence_present' : 'not_verified',
+        work_evidence_readiness: (evidenceSummary?.workEvidenceCount ?? 0) > 0 ? 'finalization_evidence_present' : 'not_verified',
         runtime_execution_readiness: runtimeVerified ? 'verified' : 'not_verified',
         production_readiness: 'not_ready',
-        details: { sessionCount, checkpointCount, integrityOk, runtimeVerified },
+        details: { sessionCount, checkpointCount, eventCount, actionSnapshotCount, integrityOk, runtimeVerified, evidenceSummary: evidenceSummary ?? null },
       };
     },
   });

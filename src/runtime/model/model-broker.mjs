@@ -301,6 +301,16 @@ export function createModelBroker({
     for (const key of [...completed.keys()]) if (key.startsWith(`${runId}::`)) completed.delete(key);
   }
   function snapshotLedger(runId) { return ledgers.get(runId)?.snapshot() ?? null; }
+  /** 从持久层读取 Run 的 Usage Ledger 快照（不派发模型请求）；损坏/读取失败抛出。 */
+  function loadSnapshot(runId) {
+    if (typeof loadLedger !== 'function') return null;
+    const loaded = loadLedger(runId);
+    if (!loaded || loaded.status === 'missing') return null;
+    if (loaded.status === 'corrupt' || loaded.status === 'read_failed') {
+      throw new ModelError('Model Usage Ledger 不可读', { code: 'LEDGER_CORRUPT', details: { runId } });
+    }
+    return loaded.status === 'ok' ? loaded.snapshot : loaded;
+  }
 
-  return Object.freeze({ handleRequest, getBudgetStatus, getUsageLedger, releaseRun, snapshotLedger, DEFAULT_RUN_BUDGET });
+  return Object.freeze({ handleRequest, getBudgetStatus, getUsageLedger, releaseRun, snapshotLedger, loadSnapshot, DEFAULT_RUN_BUDGET });
 }

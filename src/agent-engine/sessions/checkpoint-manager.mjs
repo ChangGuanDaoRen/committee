@@ -31,6 +31,27 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
     if (!checkpoint.engineBuildHash) reasons.push('CHECKPOINT_ENGINE_BUILD_MISSING');
     else if (engineBuild && checkpoint.engineBuildHash !== engineBuild) reasons.push('ENGINE_BUILD_MISMATCH');
 
+    // ---- Parent Runtime 事实（调用者不可伪造）----
+    if (runtimeFacts) {
+      if (runtimeFacts.runMissing) reasons.push('RUN_NOT_FOUND');
+      if (runtimeFacts.sessionRunMismatch) reasons.push('SESSION_RUN_MISMATCH');
+      if (runtimeFacts.ledgerUnavailable) reasons.push('LEDGER_UNAVAILABLE');
+      if (runtimeFacts.journalUnavailable) reasons.push('TOOL_JOURNAL_UNAVAILABLE');
+      if (runtimeFacts.contextUnavailable) reasons.push('CONTEXT_AUTHORITY_UNAVAILABLE');
+      if (runtimeFacts.contextOk === false) reasons.push('CONTEXT_AUTHORITY_CHANGED');
+      if (runtimeFacts.contextManifestHash && checkpoint.contextManifestHash
+        && runtimeFacts.contextManifestHash !== checkpoint.contextManifestHash) reasons.push('CONTEXT_MANIFEST_MISMATCH');
+      if (runtimeFacts.contextEngineBuildHash && checkpoint.engineBuildHash
+        && runtimeFacts.contextEngineBuildHash !== checkpoint.engineBuildHash) reasons.push('ENGINE_BUILD_MISMATCH');
+      if (runtimeFacts.runStatus === 'outcome_unknown' && !reasons.includes('RUN_OUTCOME_UNKNOWN')) reasons.push('RUN_OUTCOME_UNKNOWN');
+      if (['cancelled', 'completed', 'failed'].includes(runtimeFacts.runStatus)) {
+        const code = `RUN_${String(runtimeFacts.runStatus).toUpperCase()}`;
+        if (!reasons.includes(code)) reasons.push(code);
+      }
+      if (Number.isFinite(runtimeFacts.originalDeadlineAt) && Number.isFinite(checkpoint.deadlineAt)
+        && checkpoint.deadlineAt > runtimeFacts.originalDeadlineAt + 5000) reasons.push('DEADLINE_EXTENDED');
+    }
+
     // 身份 / 业务关系绑定
     if (expected.sessionId && checkpoint.sessionId !== expected.sessionId) reasons.push('SESSION_ID_MISMATCH');
     if (expected.runId && checkpoint.runId !== expected.runId) reasons.push('RUN_ID_MISMATCH');
@@ -64,11 +85,20 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
         if (!checkpoint.pendingAction.action || typeof checkpoint.pendingAction.action !== 'object') reasons.push('PENDING_ACTION_INVALID');
         else if (actionHash && sha256(canonicalJson(checkpoint.pendingAction.action)) !== actionHash) reasons.push('ACTION_HASH_MISMATCH');
       } catch { reasons.push('PENDING_ACTION_INVALID'); }
-      if (checkpoint.actionSnapshotId && typeof store.getActionSnapshotById === 'function') {
+      if (!checkpoint.actionSnapshotId) {
+        reasons.push('ACTION_SNAPSHOT_MISSING');
+      } else if (typeof store.getActionSnapshotById === 'function') {
         const snap = store.getActionSnapshotById(checkpoint.actionSnapshotId);
         if (!snap) reasons.push('ACTION_SNAPSHOT_MISSING');
-        else if (actionHash && snap.actionHash !== actionHash) reasons.push('ACTION_SNAPSHOT_HASH_MISMATCH');
-        else if (snap.requestId !== checkpoint.pendingAction.requestId) reasons.push('ACTION_SNAPSHOT_REQUEST_MISMATCH');
+        else {
+          if (actionHash && snap.actionHash !== actionHash) reasons.push('ACTION_SNAPSHOT_HASH_MISMATCH');
+          if (snap.requestId !== checkpoint.pendingAction.requestId) reasons.push('ACTION_SNAPSHOT_REQUEST_MISMATCH');
+          if (snap.sessionId !== checkpoint.sessionId) reasons.push('ACTION_SNAPSHOT_SESSION_MISMATCH');
+          if ((snap.runId ?? null) !== (checkpoint.runId ?? null)) reasons.push('ACTION_SNAPSHOT_RUN_MISMATCH');
+          if (Number(snap.turn) !== Number(checkpoint.pendingAction.turn ?? checkpoint.pendingActionTurn ?? checkpoint.turn)) reasons.push('ACTION_SNAPSHOT_TURN_MISMATCH');
+          if (checkpoint.engineBuildHash && snap.engineBuildHash && snap.engineBuildHash !== checkpoint.engineBuildHash) reasons.push('ACTION_SNAPSHOT_BUILD_MISMATCH');
+          if (checkpoint.responseHash && snap.responseHash !== checkpoint.responseHash) reasons.push('ACTION_SNAPSHOT_RESPONSE_MISMATCH');
+        }
       }
     }
     if (manifestHash && checkpoint.contextManifestHash && checkpoint.contextManifestHash !== manifestHash) {
@@ -98,13 +128,33 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
     const hasJournalFacts = Boolean(runtimeFacts && Array.isArray(runtimeFacts.journal));
     if ((checkpoint.pendingToolInvocationIds ?? []).length > 0 && !hasJournalFacts) reasons.push('PENDING_TOOL_INVOCATIONS');
 
-    // Model Turn 状态（如果 Store 提供）
+    // Model Turn 状态与完整性（如果 Store 提供）
     if (typeof store.listModelTurns === 'function') {
       const turns = store.listModelTurns(checkpoint.sessionId);
+      const byRequest = new Map(turns.map((t) => [t.requestId, t]));
       for (const turn of turns) {
         if (['dispatch_started', 'response_received', 'outcome_unknown'].includes(turn.state)) {
           reasons.push(`MODEL_TURN_${String(turn.state).toUpperCase()}`);
           break;
+        }
+        if (turn.runId && checkpoint.runId && turn.runId !== checkpoint.runId) reasons.push('MODEL_TURN_RUN_MISMATCH');
+        if (turn.engineBuildHash && checkpoint.engineBuildHash && turn.engineBuildHash !== checkpoint.engineBuildHash) reasons.push('MODEL_TURN_BUILD_MISMATCH');
+      }
+      const expectedRequestIds = new Set([
+        ...(checkpoint.settledModelRequestIds ?? []),
+        ...(checkpoint.unsettledRequestIds ?? []),
+        ...(checkpoint.pendingAction?.requestId ? [checkpoint.pendingAction.requestId] : []),
+      ]);
+      for (const requestId of expectedRequestIds) {
+        if (!byRequest.has(requestId)) reasons.push('MODEL_TURN_MISSING');
+      }
+      if (checkpoint.pendingAction) {
+        const turn = byRequest.get(checkpoint.pendingAction.requestId);
+        if (turn) {
+          if (!['action_persisted', 'action_applied'].includes(turn.state)) reasons.push('MODEL_TURN_STATE_MISMATCH');
+          if (checkpoint.actionSnapshotId && turn.actionSnapshotId && turn.actionSnapshotId !== checkpoint.actionSnapshotId) reasons.push('MODEL_TURN_ACTION_MISMATCH');
+          if (turn.actionHash && checkpoint.pendingAction.actionHash && turn.actionHash !== checkpoint.pendingAction.actionHash) reasons.push('MODEL_TURN_ACTION_MISMATCH');
+          if (turn.responseHash && checkpoint.responseHash && turn.responseHash !== checkpoint.responseHash) reasons.push('MODEL_TURN_RESPONSE_MISMATCH');
         }
       }
       const latest = turns.at(-1);
@@ -131,7 +181,7 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
       if (journal.some((inv) => ['started', 'outcome_unknown'].includes(inv.status ?? inv.outcome))) reasons.push('TOOL_JOURNAL_UNSETTLED');
       if (runtimeFacts.contextOk === false) reasons.push('CONTEXT_AUTHORITY_CHANGED');
     }
-    return { ok: reasons.length === 0, reasons };
+    return { ok: reasons.length === 0, reasons: [...new Set(reasons)] };
   }
 
   function restoreSession({
@@ -146,6 +196,11 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
     });
     if (!validation.ok) return { mode: 'quarantine', canResume: false, reasons: validation.reasons, checkpoint };
     if (!checkpoint.conversationSnapshot) return { mode: 'quarantine', canResume: false, reasons: ['NO_CONVERSATION_SNAPSHOT'], checkpoint };
+    // 有效 Deadline = min(checkpointDeadline, originalRunDeadline, currentAuthorizedDeadline)
+    const deadlineCandidates = [checkpoint.deadlineAt];
+    if (runtimeFacts && Number.isFinite(runtimeFacts.originalDeadlineAt)) deadlineCandidates.push(runtimeFacts.originalDeadlineAt);
+    if (runtimeFacts && Number.isFinite(runtimeFacts.authorizedDeadlineAt)) deadlineCandidates.push(runtimeFacts.authorizedDeadlineAt);
+    const effectiveDeadlineAt = Math.min(...deadlineCandidates);
     return {
       mode: 'resume', canResume: true, reasons: [], checkpoint,
       resumeFrom: {
@@ -165,7 +220,10 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
         actionHash: checkpoint.actionHash,
         responseHash: checkpoint.responseHash,
         budget: checkpoint.budgetSnapshot,
-        deadlineAt: checkpoint.deadlineAt,
+        deadlineAt: effectiveDeadlineAt,
+        checkpointDeadlineAt: checkpoint.deadlineAt,
+        unsettledRequestIds: checkpoint.unsettledRequestIds,
+        pendingToolInvocationIds: checkpoint.pendingToolInvocationIds,
         engineBuildHash: checkpoint.engineBuildHash,
         contextManifestHash: checkpoint.contextManifestHash,
         contextSnapshotHash: checkpoint.contextSnapshotHash,

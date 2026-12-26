@@ -15,6 +15,7 @@
 // 4. 关联 Run 前必须有 manifest；不允许「先跑后补上下文」。
 
 import crypto from 'node:crypto';
+import { canonicalJson } from '../../persistence/canonical-json.mjs';
 import {
   WORK_STATUS, WORK_TRANSITIONS, WORK_ERROR, workError, manifestHashOf,
 } from './work-store.mjs';
@@ -58,7 +59,7 @@ function normalizeCriteria(input = []) {
  * @param {function} [deps.getRunStatus] (runId) => { status } | null（注入运行时查询）
  * @param {function} [deps.now]
  */
-export function createWorkService({ store, getRunStatus = null, artifactVerifier = null, artifactSnapshot = null, toolInvocationLookup = null, sourceVerifier = null, authorizeReview = null, getMembership = null, now = () => Date.now() }) {
+export function createWorkService({ store, getRunStatus = null, artifactVerifier = null, artifactSnapshot = null, toolInvocationLookup = null, modelRequestLookup = null, sourceVerifier = null, authorizeReview = null, getMembership = null, now = () => Date.now() }) {
   function iso() { return new Date(now()).toISOString(); }
 
   function requireWork(workId) {
@@ -380,18 +381,31 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
     return criteria;
   }
 
+  function assertEvidenceAcceptable(evidence, { requireModel = false } = {}) {
+    if (!evidence || !evidence.snapshot) throw workError(WORK_ERROR.EVIDENCE_REQUIRED, '缺少 Evidence Snapshot');
+    const snap = evidence.snapshot;
+    if (evidence.snapshotHash && evidence.snapshotHashValid !== true) {
+      throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Evidence Snapshot Hash 校验失败');
+    }
+    if (snap.manifest && snap.manifest.valid !== true) throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Context Manifest 校验失败');
+    const badSources = (snap.sources ?? []).filter((x) => x.verified !== true);
+    if (badSources.length > 0) throw workError(WORK_ERROR.SOURCE_UNVERIFIED, '来源未通过实时验证', { sources: badSources.map((x) => x.sourceId) });
+    const badArtifacts = (snap.artifacts ?? []).filter((x) => x.valid !== true);
+    if (badArtifacts.length > 0) throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Artifact 实际 Hash/内容校验失败', { artifacts: badArtifacts.map((x) => x.artifactId) });
+    const badRuns = (snap.runs ?? []).filter((x) => x.available !== true || !['completed', 'failed', 'cancelled'].includes(x.status) || x.outcomeUnknown === true);
+    if (badRuns.length > 0) throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Run 证据不可用或含 UNKNOWN', { runs: badRuns.map((x) => x.runId) });
+    if (snap.toolEvidenceAvailable !== true || snap.toolEvidenceTruncated === true) {
+      throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Tool Journal 不可用或被截断');
+    }
+    if (requireModel && snap.modelEvidenceAvailable !== true) {
+      throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Model Request Evidence 不可用');
+    }
+  }
+
   function submitForReview({ workId, actorRef = 'system', evidence = null }) {
     const work = requireWork(workId);
     if (!evidence && typeof sourceVerifier === 'function') {
       throw workError(WORK_ERROR.EVIDENCE_REQUIRED, '必须先用实时来源/成果证据验证（finalizeEvidence）后再提交评审', { workId });
-    }
-    if (evidence) {
-      if (evidence.workId !== workId) throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Evidence Snapshot 不属于该 WorkPackage', { workId });
-      const badSources = (evidence.snapshot?.sources ?? []).filter((x) => x.verified !== true);
-      if (badSources.length > 0) throw workError(WORK_ERROR.SOURCE_UNVERIFIED, `来源未通过实时验证：${badSources.map((x) => `${x.sourceId}(${x.reason})`).join(',')}`, { workId });
-      if (evidence.snapshot?.manifest && evidence.snapshot.manifest.valid !== true) {
-        throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Context Manifest 校验失败', { workId });
-      }
     }
     const runs = store.listLinks(workId, 'run');
     if (runs.length === 0) {
@@ -419,6 +433,10 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
           { workId, runId: link.refId },
         );
       }
+    }
+    if (evidence) {
+      if (evidence.workId !== workId) throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Evidence Snapshot 不属于该 WorkPackage', { workId });
+      assertEvidenceAcceptable(evidence);
     }
     const criteria = evaluateAcceptanceCriteria({ workId, evidence: evidence?.snapshot ?? null });
     const unmet = criteria.filter((c) => c.required && c.status !== 'satisfied' && c.verificationKind !== 'manual_review');
@@ -562,13 +580,34 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       problems.push('TOOL_JOURNAL_UNAVAILABLE');
     }
 
+    // Model Request 事实（若可查询）：Request ID / Turn / Provider / Dispatch / Settlement / Usage / Response Hash / Action Ref
+    let modelEvidenceAvailable = typeof modelRequestLookup === 'function';
+    const modelRequests = [];
+    if (modelEvidenceAvailable) {
+      for (const link of runLinks) {
+        try {
+          for (const turn of modelRequestLookup({ runId: link.refId }) ?? []) {
+            modelRequests.push({
+              runId: link.refId, requestId: turn.requestId, turn: turn.turn,
+              state: turn.state, providerResultState: turn.providerResultState ?? null,
+              responseHash: turn.responseHash ?? null, actionSnapshotId: turn.actionSnapshotId ?? null,
+              usage: turn.usage ?? null,
+            });
+          }
+        } catch {
+          modelEvidenceAvailable = false;
+          problems.push(`MODEL_EVIDENCE_UNAVAILABLE:${link.refId}`);
+        }
+      }
+    }
     const criteriaEvaluation = evaluateCriteriaAgainst(work, { manifestValid, sources, artifacts, runs, toolInvocations, toolEvidenceAvailable });
     const snapshot = {
       schemaVersion: 2,
       workId,
       finalizedAt: iso(),
       manifest: manifest ? { ...manifest, valid: manifestValid } : null,
-      sources, artifacts, runs, toolInvocations, toolEvidenceAvailable,
+      sources, artifacts, runs, toolInvocations, toolEvidenceAvailable, toolEvidenceTruncated: false,
+      modelEvidenceAvailable, modelRequests,
       criteria: {
         definitionHash: criteriaDefinitionHash(work),
         evaluationHash: criteriaDefinitionHash({ ...work, acceptanceCriteria: criteriaEvaluation }),
@@ -588,22 +627,31 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       runs: snapshot.runs.map((x) => ({ runId: x.runId, available: x.available, status: x.status, principalId: x.principalId, membershipId: x.membershipId, committeeId: x.committeeId, engineBuildHash: x.engineBuildHash, outcomeUnknown: x.outcomeUnknown })),
       toolInvocations: snapshot.toolInvocations.map((x) => ({ runId: x.runId, invocationId: x.invocationId, toolId: x.toolId, outcome: x.outcome })).sort((a, b) => String(a.invocationId).localeCompare(String(b.invocationId))),
       toolEvidenceAvailable: snapshot.toolEvidenceAvailable,
-      criteria: { definitionHash: snapshot.criteria.definitionHash, evaluation: snapshot.criteria.evaluation },
+      toolEvidenceTruncated: snapshot.toolEvidenceTruncated,
+      modelEvidenceAvailable: snapshot.modelEvidenceAvailable,
+      modelRequests: snapshot.modelRequests.map((x) => ({ runId: x.runId, requestId: x.requestId, turn: x.turn, state: x.state, responseHash: x.responseHash, actionSnapshotId: x.actionSnapshotId })).sort((a, b) => String(a.requestId).localeCompare(String(b.requestId))),
+      criteria: { definitionHash: snapshot.criteria.definitionHash, evaluation: snapshot.criteria.evaluation.filter((c) => c.verificationKind !== 'manual_review') },
       problems: [...snapshot.problems].sort(),
     };
     const evidenceHash = stableHash(digest);
     const snapshotId = `wev-${crypto.randomBytes(8).toString('hex')}`;
-    store.insertEvidenceSnapshot({ snapshotId, workId, evidenceHash, snapshot, createdAt: iso() });
-    store.appendEvent({
-      eventType: 'WorkEvidenceFinalized', actorRef, occurredAt: iso(),
-      payload: {
-        snapshotId, workId, evidenceHash, manifestValid,
-        sourcesVerified: sources.filter((x) => x.verified).length, sourcesTotal: sources.length,
-        artifactsValid: artifacts.filter((x) => x.valid).length, artifactsTotal: artifacts.length,
-        toolEvidenceAvailable, problems,
+    const snapshotHash = sha256Hex(canonicalJson(snapshot));
+    const finalizedAt = iso();
+    const eventId = `wev-ev-${crypto.randomBytes(8).toString('hex')}`;
+    // Snapshot + Finalization Event 必须原子提交（Work Store 单事务）
+    store.insertEvidenceSnapshotWithEvent({
+      snapshotId, workId, evidenceHash, snapshotHash, snapshot, createdAt: finalizedAt,
+      event: {
+        eventId, eventType: 'WorkEvidenceFinalized', actorRef, occurredAt: finalizedAt,
+        payload: {
+          snapshotId, workId, evidenceHash, snapshotHash, manifestValid,
+          sourcesVerified: sources.filter((x) => x.verified).length, sourcesTotal: sources.length,
+          artifactsValid: artifacts.filter((x) => x.valid).length, artifactsTotal: artifacts.length,
+          toolEvidenceAvailable, modelEvidenceAvailable, problems,
+        },
       },
     });
-    return { snapshotId, workId, evidenceHash, snapshot };
+    return { snapshotId, workId, evidenceHash, snapshotHash, snapshotHashValid: true, snapshot };
   }
 
   function buildEvidenceSnapshot(workId) {
@@ -683,6 +731,7 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
     if (evidence && evidence.workId !== workId) {
       throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Evidence Snapshot 不属于该 WorkPackage', { workId });
     }
+    if (evidence) assertEvidenceAcceptable(evidence, { requireModel: evidence.snapshot.modelEvidenceAvailable === true });
     const evaluated = evaluateAcceptanceCriteria({ workId, evidence: evidence?.snapshot ?? null });
     const criteriaSnapshotHash = criteriaDefinitionHash({ ...work, acceptanceCriteria: evaluated });
     const evidenceSnapshot = evidence ? evidence.snapshot : buildEvidenceSnapshot(workId);
@@ -731,13 +780,7 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
     }
     if (evidence) {
       if (evidence.workId !== workId) throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Evidence Snapshot 不属于该 WorkPackage', { workId });
-      const badSources = (evidence.snapshot?.sources ?? []).filter((x) => x.verified !== true);
-      if (badSources.length > 0) throw workError(WORK_ERROR.SOURCE_UNVERIFIED, `来源当前内容与 Manifest 不一致：${badSources.map((x) => `${x.sourceId}(${x.reason})`).join(',')}`, { workId });
-      if (evidence.snapshot?.manifest && evidence.snapshot.manifest.valid !== true) {
-        throw workError(WORK_ERROR.EVIDENCE_INVALID, 'Context Manifest 校验失败', { workId });
-      }
-      const badArtifacts = (evidence.snapshot?.artifacts ?? []).filter((a) => a.valid !== true);
-      if (badArtifacts.length > 0) throw workError(WORK_ERROR.EVIDENCE_INVALID, `Artifact 实际内容/Hash 校验失败：${badArtifacts.map((a) => a.artifactId).join(',')}`, { workId });
+      assertEvidenceAcceptable(evidence, { requireModel: evidence.snapshot.modelEvidenceAvailable === true });
     }
     const review = store.getReview(reviewId);
     if (!review || review.workId !== workId) {

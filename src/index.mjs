@@ -303,7 +303,7 @@ export function openCommittee({
       let actionSnapshotId = checkpoint.actionSnapshotId ?? null;
       let actionHash = checkpoint.actionHash ?? null;
       let responseHash = checkpoint.responseHash ?? null;
-      if (checkpoint.actionSnapshot) {
+      if (checkpoint.actionSnapshot && checkpoint.actionSnapshot.action) {
         const snap = checkpoint.actionSnapshot;
         const savedAction = agentSessionStore.saveActionSnapshot({
           snapshotId: snap.snapshotId, requestId: snap.requestId, sessionId, runId,
@@ -313,12 +313,32 @@ export function openCommittee({
         actionSnapshotId = savedAction.snapshotId;
         actionHash = savedAction.actionHash;
         responseHash = savedAction.responseHash;
+        const priorTurn = agentSessionStore.getModelTurn(snap.requestId);
+        if (priorTurn && priorTurn.state === 'dispatch_started') {
+          agentSessionStore.upsertModelTurn({
+            requestId: snap.requestId, sessionId, runId, turn: snap.turn, state: 'response_received',
+            providerResultState: 'response_received', responseHash: savedAction.responseHash,
+            usage: snap.usage ?? null, engineBuildHash: savedAction.engineBuildHash ?? checkpoint.engineBuildHash ?? engineBuildHash,
+          });
+        }
         agentSessionStore.upsertModelTurn({
           requestId: snap.requestId, sessionId, runId, turn: snap.turn, state: 'action_persisted',
           providerResultState: 'response_received', responseRef: savedAction.snapshotId,
           responseHash: savedAction.responseHash, actionSnapshotId: savedAction.snapshotId,
           actionHash: savedAction.actionHash, usage: snap.usage ?? null,
+          engineBuildHash: savedAction.engineBuildHash ?? checkpoint.engineBuildHash ?? engineBuildHash,
         });
+      }
+      if (!actionSnapshotId && checkpoint.actionSnapshot?.snapshotId && checkpoint.actionSnapshotId) {
+        actionSnapshotId = checkpoint.actionSnapshotId;
+        actionHash = checkpoint.actionHash ?? checkpoint.actionSnapshot.actionHash ?? null;
+        responseHash = checkpoint.responseHash ?? checkpoint.actionSnapshot.responseHash ?? null;
+      }
+      if (!actionSnapshotId && checkpoint.actionSnapshot?.snapshotId) {
+        const priorSnap = agentSessionStore.getActionSnapshotById(checkpoint.actionSnapshot.snapshotId);
+        if (priorSnap) {
+          actionSnapshotId = priorSnap.snapshotId; actionHash = priorSnap.actionHash; responseHash = priorSnap.responseHash;
+        }
       }
       const saved = agentSessionStore.saveCheckpoint({
         sessionId, runId, turn: checkpoint.turn ?? 0, state: checkpoint.state ?? 'unknown',
@@ -350,27 +370,25 @@ export function openCommittee({
       if (terminalMap[event.eventType]) {
         agentSessionStore.upsertSession({ ...session, status: terminalMap[event.eventType], currentRunId: runId });
       }
-      // POC-12.5：Model Turn 状态机（只记录已发生的真实事实）
+      // POC-12.5/12.6：Model Turn 状态机（只记录已发生的真实事实；持久化失败不得静默）
       const p = event.payload ?? {};
-      try {
-        if (event.eventType === 'AgentModelRequestDispatched' && p.requestId) {
-          agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'dispatch_started' });
-        } else if (event.eventType === 'AgentModelResponseReceived' && p.requestId) {
-          agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'response_received', providerResultState: 'response_received', responseHash: p.responseHash ?? null, usage: p.usage ?? null });
-        } else if (event.eventType === 'AgentToolResultReceived' && p.ok === true) {
-          const latest = agentSessionStore.listModelTurns(sessionId).at(-1);
-          if (latest) agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'action_applied' });
-        } else if (terminalMap[event.eventType]) {
-          const latest = agentSessionStore.listModelTurns(sessionId).at(-1);
-          if (latest && event.eventType === 'AgentRunCompleted') {
-            agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'settled', settledAt: new Date(now()).toISOString() });
-          } else if (latest && event.eventType === 'AgentRunOutcomeUnknown') {
-            agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'outcome_unknown' });
-          } else if (latest && event.eventType === 'AgentRunFailed') {
-            agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'failed' });
-          }
+      if (event.eventType === 'AgentModelRequestDispatched' && p.requestId) {
+        agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'dispatch_started', engineBuildHash });
+      } else if (event.eventType === 'AgentModelResponseReceived' && p.requestId) {
+        agentSessionStore.upsertModelTurn({ requestId: p.requestId, sessionId, runId, turn: p.turn ?? 0, state: 'response_received', providerResultState: 'response_received', responseHash: p.responseHash ?? null, usage: p.usage ?? null, engineBuildHash });
+      } else if (event.eventType === 'AgentToolResultReceived' && p.ok === true) {
+        const latest = agentSessionStore.listModelTurns(sessionId).at(-1);
+        if (latest) agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'action_applied', engineBuildHash });
+      } else if (terminalMap[event.eventType]) {
+        const latest = agentSessionStore.listModelTurns(sessionId).at(-1);
+        if (latest && event.eventType === 'AgentRunCompleted') {
+          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'settled', settledAt: new Date(now()).toISOString(), engineBuildHash });
+        } else if (latest && event.eventType === 'AgentRunOutcomeUnknown') {
+          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'outcome_unknown', engineBuildHash });
+        } else if (latest && event.eventType === 'AgentRunFailed') {
+          agentSessionStore.upsertModelTurn({ requestId: latest.requestId, sessionId, runId, turn: latest.turn, state: 'failed', engineBuildHash });
         }
-      } catch { /* Turn 状态补充失败不改变主事实；恢复校验会因缺少状态拒绝 */ }
+      }
     }
   }
 
@@ -875,8 +893,13 @@ export function openCommittee({
     // 这个同步验证器存在只表示「本实例要求实时证据」，且永远 fail-closed。
     sourceVerifier: () => false,
     toolInvocationLookup: ({ runId }) => {
-      return journal.listInvocations({ limit: 1000 })
+      return journal.listAllInvocations()
         .filter((inv) => String(inv.invocationId ?? '').startsWith(`inv-${runId}-`));
+    },
+    modelRequestLookup: ({ runId }) => {
+      try {
+        return agentSessionStore.listModelTurns(`session-${runId}`);
+      } catch { return []; }
     },
     getMembership: ({ principalId, committeeId }) => {
       const snap = store.readSnapshot();
@@ -981,6 +1004,299 @@ export function openCommittee({
       } catch { return false; }
     },
     now,
+  });
+
+  // ---- POC-12.6：Session 访问控制与 Parent-Owned 恢复 ----
+  function sessionForbidden(message = '无权访问该 Agent Session') {
+    return new RuntimeError(message, { code: 'RUNTIME_SESSION_FORBIDDEN' });
+  }
+
+  /** 校验 ActorContext、Membership、Session 归属与 Organization Policy。 */
+  function authorizeSessionAccess(actorContext, sessionId, { action = 'runtime.run.read', requireOwner = true } = {}) {
+    const context = boundAssertContext(actorContext);
+    const session = typeof sessionId === 'string' && sessionId ? agentSessionStore.getSession(sessionId) : null;
+    // 不存在与非归属统一返回 FORBIDDEN，避免探测其他主体的 Session 是否存在
+    if (!session || (requireOwner && session.agentPrincipalId !== context.principalId)) {
+      throw sessionForbidden();
+    }
+    const snapshot = store.readSnapshot();
+    const membership = snapshot.memberships.find(
+      (m) => m.principal_id === context.principalId && m.committee_id === session.committeeId && m.status === 'active',
+    );
+    if (!membership) throw sessionForbidden('没有该委员会的有效 Membership');
+    const decision = evaluateOrganizationPolicy(snapshot, {
+      actorContext: context,
+      action,
+      resource: {
+        type: 'runtime_run',
+        id: session.currentRunId ?? session.sessionId,
+        dataDomains: ['runtime'],
+      },
+    }, { now: now() });
+    if (decision.outcome !== 'allow') {
+      throw new RuntimeError(`Session 访问授权被拒绝：${decision.reasonCodes.join(',')}`, {
+        code: 'RUNTIME_SESSION_FORBIDDEN', details: { sessionId, action },
+      });
+    }
+    return { context, session, membershipId: membership.membership_id, decision };
+  }
+
+  function sanitizeCheckpoint(checkpoint, { includeContent = false } = {}) {
+    if (!checkpoint) return null;
+    const meta = {
+      checkpointId: checkpoint.checkpointId,
+      schemaVersion: checkpoint.schemaVersion,
+      sessionId: checkpoint.sessionId,
+      runId: checkpoint.runId,
+      turn: checkpoint.turn,
+      state: checkpoint.state,
+      phase: checkpoint.phase,
+      createdAt: checkpoint.createdAt,
+      conversationHash: checkpoint.conversationHash,
+      snapshotHash: checkpoint.snapshotHash,
+      contextManifestId: checkpoint.contextManifestId,
+      contextManifestHash: checkpoint.contextManifestHash,
+      contextSnapshotHash: checkpoint.contextSnapshotHash,
+      engineBuildHash: checkpoint.engineBuildHash,
+      deadlineAt: checkpoint.deadlineAt,
+      actionSnapshotId: checkpoint.actionSnapshotId,
+      actionHash: checkpoint.actionHash,
+      responseHash: checkpoint.responseHash,
+      hasPendingAction: Boolean(checkpoint.pendingAction),
+      resumeEligibility: (checkpoint.unsettledRequestIds ?? []).length > 0 || (checkpoint.pendingToolInvocationIds ?? []).length > 0
+        ? 'needs_verification' : 'metadata_only',
+    };
+    if (!includeContent) return meta;
+    return {
+      ...meta,
+      conversationSnapshot: checkpoint.conversationSnapshot,
+      pendingAction: checkpoint.pendingAction,
+      toolResults: checkpoint.toolResults,
+      completedToolCallIds: checkpoint.completedToolCallIds,
+      toolInvocationRefs: checkpoint.toolInvocationRefs,
+      settledModelRequestIds: checkpoint.settledModelRequestIds,
+      unsettledRequestIds: checkpoint.unsettledRequestIds,
+      pendingToolInvocationIds: checkpoint.pendingToolInvocationIds,
+      budgetSnapshot: checkpoint.budgetSnapshot,
+    };
+  }
+
+  /** Parent 自己读取全部恢复事实；调用者输入的任何 runtimeFacts/expected/runStatus 都被忽略。 */
+  async function collectParentRecoveryFacts(actorContext, { sessionId, runId = null } = {}) {
+    const session = agentSessionStore.getSession(sessionId);
+    if (!session) return { session: null, run: null, runtimeFacts: null, runId: null };
+    const sessionRunId = session.currentRunId ?? null;
+    if (sessionRunId && runId && sessionRunId !== runId) {
+      return { session, run: null, runId, runtimeFacts: { sessionRunMismatch: true, runStatus: null } };
+    }
+    const effectiveRunId = runId ?? sessionRunId;
+    if (!effectiveRunId) {
+      return { session, run: null, runId: null, runtimeFacts: { runMissing: true, runStatus: null } };
+    }
+    const run = runStore.getRun(effectiveRunId);
+    if (!run) {
+      return { session, run: null, runId: effectiveRunId, runtimeFacts: { runMissing: true, runStatus: null } };
+    }
+    let ledger = null; let ledgerUnavailable = false;
+    if (modelBroker && typeof modelBroker.loadSnapshot === 'function') {
+      try { ledger = modelBroker.loadSnapshot(effectiveRunId); } catch { ledgerUnavailable = true; }
+    } else {
+      ledgerUnavailable = true;
+    }
+    let journalFacts = []; let journalUnavailable = false;
+    try {
+      journalFacts = journal.listAllInvocations()
+        .filter((inv) => String(inv.invocationId ?? '').startsWith(`inv-${effectiveRunId}-`))
+        .map((inv) => ({ invocationId: inv.invocationId, status: inv.status }));
+    } catch { journalUnavailable = true; }
+    // 恢复前重新构建 Parent Context Authority（身份/Membership/Mandate/Source/Tool/Build）
+    let contextOk = true; let contextUnavailable = false; let contextReason = null;
+    let contextManifestHash = null; let contextEngineBuildHash = null;
+    try {
+      if (!agentContextResolverRef) throw new RuntimeError('Agent Context Resolver 未初始化', { code: 'RUNTIME_CONTEXT_UNAVAILABLE' });
+      const workId = run.requestPayload?.workId ?? session.workId ?? null;
+      const launch = await agentContextResolverRef.resolve({ runId: effectiveRunId, run, actorContext, workId });
+      contextManifestHash = launch.contextManifestHash ?? null;
+      contextEngineBuildHash = launch.engineBuildHash ?? null;
+    } catch (error) {
+      contextOk = false;
+      contextReason = error?.code ?? 'RUNTIME_CONTEXT_ERROR';
+      if (contextReason === 'RUNTIME_CONTEXT_UNAVAILABLE') contextUnavailable = true;
+    }
+    const createdMs = Date.parse(run.createdAt ?? '');
+    const maxWall = Number(contextBudget?.maxWallClockMs ?? 120000);
+    const originalDeadlineAt = Number.isFinite(createdMs) && Number.isFinite(maxWall) ? createdMs + maxWall : null;
+    return {
+      session, run, runId: effectiveRunId,
+      runtimeFacts: {
+        runStatus: run.status, runMissing: false,
+        ledger: ledger ? {
+          settled: ledger.settled ?? [], dispatchStarted: ledger.dispatchStarted ?? [],
+          unknownRequests: ledger.unknownRequests ?? 0,
+        } : null,
+        ledgerUnavailable,
+        journal: journalFacts, journalUnavailable,
+        contextOk, contextUnavailable, contextReason,
+        contextManifestHash, contextEngineBuildHash,
+        originalDeadlineAt,
+      },
+    };
+  }
+
+  async function evaluateRecovery(actorContext, input = {}, { action = 'runtime.run.read' } = {}) {
+    const sessionId = input.sessionId;
+    const { session } = authorizeSessionAccess(actorContext, sessionId, { action });
+    void session;
+    const facts = await collectParentRecoveryFacts(actorContext, { sessionId, runId: input.runId ?? null });
+    const expected = {
+      principalId: facts.session.agentPrincipalId,
+      committeeId: facts.session.committeeId,
+      membershipId: facts.run?.membershipId ?? undefined,
+      workId: facts.session.workId ?? undefined,
+    };
+    const result = agentCheckpointManager.restoreSession({
+      sessionId,
+      runStatus: facts.runtimeFacts?.runStatus ?? null,
+      runtimeFacts: facts.runtimeFacts,
+      expected,
+    });
+    return { facts, result };
+  }
+
+  const sessionFacade = Object.freeze({
+    get(actorContext, input = {}) {
+      const { session } = authorizeSessionAccess(actorContext, input.sessionId, { action: 'runtime.run.read' });
+      return {
+        sessionId: session.sessionId, agentPrincipalId: session.agentPrincipalId,
+        committeeId: session.committeeId, projectId: session.projectId ?? null,
+        workId: session.workId ?? null, status: session.status,
+        currentRunId: session.currentRunId ?? null, lastCheckpointId: session.lastCheckpointId ?? null,
+        sessionVersion: session.sessionVersion, createdAt: session.createdAt, updatedAt: session.updatedAt,
+      };
+    },
+    list(actorContext, input = {}) {
+      const context = boundAssertContext(actorContext);
+      const committeeId = input.committeeId;
+      if (typeof committeeId !== 'string' || committeeId === '') {
+        throw new RuntimeError('Session list 必须显式指定 committeeId', { code: 'RUNTIME_SESSION_SCOPE_REQUIRED' });
+      }
+      const snapshot = store.readSnapshot();
+      const membership = snapshot.memberships.find(
+        (m) => m.principal_id === context.principalId && m.committee_id === committeeId && m.status === 'active',
+      );
+      if (!membership) throw sessionForbidden('没有该委员会的有效 Membership');
+      const decision = evaluateOrganizationPolicy(snapshot, {
+        actorContext: context, action: 'runtime.run.read',
+        resource: { type: 'committee', id: committeeId, dataDomains: ['runtime'] },
+      }, { now: now() });
+      if (decision.outcome !== 'allow') {
+        throw new RuntimeError(`Session 列表授权被拒绝：${decision.reasonCodes.join(',')}`, { code: 'RUNTIME_SESSION_FORBIDDEN' });
+      }
+      const limit = Number.isInteger(input.limit) && input.limit > 0 ? Math.min(input.limit, 100) : 50;
+      return agentSessionStore.listSessions({ committeeId, limit: 1000 })
+        .filter((s) => s.agentPrincipalId === context.principalId)
+        .slice(0, limit);
+    },
+    events(actorContext, input = {}) {
+      const { session } = authorizeSessionAccess(actorContext, input.sessionId, { action: 'runtime.run.events.read' });
+      return agentSessionStore.listEvents(session.sessionId, { afterSequence: input.afterSequence ?? 0 });
+    },
+    latestCheckpoint(actorContext, input = {}) {
+      const includeContent = input.includeContent === true;
+      const { session } = authorizeSessionAccess(actorContext, input.sessionId, {
+        action: includeContent ? 'runtime.run.events.read' : 'runtime.run.read',
+      });
+      return sanitizeCheckpoint(agentCheckpointManager.latest(session.sessionId), { includeContent });
+    },
+    async inspectRecoveryEligibility(actorContext, input = {}) {
+      const { facts, result } = await evaluateRecovery(actorContext, input, { action: 'runtime.run.read' });
+      return {
+        sessionId: facts.session.sessionId,
+        runId: facts.runId,
+        mode: result.mode,
+        canResume: result.canResume === true,
+        reasons: result.reasons ?? [],
+        checkpoint: sanitizeCheckpoint(result.checkpoint, { includeContent: false }),
+        factsSource: 'parent',
+      };
+    },
+    async requestResume(actorContext, input = {}) {
+      const { facts, result } = await evaluateRecovery(actorContext, input, { action: 'runtime.run.resume' });
+      return {
+        requestId: `resreq-${crypto.randomBytes(8).toString('hex')}`,
+        sessionId: facts.session.sessionId,
+        runId: facts.runId,
+        eligible: result.canResume === true,
+        mode: result.mode,
+        reasons: result.reasons ?? [],
+        runtimeResumeSupported: false,
+        note: '仅完成 Parent 恢复资格评估；Controlled Worker Adapter 未声明 resume 能力',
+      };
+    },
+    async executeResume(actorContext, input = {}) {
+      const { facts, result } = await evaluateRecovery(actorContext, input, { action: 'runtime.run.resume' });
+      if (result.canResume !== true) {
+        throw new RuntimeError(`恢复资格校验未通过：${(result.reasons ?? []).join(',')}`, {
+          code: 'RUNTIME_RESUME_QUARANTINED', details: { sessionId: facts.session.sessionId, runId: facts.runId, reasons: result.reasons ?? [] },
+        });
+      }
+      const adapterId = facts.run?.adapterId ?? null;
+      const adapterRecord = adapterId ? adapterRegistry.get(adapterId) : null;
+      const resumeCapable = adapterRecord?.manifest?.capabilities?.resume === true;
+      if (!resumeCapable) {
+        throw new RuntimeError('Controlled Worker Adapter 未声明 resume 能力，拒绝执行恢复', {
+          code: 'RUNTIME_CAPABILITY_UNSUPPORTED',
+          details: { adapterId, capability: 'resume' },
+        });
+      }
+      // 即使 Adapter 声明支持，也必须经 Runtime Supervisor 的受控流程，不能由公开 Facade 直接执行。
+      throw new RuntimeError('公开 Facade 不得直接执行 Runtime Resume；必须由 Runtime Supervisor 发起', {
+        code: 'RUNTIME_RESUME_REQUIRES_SUPERVISOR',
+      });
+    },
+    async reconcileResume(actorContext, input = {}) {
+      const { facts, result } = await evaluateRecovery(actorContext, input, { action: 'runtime.run.resume' });
+      const runStatus = facts.runtimeFacts?.runStatus ?? null;
+      return {
+        sessionId: facts.session.sessionId,
+        runId: facts.runId,
+        runStatus,
+        requiresReconciliation: runStatus === 'outcome_unknown' || (result.reasons ?? []).some((r) => r.includes('OUTCOME_UNKNOWN')),
+        reasons: result.reasons ?? [],
+      };
+    },
+    integrity(actorContext, input = {}) {
+      const context = boundAssertContext(actorContext);
+      const committeeId = input.committeeId;
+      if (typeof committeeId !== 'string' || committeeId === '') {
+        throw new RuntimeError('Session integrity 必须显式指定 committeeId', { code: 'RUNTIME_SESSION_SCOPE_REQUIRED' });
+      }
+      const snapshot = store.readSnapshot();
+      const membership = snapshot.memberships.find(
+        (m) => m.principal_id === context.principalId && m.committee_id === committeeId && m.status === 'active',
+      );
+      if (!membership) throw sessionForbidden('没有该委员会的有效 Membership');
+      const decision = evaluateOrganizationPolicy(snapshot, {
+        actorContext: context, action: 'runtime.run.read',
+        resource: { type: 'committee', id: committeeId, dataDomains: ['runtime'] },
+      }, { now: now() });
+      if (decision.outcome !== 'allow') {
+        throw new RuntimeError(`Session integrity 授权被拒绝：${decision.reasonCodes.join(',')}`, { code: 'RUNTIME_SESSION_FORBIDDEN' });
+      }
+      const sessions = agentSessionStore.listSessions({ committeeId, limit: 1000 })
+        .filter((s) => s.agentPrincipalId === context.principalId);
+      const sessionIds = new Set(sessions.map((s) => s.sessionId));
+      let eventCount = 0; let checkpointCount = 0;
+      for (const s of sessions) {
+        try { eventCount += agentSessionStore.listEvents(s.sessionId).length; } catch { /* ignore */ }
+        try { checkpointCount += agentSessionStore.listCheckpoints?.(s.sessionId)?.length ?? (s.lastCheckpointId ? 1 : 0); } catch { /* ignore */ }
+      }
+      const full = agentSessionStore.checkIntegrity();
+      return {
+        scope: 'scoped', committeeId, ok: full.ok === true,
+        sessionCount: sessions.length, eventCount, checkpointCount,
+      };
+    },
   });
 
   const knowledgeSources = Object.freeze({
@@ -2204,47 +2520,31 @@ export function openCommittee({
     agentEngines: Object.freeze({
       list: () => agentEngineRegistry.list(),
       get: (engineId) => agentEngineRegistry.get(engineId),
-      readiness: (options = {}) => agentEngineRegistry.readiness({
+      // POC-12.6：Readiness 不接受调用者提供的恢复证明布尔值；只由真实 Store/证据计算。
+      readiness: () => agentEngineRegistry.readiness({
         sessionStore: agentSessionStore,
         runtimeEvidence: loadRuntimeIntegration({ now }),
-        checkpointRecoveryVerified: options.checkpointRecoveryVerified === true,
+        evidenceSummary: (() => {
+          let actionSnapshotCount = 0; let eventCount = 0;
+          try { const i = agentSessionStore.checkIntegrity(); actionSnapshotCount = i.actionSnapshotCount ?? 0; eventCount = i.eventCount ?? 0; } catch { /* ignore */ }
+          let workEvidenceCount = 0;
+          try { workEvidenceCount = workStore.listEvents().filter((e) => e.eventType === 'WorkEvidenceFinalized').length; } catch { /* ignore */ }
+          return { actionSnapshotCount, eventCount, workEvidenceCount };
+        })(),
       }),
     }),
     agentSessions: Object.freeze({
-      get: (sessionId) => agentSessionStore.getSession(sessionId),
-      list: (options) => agentSessionStore.listSessions(options),
-      events: (sessionId, options) => agentSessionStore.listEvents(sessionId, options),
-      latestCheckpoint: (sessionId) => agentCheckpointManager.latest(sessionId),
-      evaluateResume: (input) => agentCheckpointManager.evaluate(input),
-      restore: (input = {}) => {
-        const session = input.sessionId ? agentSessionStore.getSession(input.sessionId) : null;
-        const runId = input.runId ?? session?.currentRunId ?? null;
-        const run = runId ? runStore.getRun(runId) : null;
-        let runtimeFacts = input.runtimeFacts ?? null;
-        if (!runtimeFacts && run) {
-          let ledger = null;
-          try { ledger = modelBroker?.snapshotLedger(run.runId) ?? null; } catch { ledger = null; }
-          let journalFacts = [];
-          try {
-            journalFacts = journal.listInvocations({ limit: 1000 })
-              .filter((inv) => String(inv.invocationId ?? '').startsWith(`inv-${run.runId}-`))
-              .map((inv) => ({ invocationId: inv.invocationId, status: inv.status }));
-          } catch { journalFacts = [{ invocationId: 'journal-read-failed', status: 'outcome_unknown' }]; }
-          runtimeFacts = {
-            runStatus: run.status,
-            ledger: ledger ? { settled: ledger.settled ?? [], dispatchStarted: ledger.dispatchStarted ?? [], unknownRequests: ledger.unknownRequests ?? 0 } : null,
-            journal: journalFacts,
-          };
-        }
-        const expected = {
-          principalId: session?.agentPrincipalId ?? undefined,
-          committeeId: session?.committeeId ?? undefined,
-          workId: session?.workId ?? undefined,
-          ...(input.expected ?? {}),
-        };
-        return agentCheckpointManager.restoreSession({ ...input, runId: runId ?? input.runId, runtimeFacts, expected });
-      },
-      integrity: () => agentSessionStore.checkIntegrity(),
+      // POC-12.6：公开 Session API 统一 ActorContext + Organization Policy + 归属校验。
+      // 内部 Runtime / Supervisor 继续使用 agentSessionStore / agentCheckpointManager 私有设施。
+      get: (actorContext, input = {}) => sessionFacade.get(actorContext, input),
+      list: (actorContext, input = {}) => sessionFacade.list(actorContext, input),
+      events: (actorContext, input = {}) => sessionFacade.events(actorContext, input),
+      latestCheckpoint: (actorContext, input = {}) => sessionFacade.latestCheckpoint(actorContext, input),
+      inspectRecoveryEligibility: (actorContext, input = {}) => sessionFacade.inspectRecoveryEligibility(actorContext, input),
+      requestResume: (actorContext, input = {}) => sessionFacade.requestResume(actorContext, input),
+      executeResume: (actorContext, input = {}) => sessionFacade.executeResume(actorContext, input),
+      reconcileResume: (actorContext, input = {}) => sessionFacade.reconcileResume(actorContext, input),
+      integrity: (actorContext, input = {}) => sessionFacade.integrity(actorContext, input),
     }),
     // POC-10：受控外部知识来源（每个方法都过 Knowledge Policy Gate）
     knowledgeSources,
