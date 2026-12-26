@@ -42,6 +42,7 @@
 | POC-12.6 | Session 访问控制、Parent-Owned Restore、Deadline/Budget 连续性、Action Snapshot 绑定、Evidence 事务一致性与 Readiness 证明来源 | **已实现，待验收** |
 | POC-12.7 | Session 内容独立授权、范围 Integrity、Run Deadline 持久化、Model Turn 证据不可变性与 Evidence 完整性/稳定 Hash | **已实现，待验收** |
 | POC-12.8 | Model/Usage Ledger/Session 逐请求对账、Tool Result Hash/Ref 绑定、Session Integrity 深层校验与 Deadline 诊断 | **已实现，待验收** |
+| POC-12.9 | 三事实源 fail-closed、请求级 Usage、按 Request ID 绑定 Provider、多 Run 聚合与 Integrity 必需引用 | **已实现，待验收** |
 
 ## 三、逐阶段说明
 
