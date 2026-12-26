@@ -97,7 +97,11 @@ test('AL6：resumeFrom 已完成 Tool Call 不重复执行', async () => {
     toolInvoker: async (a) => { calls.push(a); return { ok: true, result: 'should-not-run' }; },
     tools: [{ toolId: 'knowledge.read' }], limits: { maxModelRequests: 3 },
   });
-  const result = await engine.run({ runId: 'r1', sessionId: 's1', task, agent, resumeFrom: { turn: 1, conversation: [{ role: 'user', content: 'x' }], completedToolCallIds: ['call-1'], settledModelRequestIds: ['mreq-r1-1'] } });
+  const result = await engine.run({ runId: 'r1', sessionId: 's1', task, agent, resumeFrom: {
+    turn: 1, conversation: [{ role: 'user', content: 'x' }], completedToolCallIds: ['call-1'], settledModelRequestIds: ['mreq-r1-1'],
+    deadlineAt: Date.now() + 30000, budget: { maxModelRequests: 4, maxToolInvocations: 4, maxAgentTurns: 4 },
+    runId: 'r1', sessionId: 's1', engineBuildHash: null,
+  } });
   assert.equal(result.status, 'completed');
   assert.equal(calls.length, 0);
   assert.ok(result.events.some((e) => e.eventType === 'AgentToolResultReceived' && e.payload.replayed === true));

@@ -71,6 +71,8 @@ test('DM4：从 pendingAction final 恢复不重新调用模型，直接完成',
       turn: 1, conversation: [{ role: 'user', content: 'x' }, { role: 'assistant', content: JSON.stringify(action) }],
       completedToolCallIds: [], settledModelRequestIds: ['mreq-r4-1'], toolResults: [],
       pendingAction: { requestId: 'mreq-r4-1', turn: 1, action, actionHash: sha256(canonicalJson(action)) },
+      deadlineAt: Date.now() + 30000, budget: { maxModelRequests: 3, maxToolInvocations: 3, maxAgentTurns: 3 },
+      runId: 'r4', sessionId: 's4', engineBuildHash: null,
     },
   });
   assert.equal(result.status, 'completed');
@@ -103,6 +105,8 @@ test('DM6：Action 已持久化但 Tool 未派发 → 恢复后正常派发并�
       turn: 1, conversation: [{ role: 'user', content: 'x' }, { role: 'assistant', content: JSON.stringify(action) }],
       completedToolCallIds: [], settledModelRequestIds: ['mreq-r6-1'], toolResults: [],
       pendingAction: { requestId: 'mreq-r6-1', turn: 1, action, actionHash: sha256(canonicalJson(action)) },
+      deadlineAt: Date.now() + 30000, budget: { maxModelRequests: 3, maxToolInvocations: 3, maxAgentTurns: 3 },
+      runId: 'r6', sessionId: 's6', engineBuildHash: null,
     },
   });
   assert.equal(result.status, 'completed');

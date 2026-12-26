@@ -125,7 +125,9 @@ test('CP9：Pending Action Hash 不一致 / Action Snapshot 缺失拒绝恢复',
     sessionId: 's1', runId: 'r1', turn: 1, state: 'ready', conversationSnapshot: snap, deadlineAt: FUTURE(),
     pendingAction: { requestId: 'mreq-r1-1', turn: 1, action, actionHash: saved.actionHash },
     actionSnapshotId: saved.snapshotId, actionHash: saved.actionHash, responseHash: saved.responseHash,
+    settledModelRequestIds: [],
   });
+  store.upsertModelTurn({ requestId: 'mreq-r1-1', sessionId: 's1', runId: 'r1', turn: 1, state: 'action_persisted', actionSnapshotId: saved.snapshotId, actionHash: saved.actionHash, responseHash: saved.responseHash });
   assert.equal(manager.restoreSession({ sessionId: 's1', runStatus: 'running' }).mode, 'resume');
   const raw = store.__rawDatabaseForTests;
   raw.exec('DROP TRIGGER agent_checkpoint_no_update');

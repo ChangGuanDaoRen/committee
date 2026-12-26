@@ -73,7 +73,15 @@ const toolReconcile = async ({ toolCallId, invocationId }) => {
 
 const checkpoint = async (cp) => {
   let actionSnapshotId = null; let actionHash = null; let responseHash = null;
-  if (cp.actionSnapshot) {
+  if (cp.actionSnapshot && cp.actionSnapshot.action) {
+    const prevTurn = store.getModelTurn(cp.actionSnapshot.requestId);
+    if (prevTurn && prevTurn.state === 'dispatch_started') {
+      store.upsertModelTurn({
+        requestId: cp.actionSnapshot.requestId, sessionId: spec.sessionId, runId: spec.runId,
+        turn: cp.actionSnapshot.turn, state: 'response_received', providerResultState: 'response_received',
+        responseHash: cp.actionSnapshot.responseHash, engineBuildHash: spec.engineBuildHash,
+      });
+    }
     const snap = store.saveActionSnapshot({
       snapshotId: cp.actionSnapshot.snapshotId, requestId: cp.actionSnapshot.requestId,
       sessionId: spec.sessionId, runId: spec.runId, turn: cp.actionSnapshot.turn,
@@ -81,12 +89,20 @@ const checkpoint = async (cp) => {
       engineBuildHash: spec.engineBuildHash,
     });
     actionSnapshotId = snap.snapshotId; actionHash = snap.actionHash; responseHash = snap.responseHash;
+    cp.actionSnapshot.snapshotId = snap.snapshotId;
     store.upsertModelTurn({
       requestId: cp.actionSnapshot.requestId, sessionId: spec.sessionId, runId: spec.runId,
       turn: cp.actionSnapshot.turn, state: 'action_persisted', providerResultState: 'response_received',
       responseRef: snap.snapshotId, responseHash: snap.responseHash,
       actionSnapshotId: snap.snapshotId, actionHash: snap.actionHash,
     });
+  }
+  if (!actionSnapshotId && cp.actionSnapshot?.snapshotId) {
+    actionSnapshotId = cp.actionSnapshot.snapshotId;
+    actionHash = cp.actionSnapshot.actionHash ?? null;
+    responseHash = cp.actionSnapshot.responseHash ?? null;
+    const priorSnap = store.getActionSnapshotById(actionSnapshotId);
+    if (priorSnap) { actionHash = priorSnap.actionHash; responseHash = priorSnap.responseHash; }
   }
   store.saveCheckpoint({
     sessionId: spec.sessionId, runId: spec.runId, turn: cp.turn, state: cp.state,

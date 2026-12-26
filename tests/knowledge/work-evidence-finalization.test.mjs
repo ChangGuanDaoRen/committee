@@ -158,3 +158,60 @@ test('EV6：Evidence Snapshot 包含来源/Artifact/Run/Tool/Criteria 完整事�
   assert.equal(ev.snapshot.toolEvidenceAvailable, true);
   assert.match(ev.evidenceHash, /^[0-9a-f]{64}$/);
 });
+
+test('EV7：Snapshot + Finalization Event 同一事务；Event 失败整体回滚', async (t) => {
+  const fsmod = await import('node:fs');
+  const osmod = await import('node:os');
+  const pathmod = await import('node:path');
+  const { openWorkStore } = await import('../../src/knowledge/work/work-store.mjs');
+  const dir = fsmod.mkdtempSync(pathmod.join(osmod.tmpdir(), 'evidence-atomic-'));
+  const store = openWorkStore({ file: pathmod.join(dir, 'work.db') });
+  t.after(() => { try { store.close(); } catch { /* ignore */ } try { fsmod.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } });
+  const work = store.insertWork({
+    workId: 'wkp-atomic-1', projectId: 'p1', committeeId: 'c1', title: 't', objective: 'o',
+    status: 'draft', createdBy: 'principal:x', allowedSourceIds: [], contextManifestId: null,
+    acceptanceCriteria: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  });
+  store.appendEvent({ eventId: 'dup-event', eventType: 'TestSeed', payload: { workId: work.workId }, actorRef: 'system', occurredAt: new Date().toISOString() });
+  assert.throws(() => store.insertEvidenceSnapshotWithEvent({
+    snapshotId: 'wev-atomic-1', workId: work.workId, evidenceHash: 'h', snapshotHash: 'sh',
+    snapshot: { workId: work.workId, x: 1 }, createdAt: new Date().toISOString(),
+    event: { eventId: 'dup-event', eventType: 'WorkEvidenceFinalized', payload: { workId: work.workId }, actorRef: 'system', occurredAt: new Date().toISOString() },
+  }));
+  assert.equal(store.getEvidenceSnapshot('wev-atomic-1'), null, 'Event 失败必须回滚 Snapshot');
+});
+
+test('EV8：Evidence Snapshot Hash 可验证，篡改后 snapshotHashValid=false', async (t) => {
+  const fsmod = await import('node:fs');
+  const osmod = await import('node:os');
+  const pathmod = await import('node:path');
+  const { openWorkStore } = await import('../../src/knowledge/work/work-store.mjs');
+  const dir = fsmod.mkdtempSync(pathmod.join(osmod.tmpdir(), 'evidence-hash-'));
+  const store = openWorkStore({ file: pathmod.join(dir, 'work.db') });
+  t.after(() => { try { store.close(); } catch { /* ignore */ } try { fsmod.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } });
+  const snapshot = { schemaVersion: 2, workId: 'w1', sources: [] };
+  store.insertEvidenceSnapshot({ snapshotId: 'wev-hash-1', workId: 'w1', evidenceHash: 'ev', snapshot, createdAt: new Date().toISOString() });
+  assert.equal(store.getEvidenceSnapshot('wev-hash-1').snapshotHashValid, true);
+  const raw = store.__rawDatabaseForTests;
+  raw.exec("DROP TRIGGER work_evidence_no_update");
+  raw.exec("UPDATE work_evidence_snapshot SET snapshot_json = '{\"schemaVersion\":2,\"workId\":\"w1\",\"sources\":[{\"x\":1}]}' WHERE snapshot_id='wev-hash-1'");
+  assert.equal(store.getEvidenceSnapshot('wev-hash-1').snapshotHashValid, false);
+});
+
+test('EV9：Manual Review 不污染技术 Evidence Hash；Review 仍绑定正确 Evidence', async (t) => {
+  const env = await setup(t);
+  const criteria = [
+    { criterionId: 'ac-art', description: 'artifact', verificationKind: 'artifact_exists', required: true },
+    { criterionId: 'ac-review', description: 'manual', verificationKind: 'manual_review', required: true },
+  ];
+  const { work } = await makeReadyWork(env, 'ev9', criteria);
+  const ev1 = await env.c.workPackages.finalizeEvidence(env.root, { committeeId: env.committeeId, workId: work.workId });
+  await env.c.workPackages.submitForReview(env.root, { committeeId: env.committeeId, workId: work.workId });
+  const review = await env.c.workPackages.submitReview(env.reviewer, { committeeId: env.committeeId, workId: work.workId, decision: 'approved' });
+  const ev2 = await env.c.workPackages.finalizeEvidence(env.root, { committeeId: env.committeeId, workId: work.workId });
+  assert.equal(ev2.evidenceHash, ev1.evidenceHash, '人工审核状态不得改变技术 Evidence Hash');
+  assert.equal(review.evidenceSnapshotHash, ev1.evidenceHash);
+  assert.equal(review.criteriaSnapshotHash, ev1.snapshot.criteria.definitionHash);
+  const done = await env.c.workPackages.complete(env.reviewer, { committeeId: env.committeeId, workId: work.workId, reviewId: review.reviewId });
+  assert.equal(done.status, 'completed');
+});
