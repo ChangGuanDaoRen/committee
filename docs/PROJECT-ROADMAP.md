@@ -40,6 +40,7 @@
 | POC-12.4 | Parent-owned Agent Context、Model/Tool Invocation 事实、Checkpoint 恢复、原子 Admission/Dispatch Claim、WorkPackage Evidence Snapshot、Engine Bundle 白名单 | **已实现，待验收** |
 | POC-12.5 | Context 身份绑定与 fail-closed、Request ID 事务内冲突、Outbox Dispatch 不变量、Checkpoint v3 Action 持久化与跨进程恢复、异步 Evidence Finalization | **已实现，待验收** |
 | POC-12.6 | Session 访问控制、Parent-Owned Restore、Deadline/Budget 连续性、Action Snapshot 绑定、Evidence 事务一致性与 Readiness 证明来源 | **已实现，待验收** |
+| POC-12.7 | Session 内容独立授权、范围 Integrity、Run Deadline 持久化、Model Turn 证据不可变性与 Evidence 完整性/稳定 Hash | **已实现，待验收** |
 
 ## 三、逐阶段说明
 

@@ -49,7 +49,7 @@ try {
   c.commands.issueMandate(root, {
     granteePrincipalId: 'agent-1', committeeId: seed.committeeId, membershipId: agentMembership,
     actions: [
-      'runtime.run.start', 'runtime.run.read', 'runtime.run.events.read', 'runtime.run.result.read', 'runtime.run.artifact.read', 'runtime.run.inspect', 'runtime.run.cancel',
+      'runtime.run.start', 'runtime.run.read', 'runtime.run.events.read', 'runtime.run.checkpoint.content.read', 'runtime.run.result.read', 'runtime.run.artifact.read', 'runtime.run.inspect', 'runtime.run.cancel',
       'knowledge.source.read', 'knowledge.document.read',
       'knowledge.work.read', 'knowledge.work.create', 'knowledge.work.manage',
     ],
@@ -127,7 +127,7 @@ try {
   const sessionList = c.agentSessions.list(agent, { committeeId: seed.committeeId });
   const session = sessionList[0];
   const sessionId = session?.sessionId;
-  const events = sessionId ? c.agentSessions.events(agent, { sessionId }) : [];
+  const events = sessionId ? c.__internal.agentSessionStore.listEvents(sessionId) : [];
   const checkpoint = c.agentSessions.latestCheckpoint(agent, { sessionId });
   const checkpointContent = sessionId ? c.agentSessions.latestCheckpoint(agent, { sessionId, includeContent: true }) : null;
   const scopedIntegrity = c.agentSessions.integrity(agent, { committeeId: seed.committeeId });
