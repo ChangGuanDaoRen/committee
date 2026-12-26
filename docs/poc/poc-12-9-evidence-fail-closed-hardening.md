@@ -52,7 +52,38 @@ Evidence Digest 使用 Canonical JSON 与确定性排序，覆盖：
 
 ## 六、测试与 CI
 
-本机验证结果与 CI 链接见最终回填（本文件完成后由实际运行读数填写）。
+### 本机读数
+
+- `npm run test:non-docker`：**1501 tests / 1495 pass / 0 fail / 6 skip**
+- 专项故障注入（MSR8–MSR12、TE1–TE6、SID7–SID12、SIF1、DAR5–DAR8、SSM1、CP13）：**40/40 pass**
+- Windows sandbox：12/12 PASS（readiness=verified）
+- Windows AppContainer Integration：4/4 PASS；WorkPackage→Run→Review：2/2 PASS
+- 全部 Demo（poc10–poc12:9）：14/14 exit 0
+- `npm run audit:legacy`：ok=true, findings=[]
+
+### Git 与 CI
+
+- 分支：`feat/poc-12-9-evidence-fail-closed-hardening`
+- 基线：`24567853ac0778193b741e21e5633b87bbec28bb`
+- 提交：
+  - `3bd5213` feat(poc-12.9): evidence fail-closed hardening across model, tool and session sources
+  - `16b4a00` test(poc-12.9): add MSR/TE/SID/SIF/DAR/SSM/CP fault injection tests
+  - `e3894ce` docs(poc-12.9): report, architecture, security, runbook, ADR-155..157, demo and CI
+- 代码完成 HEAD：`e3894ce`（后续仅文档回填提交，不改变代码）
+
+POC-12.2 非 Docker Workflow（`e3894ce`）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51910545636
+
+| Job | 结果 | 链接 |
+|---|---|---|
+| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51910545636/job/160494575219 |
+| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51910545636/job/160494574921 |
+| Docker scope notice | success（仅范围声明） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51910545636/job/160494575403 |
+
+POC-09 CI（Docker，`e3894ce`）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51910545635
+- Windows platform (DPAPI)：**success**
+- Linux unit + integration：**failure**（既有 Docker 相关单测失败保留）
+- Linux Docker (real containers)：**failure**（真实隔离失败保留：DNS 未隔离、`/proc/1/root/etc/shadow` 可见、Root Filesystem UNKNOWN；DW9/DW10 错误映射未修改）
+- 未修绿、未跳过、未放宽断言。
 
 ## 七、已完成但仅 Fake Provider 验证 / 历史不可验证 / 仍未验证 / 已知失败
 
