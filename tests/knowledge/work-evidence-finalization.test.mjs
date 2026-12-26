@@ -249,7 +249,7 @@ test('EV11：成功查询无 Model Request 明确区分于查询失败', async (
   const env = await setup(t);
   const work = cWork(env);
   const ev = await env.c.workPackages.finalizeEvidence(env.root, { committeeId: env.committeeId, workId: work.workId });
-  assert.equal(ev.snapshot.modelEvidenceStatus, 'available', JSON.stringify(ev.snapshot.problems));
+  assert.equal(ev.snapshot.modelEvidenceStatus, 'no_requests', JSON.stringify(ev.snapshot.problems));
   assert.equal(ev.snapshot.modelEvidenceAvailable, true);
   assert.equal(ev.snapshot.modelRequests.length, 0);
 });
@@ -272,7 +272,7 @@ test('EV12：Evidence Hash 覆盖 Tool 授权/结果、Model Provider/Usage/Resp
   env.c.workPackages.linkRun(env.root, { committeeId: env.committeeId, workId: work.workId, runId: run.runId });
   const ev1 = await env.c.workPackages.finalizeEvidence(env.root, { committeeId: env.committeeId, workId: work.workId });
   assert.equal(ev1.snapshot.toolEvidenceStatus, 'available');
-  assert.equal(ev1.snapshot.modelEvidenceStatus, 'available');
+  assert.equal(ev1.snapshot.modelEvidenceStatus, 'available', JSON.stringify(ev1.snapshot.problems));
   assert.ok(ev1.snapshot.toolInvocations.length > 0, 'Tool Invocation 事实存在');
   assert.ok(ev1.snapshot.modelRequests.length > 0, 'Model Turn 事实存在');
   const tj = env.c.__internal.journal;

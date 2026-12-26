@@ -23,7 +23,7 @@ test('CP1：Checkpoint 保存并可按 Session 读取', (t) => {
   const { store, manager } = setup(t);
   const c = manager.save({ sessionId: 's1', runId: 'r1', turn: 2, state: 'ready', completedToolCallIds: ['t1'], settledModelRequestIds: ['m1'], deadlineAt: FUTURE() });
   assert.equal(c.turn, 2);
-  assert.equal(c.schemaVersion, 3);
+  assert.equal(c.schemaVersion, 4);
   assert.equal(store.latestCheckpoint('s1').checkpointId, c.checkpointId);
 });
 
