@@ -77,6 +77,8 @@ test('D4：空库重建得到空投影，不报错', async (t) => {
     principals: [], committees: [], memberships: [], roleDefinitions: [], roleAssignments: [],
     mandates: [], delegations: [],
     meetings: [], attendances: [], proposals: [], votes: [], ballots: [], decisions: [], minutes: [],
+    // POC-13
+    agendas: [], agendaItems: [], resolutions: [],
   });
   assert.equal(store.verifyProjectionConsistency().ok, true);
 });

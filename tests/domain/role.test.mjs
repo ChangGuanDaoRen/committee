@@ -197,5 +197,5 @@ test('R17：职务定义不产生任何权限字段', (t) => {
   // scope 只是分类标签，不能带出权限集合
   assert.equal(Object.hasOwn(def, 'permissions'), false);
   assert.equal(Object.hasOwn(def, 'grants'), false);
-  assert.deepEqual(Object.keys(def).sort(), ['committee_id', 'defined_at', 'name', 'role_definition_id', 'scope']);
+  assert.deepEqual(Object.keys(def).sort(), ['committee_id', 'defined_at', 'name', 'role_definition_id', 'scope', 'semantic_key']);
 });

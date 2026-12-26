@@ -227,6 +227,8 @@ test('PR11：空库重建不报错', (t) => {
     mandates: [], delegations: [],
     // POC-05 治理投影
     meetings: [], attendances: [], proposals: [], votes: [], ballots: [], decisions: [], minutes: [],
+    // POC-13
+    agendas: [], agendaItems: [], resolutions: [],
   });
 });
 
