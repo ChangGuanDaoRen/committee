@@ -67,6 +67,7 @@ jobs:
           npm run poc12:3
           npm run poc12:4
           npm run poc12:5
+          npm run poc12:6
 
       - name: Whitespace check
         run: git diff --check
@@ -109,6 +110,7 @@ jobs:
           npm run poc12:3
           npm run poc12:4
           npm run poc12:5
+          npm run poc12:6
 
       - name: Whitespace check
         run: git diff --check

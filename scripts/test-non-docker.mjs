@@ -70,7 +70,7 @@ console.log(`  排除目录   ${EXCLUDED_DIRS.map((f) => path.relative(ROOT, f))
 console.log(`  排除文件   ${EXCLUDED_FILES.map((f) => path.relative(ROOT, f)).join(', ') || '（无）'}`);
 console.log('');
 
-const result = spawnSync(process.execPath, ['--test', ...files], {
+const result = spawnSync(process.execPath, ['--test', '--test-concurrency=1', ...files], {
   cwd: ROOT,
   stdio: 'inherit',
   env: { ...process.env, COMMITTEE_NON_DOCKER: '1' },

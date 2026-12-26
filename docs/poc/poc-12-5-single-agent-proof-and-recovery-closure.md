@@ -1,3 +1,5 @@
+> **POC-12.6 审计补充**：POC-12.5 遗留的 Session 公开 API 无授权、恢复接口接受调用者 runtimeFacts/expected、Deadline/Budget 可被新参数覆盖、Action Snapshot 绑定不完整与 Evidence Snapshot/Event 非事务问题已在 POC-12.6 修复；本报告描述 POC-12.5 时点状态。
+
 # POC-12.5：单 Agent 持久恢复、上下文权威性与成果证据最终闭环
 
 > 基线：`fe4df6514f8c4609afd09179e68ffbc9c9ea99ba`（POC-12.4）

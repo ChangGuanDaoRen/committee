@@ -49,7 +49,7 @@ try {
   c.commands.issueMandate(root, {
     granteePrincipalId: 'agent-1', committeeId: seed.committeeId, membershipId: agentMembership,
     actions: [
-      'runtime.run.start', 'runtime.run.read', 'runtime.run.result.read', 'runtime.run.artifact.read', 'runtime.run.inspect', 'runtime.run.cancel',
+      'runtime.run.start', 'runtime.run.read', 'runtime.run.events.read', 'runtime.run.result.read', 'runtime.run.artifact.read', 'runtime.run.inspect', 'runtime.run.cancel',
       'knowledge.source.read', 'knowledge.document.read',
       'knowledge.work.read', 'knowledge.work.create', 'knowledge.work.manage',
     ],
@@ -122,11 +122,11 @@ try {
   const done = await c.workPackages.complete(reviewer, { committeeId: seed.committeeId, workId: work.workId, reviewId: review.reviewId });
   record('WorkPackage 完成', done.status);
 
-  const sessionList = c.agentSessions.list();
+  const sessionList = c.agentSessions.list(agent, { committeeId: seed.committeeId });
   const session = sessionList[0];
   const sessionId = session?.sessionId;
-  const events = sessionId ? c.agentSessions.events(sessionId) : [];
-  const checkpoint = c.agentSessions.latestCheckpoint(sessionId);
+  const events = sessionId ? c.agentSessions.events(agent, { sessionId }) : [];
+  const checkpoint = c.agentSessions.latestCheckpoint(agent, { sessionId });
   const modelRequests = events.filter((e) => e.eventType === 'AgentModelRequestDispatched').length;
   const toolResults = events.filter((e) => e.eventType === 'AgentToolResultReceived' && e.payload?.ok === true).length;
   const toolIds = new Set(events.filter((e) => e.eventType === 'AgentToolCallRequested').map((e) => e.payload?.toolId));
@@ -145,7 +145,7 @@ try {
   console.log(`  checkpoint                   ${checkpoint.checkpointId}`);
   console.log(`  engine                       committee-native-agent-engine 1.0.0`);
   console.log(`  workStatus                   ${done.status}`);
-  const restore = c.agentSessions.restore({ sessionId, runStatus: 'running' });
+  const restore = await c.agentSessions.inspectRecoveryEligibility(agent, { sessionId });
   const modelRequestIds = events.filter((e) => e.eventType === 'AgentModelRequestDispatched').map((e) => e.payload.requestId);
   const invocationIds = events.filter((e) => e.eventType === 'AgentToolResultReceived').map((e) => e.payload.invocationId).filter(Boolean);
   console.log(`  contextManifestHash           ${c.workPackages.getContext(agent, { committeeId: seed.committeeId, workId: work.workId }).manifestHash}`);
@@ -153,7 +153,7 @@ try {
   console.log(`  modelRequestIds               ${modelRequestIds.join(', ')}`);
   console.log(`  toolInvocationIds             ${invocationIds.join(', ')}`);
   console.log(`  checkpointRestorePlan         ${restore.mode} / ${restore.reasons.join(',') || 'ok'}`);
-  console.log(`  sessionJournalIntegrity       ${c.agentSessions.integrity().ok}`);
+  console.log(`  sessionJournalIntegrity       ${c.agentSessions.integrity(agent, { committeeId: seed.committeeId }).ok}`);
   console.log(`  review                       ${review.reviewId}（${review.decision}）`);
   console.log(`  artifactHash                 ${arts[0].sha256}`);
   console.log(`  realSideEffects              none（合成 Vault / Fake Provider / Process Sandbox test_only）`);
