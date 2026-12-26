@@ -183,3 +183,35 @@ test('CP12：Snapshot 超限拒绝保存（不静默截断）', (t) => {
   assert.throws(() => manager.save({ sessionId: 's1', runId: 'r1', turn: 1, state: 'ready', conversationSnapshot: huge, deadlineAt: FUTURE() }),
     /超过上限/);
 });
+
+test('CP13：Snapshot/Hash/Action 引用缺一不可（Hash 非法/缺失、Snapshot 缺失、无 pendingAction 的 Action 绑定）', (t) => {
+  const { store, manager } = setup(t);
+  const snap = [{ role: 'user', content: 'x' }];
+  const h = snapHash(snap);
+  const base = {
+    schemaVersion: 4, checkpointId: 'c1', sessionId: 's1', runId: 'r1', turn: 1, state: 'ready',
+    conversationSnapshot: snap, conversationHash: h, snapshotHash: h,
+    engineBuildHash: 'build-1', pendingAction: null, deadlineAt: FUTURE(),
+  };
+  assert.equal(manager.validateCheckpoint(base).ok, true);
+  assert.ok(manager.validateCheckpoint({ ...base, snapshotHash: null }).reasons.includes('SNAPSHOT_HASH_MISSING'));
+  assert.ok(manager.validateCheckpoint({ ...base, snapshotHash: 'abc' }).reasons.includes('SNAPSHOT_HASH_INVALID'));
+  assert.ok(manager.validateCheckpoint({ ...base, conversationHash: null }).reasons.includes('CONVERSATION_HASH_MISSING'));
+  assert.ok(manager.validateCheckpoint({ ...base, conversationHash: 'xyz' }).reasons.includes('CONVERSATION_HASH_INVALID'));
+  assert.ok(manager.validateCheckpoint({ ...base, conversationSnapshot: null }).reasons.includes('SNAPSHOT_MISSING'));
+  assert.ok(manager.validateCheckpoint({ ...base, conversationSnapshot: null, snapshotHash: null }).reasons.includes('CONVERSATION_SNAPSHOT_MISSING'));
+
+  const action = { type: 'final', text: 'done' };
+  const saved = store.saveActionSnapshot({
+    requestId: 'mreq-r1-1', sessionId: 's1', runId: 'r1', turn: 1,
+    action, responseHash: sha256('resp'), engineBuildHash: 'build-1',
+  });
+  const cp = manager.save({
+    sessionId: 's1', runId: 'r1', turn: 1, state: 'ready', conversationSnapshot: snap, deadlineAt: FUTURE(),
+    actionSnapshotId: saved.snapshotId, actionHash: saved.actionHash, responseHash: saved.responseHash,
+  });
+  assert.equal(manager.validateCheckpoint(cp, { runStatus: 'running' }).ok, true);
+  assert.ok(manager.validateCheckpoint({ ...cp, responseHash: 'f'.repeat(64) }).reasons.includes('ACTION_SNAPSHOT_RESPONSE_MISMATCH'));
+  assert.ok(manager.validateCheckpoint({ ...cp, actionHash: 'e'.repeat(64) }).reasons.includes('ACTION_SNAPSHOT_HASH_MISMATCH'));
+  assert.ok(manager.validateCheckpoint({ ...cp, actionSnapshotId: 'act-missing' }).reasons.includes('ACTION_SNAPSHOT_MISSING'));
+});

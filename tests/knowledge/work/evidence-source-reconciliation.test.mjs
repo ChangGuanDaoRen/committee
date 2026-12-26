@@ -7,6 +7,10 @@ import path from 'node:path';
 import { openCommittee, MODES } from '../../../src/index.mjs';
 import { createFakeObsidianCli, createFakeVault } from '../../../src/knowledge/providers/obsidian-cli/testing/fake-obsidian-cli.mjs';
 import { createModelEvidenceCollector } from '../../../src/knowledge/work/evidence-reconciliation.mjs';
+import { createUsageLedger } from '../../../src/runtime/model/usage-ledger.mjs';
+import { createModelBroker } from '../../../src/runtime/model/model-broker.mjs';
+import { openAgentSessionStore } from '../../../src/agent-engine/index.mjs';
+import { normalizeModelResponse } from '../../../src/agent-engine/index.mjs';
 
 const DOC_PATH = 'notes/a.md';
 const DOC_CONTENT = '# A\n内容';
@@ -113,6 +117,8 @@ test('MSR3：Model Turn 有请求而 Ledger 缺失 → conflict', async (t) => {
   snap.settled = snap.settled.filter((x) => x !== reqId);
   snap.dispatchStarted = snap.dispatchStarted.filter((x) => x !== reqId);
   snap.reservations = snap.reservations.filter((x) => x.requestId !== reqId);
+  snap.settlements = (snap.settlements ?? []).filter((x) => x.requestId !== reqId);
+  if (snap.requestProviders) delete snap.requestProviders[reqId];
   fs.writeFileSync(ledgerFile, JSON.stringify(snap));
   const ev = await finalize(env);
   assert.equal(ev.snapshot.modelEvidenceStatus, 'conflict');
@@ -147,6 +153,8 @@ test('MSR6：Ledger 不可读 → unavailable，不伪装空数组', async (t) =
   assert.equal(ev.snapshot.modelEvidenceStatus, 'unavailable');
   assert.equal(ev.snapshot.modelEvidenceAvailable, false);
   assert.equal(ev.snapshot.modelRequests.length, 0, '不可用时不产生空请求事实');
+  await assert.rejects(() => env.c.workPackages.submitForReview(env.root, { committeeId: env.committeeId, workId: env.work.workId }),
+    (e) => e.code === 'WORK_EVIDENCE_INVALID');
 });
 
 test('MSR7：Tool Result 正文改变 → Result Hash 与 Evidence Hash 改变；Permit/授权事实入 Hash', async (t) => {
@@ -169,7 +177,198 @@ test('MSR7：Tool Result 正文改变 → Result Hash 与 Evidence Hash 改变�
   assert.notEqual(ev4.evidenceHash, ev3.evidenceHash);
 });
 
-test('MSR8：显式 truncated 标记被识别；真实全量读取不因数量阈值误判', async (t) => {
-  const collector = createModelEvidenceCollector({ loadLedger: () => ({ status: 'missing', snapshot: null }), listModelTurns: () => [] });
-  assert.equal(collector.collect({ runId: 'r1' }).status, 'no_requests');
+test('MSR8：Agent Event 不可读 → unavailable；Event 单边/重复/非法 Request ID → conflict', () => {
+  const base = {
+    loadLedger: () => ({ status: 'missing', snapshot: null }),
+    listModelTurns: () => [],
+    expectedProviderId: () => null,
+  };
+  const eventDown = createModelEvidenceCollector({ ...base, listEvents: () => { throw new Error('events db closed'); } });
+  const down = eventDown.collect({ runId: 'r1' });
+  assert.equal(down.status, 'unavailable');
+  assert.equal(down.available, false);
+  assert.ok(down.unavailableSources.includes('events'));
+
+  const eventOnly = createModelEvidenceCollector({ ...base, listEvents: () => [{ eventType: 'AgentModelRequestDispatched', payload: { requestId: 'req-ghost' } }] });
+  const only = eventOnly.collect({ runId: 'r1' });
+  assert.equal(only.status, 'conflict');
+  assert.ok(only.conflicts.some((c) => c.flag === 'EVENT_WITHOUT_LEDGER_OR_MODEL_TURN' && c.requestId === 'req-ghost'));
+
+  const dup = createModelEvidenceCollector({ ...base, listEvents: () => [
+    { eventType: 'AgentModelRequestDispatched', payload: { requestId: 'req-1' } },
+    { eventType: 'AgentModelRequestDispatched', payload: { requestId: 'req-1' } },
+    { eventType: 'AgentModelRequestDispatched', payload: { requestId: '' } },
+  ] });
+  const d = dup.collect({ runId: 'r1' });
+  assert.ok(d.conflicts.some((c) => c.flag === 'EVENT_DUPLICATE_REQUEST_ID'));
+  assert.ok(d.conflicts.some((c) => c.flag === 'EVENT_INVALID_REQUEST_ID'));
+});
+
+test('MSR9：多请求 Usage 逐请求对账；篡改任一请求 Usage 或 Ledger 累计数均冲突', () => {
+  const now = Date.now();
+  const ledger = createUsageLedger({
+    budget: { maxModelRequests: 5, maxInputTokens: 100, maxOutputTokens: 100, maxTotalTokens: 200, maxWallClockMs: 60000, maxOutputBytes: 1024, maxArtifactBytes: 1024, maxToolInvocations: 5, maxConcurrentRuns: 1 },
+    startedAt: now, deadlineAt: now + 60000, now: () => now,
+  });
+  ledger.reserve({ requestId: 'req-1', inputTokens: 10, maxOutputTokens: 20 });
+  ledger.markDispatchStarted('req-1', { providerId: 'p1' });
+  ledger.settle('req-1', { inputTokens: 10, outputTokens: 5, totalTokens: 15 }, { providerId: 'p1', usageSource: 'provider_reported' });
+  ledger.reserve({ requestId: 'req-2', inputTokens: 20, maxOutputTokens: 30 });
+  ledger.markDispatchStarted('req-2', { providerId: 'p1' });
+  ledger.settle('req-2', { inputTokens: 20, outputTokens: 7, totalTokens: 27 }, { providerId: 'p1', usageSource: 'estimated' });
+  const snapshot = ledger.snapshot();
+  assert.equal(snapshot.version, 2);
+  assert.equal(snapshot.settlements.length, 2);
+  const turns = [
+    { requestId: 'req-1', sessionId: 'session-r1', turn: 1, state: 'settled', providerId: 'p1', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } },
+    { requestId: 'req-2', sessionId: 'session-r1', turn: 2, state: 'settled', providerId: 'p1', usage: { inputTokens: 20, outputTokens: 7, totalTokens: 27 } },
+  ];
+  const events = [
+    { eventType: 'AgentModelRequestDispatched', payload: { requestId: 'req-1' } },
+    { eventType: 'AgentModelRequestDispatched', payload: { requestId: 'req-2' } },
+  ];
+  const mk = (snap, t, ev = events) => createModelEvidenceCollector({
+    loadLedger: () => ({ status: 'ok', snapshot: snap }),
+    listModelTurns: () => t, listEvents: () => ev, expectedProviderId: () => 'p1',
+  }).collect({ runId: 'r1' });
+
+  const ok = mk(snapshot, turns);
+  assert.equal(ok.status, 'consistent');
+  assert.equal(ok.records.length, 2);
+  assert.equal(ok.records.find((r) => r.requestId === 'req-1').ledgerUsageSource, 'provider_reported');
+  assert.equal(ok.records.find((r) => r.requestId === 'req-2').ledgerUsageSource, 'estimated');
+
+  const badTurn = turns.map((t) => t.requestId === 'req-2' ? { ...t, usage: { ...t.usage, outputTokens: 8 } } : t);
+  const c1 = mk(snapshot, badTurn);
+  assert.equal(c1.status, 'conflict');
+  assert.ok(c1.conflicts.some((c) => c.flag === 'USAGE_MISMATCH' && c.requestId === 'req-2'));
+
+  const badTotal = { ...snapshot, inputTokens: 31 };
+  const c2 = mk(badTotal, turns);
+  assert.equal(c2.status, 'conflict');
+  assert.ok(c2.conflicts.some((c) => c.flag === 'LEDGER_TOTAL_USAGE_MISMATCH'));
+
+  const badSettlement = { ...snapshot, settlements: snapshot.settlements.map((x) => x.requestId === 'req-1' ? { ...x, usage: { ...x.usage, inputTokens: 11 } } : x) };
+  const c3 = mk(badSettlement, turns);
+  assert.equal(c3.status, 'conflict');
+  assert.ok(c3.conflicts.some((c) => c.flag === 'USAGE_MISMATCH' && c.requestId === 'req-1'));
+});
+
+test('MSR10：历史 v1 Ledger 无请求级 Usage 证据 → fail-closed（HISTORICAL_USAGE_UNAVAILABLE）', () => {
+  const now = Date.now();
+  const ledger = createUsageLedger({
+    budget: { maxModelRequests: 2, maxInputTokens: 100, maxOutputTokens: 100, maxTotalTokens: 200, maxWallClockMs: 60000, maxOutputBytes: 1024, maxArtifactBytes: 1024, maxToolInvocations: 5, maxConcurrentRuns: 1 },
+    startedAt: now, deadlineAt: now + 60000, now: () => now,
+  });
+  ledger.reserve({ requestId: 'req-1', inputTokens: 10, maxOutputTokens: 20 });
+  ledger.markDispatchStarted('req-1', { providerId: 'p1' });
+  ledger.settle('req-1', { inputTokens: 10, outputTokens: 5, totalTokens: 15 }, { providerId: 'p1', usageSource: 'provider_reported' });
+  const v2 = ledger.snapshot();
+  const v1 = { ...v2, version: 1 };
+  delete v1.settlements; delete v1.requestProviders; delete v1.settlementsAvailable;
+  const restored = createUsageLedger({ budget: v2.budget, snapshot: v1 });
+  assert.equal(restored.status().settlementsAvailable, false, 'v1 可恢复预算状态但无请求级证据');
+  const c = createModelEvidenceCollector({
+    loadLedger: () => ({ status: 'ok', snapshot: v1 }),
+    listModelTurns: () => [{ requestId: 'req-1', sessionId: 'session-r1', turn: 1, state: 'settled', providerId: 'p1', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } }],
+    listEvents: () => [{ eventType: 'AgentModelRequestDispatched', payload: { requestId: 'req-1' } }],
+    expectedProviderId: () => 'p1',
+  }).collect({ runId: 'r1' });
+  assert.equal(c.status, 'conflict');
+  assert.ok(c.conflicts.some((x) => x.flag === 'HISTORICAL_USAGE_UNAVAILABLE'));
+});
+
+test('MSR11：多 Provider 按 Request ID 绑定；篡改任一 Provider 或绑定映射均冲突', async (t) => {
+  const dir = tmp(t);
+  const store = openAgentSessionStore({ file: path.join(dir, 'agent.db') });
+  t.after(() => { try { store.close(); } catch {} });
+  const now = Date.now();
+  let snapshot = null;
+  const parentMap = new Map();
+  const providers = new Map([
+    ['p1', { generate: async () => ({ text: JSON.stringify({ type: 'final', text: 'one' }), usage: { inputTokens: 5, outputTokens: 3, totalTokens: 8 }, finishReason: 'stop' }) }],
+    ['p2', { generate: async () => ({ text: JSON.stringify({ type: 'final', text: 'two' }), usage: { inputTokens: 7, outputTokens: 4, totalTokens: 11 }, finishReason: 'stop' }) }],
+  ]);
+  const registry = {
+    resolve: (id) => {
+      if (!providers.has(id)) throw Object.assign(new Error('not found'), { code: 'MODEL_PROVIDER_NOT_FOUND' });
+      return { provider: providers.get(id), providerId: id };
+    },
+    list: () => [...providers.keys()],
+  };
+  const broker = createModelBroker({
+    registry,
+    getRun: () => ({ status: 'running', createdAt: new Date(now).toISOString(), originalDeadlineAt: now + 60000 }),
+    allowedProviderIds: ['p1', 'p2'],
+    defaultBudget: { maxWallClockMs: 60000 },
+    loadLedger: () => (snapshot ? { status: 'ok', snapshot } : { status: 'missing', snapshot: null }),
+    saveLedger: (runId, snap) => { snapshot = snap; },
+    onRequestProvider: ({ runId, requestId, providerId }) => parentMap.set(`${runId}::${requestId}`, providerId),
+    now: () => now,
+  });
+  const r1 = await broker.handleRequest({ runId: 'r-multi', payload: { providerId: 'p1', requestId: 'req-1', messages: [{ role: 'user', content: 'a' }], maxOutputTokens: 16 } });
+  const r2 = await broker.handleRequest({ runId: 'r-multi', payload: { providerId: 'p2', requestId: 'req-2', messages: [{ role: 'user', content: 'b' }], maxOutputTokens: 16 } });
+  assert.equal(r1.ok, true); assert.equal(r2.ok, true);
+  assert.equal(r1.response.providerId, 'p1'); assert.equal(r2.response.providerId, 'p2');
+  assert.equal(parentMap.get('r-multi::req-1'), 'p1');
+  assert.equal(parentMap.get('r-multi::req-2'), 'p2');
+  assert.equal(normalizeModelResponse({ text: 'x', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, usageConfidence: 'estimated' }).usageConfidence, 'estimated');
+  assert.equal(normalizeModelResponse({ text: 'x', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, usageConfidence: 'provider_reported' }).usage.source, 'provider_reported');
+
+  store.upsertSession({ sessionId: 'session-r-multi', agentPrincipalId: 'p', committeeId: 'c', status: 'active', createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString() });
+  store.upsertModelTurn({ requestId: 'req-1', sessionId: 'session-r-multi', runId: 'r-multi', turn: 1, state: 'settled', providerId: 'p1', usage: r1.response.usage });
+  store.upsertModelTurn({ requestId: 'req-2', sessionId: 'session-r-multi', runId: 'r-multi', turn: 2, state: 'settled', providerId: 'p2', usage: r2.response.usage });
+  const events = [
+    { eventType: 'AgentModelRequestDispatched', payload: { requestId: 'req-1' } },
+    { eventType: 'AgentModelRequestDispatched', payload: { requestId: 'req-2' } },
+  ];
+  const collector = createModelEvidenceCollector({
+    loadLedger: () => ({ status: 'ok', snapshot }),
+    listModelTurns: (sid) => store.listModelTurns(sid),
+    listEvents: () => events,
+    expectedProviderId: (runId, requestId) => parentMap.get(`${runId}::${requestId}`) ?? null,
+  });
+  const ok = collector.collect({ runId: 'r-multi', sessionId: 'session-r-multi' });
+  assert.equal(ok.status, 'consistent', JSON.stringify(ok.conflicts));
+  const byId = Object.fromEntries(ok.records.map((r) => [r.requestId, r]));
+  assert.equal(byId['req-1'].providerId, 'p1');
+  assert.equal(byId['req-2'].providerId, 'p2');
+  assert.equal(byId['req-1'].providerVerified, true);
+  assert.equal(byId['req-2'].providerVerified, true);
+
+  // 篡改 Model Turn Provider → 冲突
+  store.__rawDatabaseForTests.exec("UPDATE agent_model_turn SET provider_id='p1' WHERE request_id='req-2'");
+  const bad = collector.collect({ runId: 'r-multi', sessionId: 'session-r-multi' });
+  assert.equal(bad.status, 'conflict');
+  assert.ok(bad.conflicts.some((c) => c.flag === 'PROVIDER_MISMATCH' && c.requestId === 'req-2'));
+});
+
+test('MSR12：多 Run 状态单调聚合（available + no_requests 保持 available；conflict/unavailable 整体降级）', async (t) => {
+  const env = await setup(t);
+  const ev1 = await finalize(env);
+  const run2 = await env.c.runtime.startRun({ actorContext: env.root, runRequestId: 'reconcile-2', adapterId: 'fake', text: 'no model request' });
+  assert.equal(run2.status, 'completed');
+  env.c.workPackages.linkRun(env.root, { committeeId: env.committeeId, workId: env.work.workId, runId: run2.runId });
+  const ev2 = await finalize(env);
+  assert.equal(ev2.snapshot.modelEvidenceStatus, 'available', JSON.stringify(ev2.snapshot.problems));
+  assert.equal(ev2.snapshot.modelReconciliations.length, 2);
+  const byRun = Object.fromEntries(ev2.snapshot.modelReconciliations.map((x) => [x.runId, x]));
+  assert.equal(byRun[env.run.runId].status, 'consistent');
+  assert.equal(byRun[run2.runId].status, 'no_requests');
+  assert.notEqual(ev2.evidenceHash, ev1.evidenceHash, 'Digest 覆盖全部 Run 对账结果');
+
+  // 任一 Run 冲突 → 整体 conflict
+  const raw = env.c.__internal.agentSessionStore.__rawDatabaseForTests;
+  raw.exec("UPDATE agent_model_turn SET provider_id='evil' WHERE session_id='session-" + env.run.runId + "'");
+  const conflictEv = await finalize(env);
+  assert.equal(conflictEv.snapshot.modelEvidenceStatus, 'conflict');
+  assert.ok(conflictEv.snapshot.problems.some((p) => p.includes('MODEL_RECONCILE_CONFLICT')));
+
+  // 任一 Run Ledger 不可读 → 整体 unavailable（即使另一个 Run 正常）
+  raw.exec("UPDATE agent_model_turn SET provider_id='fake-model' WHERE session_id='session-" + env.run.runId + "'");
+  fs.writeFileSync(path.join(env.dir, 'model-usage', `${run2.runId}.json`), '{not-json');
+  const unavailableEv = await finalize(env);
+  assert.equal(unavailableEv.snapshot.modelEvidenceStatus, 'unavailable');
+  assert.ok(unavailableEv.snapshot.problems.some((p) => p.startsWith('MODEL_EVIDENCE_UNAVAILABLE')));
+  assert.equal(unavailableEv.snapshot.modelEvidenceAvailable, false);
 });

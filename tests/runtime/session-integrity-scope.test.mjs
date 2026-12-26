@@ -22,7 +22,7 @@ function seed(store, { sessionId, principalId, committeeId, withCheckpoint = tru
   if (withCheckpoint) {
     const snap = [{ role: 'user', content: 'x' }];
     const h = crypto.createHash('sha256').update(JSON.stringify(snap)).digest('hex');
-    store.saveCheckpoint({ sessionId, runId: 'r-' + sessionId, turn: 1, state: 'ready', conversationHash: h, conversationSnapshot: snap, snapshotHash: h });
+    store.saveCheckpoint({ sessionId, runId: 'r-' + sessionId, turn: 1, state: 'ready', conversationHash: h, conversationSnapshot: snap, snapshotHash: h, engineBuildHash: 'b'.repeat(64) });
   }
 }
 
