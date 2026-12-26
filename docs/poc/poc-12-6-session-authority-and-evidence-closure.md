@@ -118,7 +118,28 @@ DM1–DM6、`checkpoint-process-recovery.test.mjs` PR1–PR6。
 | 全部 Demo（poc10–poc12:6） | 11/11 exit 0 |
 | `npm run audit:legacy` | ok=true, findings=[] |
 
-CI 与最终 HEAD 见最终回填。
+## 十一、Git 与 CI
+
+- 分支：`feat/poc-12-6-session-authority-and-evidence-closure`
+- 基线：`55fd00c6d02848c60a1523552aa93b2d2d2dca97`
+- 提交：
+  - `012c4f3` feat(poc-12.6): session authority, parent-owned recovery and evidence atomicity
+  - `674cff1` test(poc-12.6): cover session authority, restore facts, budget continuity, immutable bindings and evidence atomicity
+  - `f8f84d4` docs(poc-12.6): report, architecture, security, runbook, ADR-138..145, demo and CI
+- 代码完成 HEAD：`f8f84d4`（后续仅文档回填提交，不改变代码）
+
+POC-12.2 非 Docker Workflow（`f8f84d4`）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51876918722
+
+| Job | 结果 | 链接 |
+|---|---|---|
+| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51876918722/job/160386902635 |
+| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51876918722/job/160386902321 |
+| Docker scope notice | success（仅范围声明） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51876918722/job/160386902541 |
+
+POC-09 CI（Docker，`f8f84d4`）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51876918690
+- Windows platform (DPAPI)：success
+- Linux unit + integration / Linux Docker (real containers)：failure（既有真实失败保留：DNS 未隔离、`/proc/1/root/etc/shadow` 可见、Root Filesystem UNKNOWN；未修绿、未跳过、未放宽断言）
+- DW9/DW10 错误映射未在本阶段修改，原测试保留原样。
 
 ## 十、POC-13 准入
 
