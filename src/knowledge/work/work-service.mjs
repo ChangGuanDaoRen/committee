@@ -91,7 +91,7 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
   /** 创建（draft）。 */
   function createWorkPackage({
     projectId, committeeId, title, objective, allowedSourceIds = [], createdBy, workId = null,
-    acceptanceCriteria = [],
+    acceptanceCriteria = [], resolutionId = null, agendaItemId = null, mandateId = null,
   }) {
     if (!projectId || !committeeId || !title) {
       throw workError(WORK_ERROR.INVALID_INPUT, 'projectId / committeeId / title 必填');
@@ -103,6 +103,7 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       status: WORK_STATUS.DRAFT, createdBy: String(createdBy ?? 'unknown'),
       allowedSourceIds: [...allowedSourceIds], contextManifestId: null,
       acceptanceCriteria: criteria,
+      resolutionId, agendaItemId, mandateId,
       createdAt: iso(), updatedAt: iso(),
     });
     store.appendEvent({

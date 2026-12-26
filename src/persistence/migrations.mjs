@@ -111,6 +111,19 @@ export const MIGRATIONS = Object.freeze([
       { conditional: 'add_mandate_basis_decision' },
     ],
   },
+  {
+    from: 5,
+    to: 6,
+    description: 'POC-12.9 → POC-13：RoleDefinition 语义键、Mandate basis_resolution_id、Agenda/Resolution 投影',
+    statements: [
+      { conditional: 'add_role_definition_semantic_key' },
+      { conditional: 'add_mandate_basis_resolution' },
+      { conditional: 'add_meeting_agenda_binding' },
+      { conditional: 'add_minutes_org_links' },
+      { conditional: 'add_agenda_created_by' },
+      { conditional: 'add_resolution_created_by' },
+    ],
+  },
 ]);
 
 /**
@@ -134,6 +147,66 @@ export function runMigrations(db, fromVersion, targetVersion) {
           const hasCol = db.all("SELECT name FROM pragma_table_info('org_projection_mandate')")
             .some((c) => c.name === 'basis_decision_id');
           if (!hasCol) db.exec('ALTER TABLE org_projection_mandate ADD COLUMN basis_decision_id TEXT');
+          continue;
+        }
+        if (typeof statement === 'object' && statement?.conditional === 'add_role_definition_semantic_key') {
+          const hasTable = db.get(
+            "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='org_projection_role_definition'",
+          );
+          if (!hasTable) continue;
+          const hasCol = db.all("SELECT name FROM pragma_table_info('org_projection_role_definition')")
+            .some((c) => c.name === 'semantic_key');
+          if (!hasCol) db.exec('ALTER TABLE org_projection_role_definition ADD COLUMN semantic_key TEXT');
+          continue;
+        }
+        if (typeof statement === 'object' && statement?.conditional === 'add_mandate_basis_resolution') {
+          const hasTable = db.get(
+            "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='org_projection_mandate'",
+          );
+          if (!hasTable) continue;
+          const hasCol = db.all("SELECT name FROM pragma_table_info('org_projection_mandate')")
+            .some((c) => c.name === 'basis_resolution_id');
+          if (!hasCol) db.exec('ALTER TABLE org_projection_mandate ADD COLUMN basis_resolution_id TEXT');
+          continue;
+        }
+        if (typeof statement === 'object' && statement?.conditional === 'add_meeting_agenda_binding') {
+          const hasTable = db.get(
+            "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='org_projection_meeting'",
+          );
+          if (!hasTable) continue;
+          const cols = new Set(db.all("SELECT name FROM pragma_table_info('org_projection_meeting')").map((c) => c.name));
+          if (!cols.has('agenda_id')) db.exec('ALTER TABLE org_projection_meeting ADD COLUMN agenda_id TEXT');
+          if (!cols.has('agenda_content_hash')) db.exec('ALTER TABLE org_projection_meeting ADD COLUMN agenda_content_hash TEXT');
+          continue;
+        }
+        if (typeof statement === 'object' && statement?.conditional === 'add_minutes_org_links') {
+          const hasTable = db.get(
+            "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='org_projection_minutes'",
+          );
+          if (!hasTable) continue;
+          const cols = new Set(db.all("SELECT name FROM pragma_table_info('org_projection_minutes')").map((c) => c.name));
+          if (!cols.has('agenda_id')) db.exec('ALTER TABLE org_projection_minutes ADD COLUMN agenda_id TEXT');
+          if (!cols.has('agenda_item_ids_json')) db.exec("ALTER TABLE org_projection_minutes ADD COLUMN agenda_item_ids_json TEXT NOT NULL DEFAULT '[]'");
+          if (!cols.has('proposal_ids_json')) db.exec("ALTER TABLE org_projection_minutes ADD COLUMN proposal_ids_json TEXT NOT NULL DEFAULT '[]'");
+          if (!cols.has('resolution_ids_json')) db.exec("ALTER TABLE org_projection_minutes ADD COLUMN resolution_ids_json TEXT NOT NULL DEFAULT '[]'");
+          continue;
+        }
+        if (typeof statement === 'object' && statement?.conditional === 'add_agenda_created_by') {
+          const hasTable = db.get(
+            "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='org_projection_agenda'",
+          );
+          if (!hasTable) continue;
+          const cols = new Set(db.all("SELECT name FROM pragma_table_info('org_projection_agenda')").map((c) => c.name));
+          if (!cols.has('created_by')) db.exec('ALTER TABLE org_projection_agenda ADD COLUMN created_by TEXT');
+          continue;
+        }
+        if (typeof statement === 'object' && statement?.conditional === 'add_resolution_created_by') {
+          const hasTable = db.get(
+            "SELECT 1 AS x FROM sqlite_master WHERE type='table' AND name='org_projection_resolution'",
+          );
+          if (!hasTable) continue;
+          const cols = new Set(db.all("SELECT name FROM pragma_table_info('org_projection_resolution')").map((c) => c.name));
+          if (!cols.has('created_by')) db.exec('ALTER TABLE org_projection_resolution ADD COLUMN created_by TEXT');
           continue;
         }
         db.exec(statement);

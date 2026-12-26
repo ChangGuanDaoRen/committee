@@ -282,7 +282,7 @@ export function assertCanRevokeMembership(snapshot, { membershipId }) {
 }
 
 /** 定义职务前检查。 */
-export function assertCanDefineRole(snapshot, { committeeId, name }) {
+export function assertCanDefineRole(snapshot, { committeeId, name, semanticKey = null }) {
   const committees = indexById(snapshot.committees, 'committee_id');
   const committee = committees.get(committeeId);
   if (!committee) {
@@ -300,6 +300,19 @@ export function assertCanDefineRole(snapshot, { committeeId, name }) {
       `委员会 ${committeeId} 已有同名职务：${name}`,
       { committeeId, name, roleDefinitionId: dup.role_definition_id },
     );
+  }
+  // POC-13：显式语义标识在委员会内唯一（历史未映射 semantic_key=null 不参与冲突）
+  if (semanticKey) {
+    const semanticDup = snapshot.roleDefinitions.find(
+      (r) => r.committee_id === committeeId && r.semantic_key === semanticKey,
+    );
+    if (semanticDup) {
+      throw domainError(
+        ORG_ERROR.ROLE_SEMANTIC_KEY_DUPLICATE,
+        `委员会 ${committeeId} 已有相同语义标识的职务：${semanticKey}`,
+        { committeeId, semanticKey, roleDefinitionId: semanticDup.role_definition_id },
+      );
+    }
   }
 }
 

@@ -91,6 +91,7 @@ export function createBootstrapChannel({ store, org, auth, mode }) {
       committeeId,
       name: '主席',
       scope: 'leadership',
+      semanticKey: 'committee.chair',
       actorRef,
     });
     const roleDefinitionId = roleEvent.payload.roleDefinitionId;

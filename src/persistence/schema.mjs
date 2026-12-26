@@ -11,10 +11,10 @@
 //   不把业务规则全塞进 SQL，否则错误定位与测试都变难。
 
 /** 数据库结构版本。v1=POC-01；v2=POC-01.1；v3=POC-02；v4=POC-03。 */
-export const DB_SCHEMA_VERSION = 5;
+export const DB_SCHEMA_VERSION = 6;
 
 /** 当前写入事件的 payload 版本。 */
-export const EVENT_SCHEMA_VERSION = 4;
+export const EVENT_SCHEMA_VERSION = 5;
 
 /** POC-01 / POC-02 只使用一个全局事件流。 */
 export const STREAM_ID = 'org';
@@ -49,6 +49,14 @@ export const EVENT_TYPES = Object.freeze([
   'DecisionRecorded',
   'MeetingMinutesDrafted',
   'MeetingMinutesApproved',
+  // POC-13 组织实体化事件
+  'AgendaCreated',
+  'AgendaItemAdded',
+  'AgendaItemReordered',
+  'AgendaFrozen',
+  'AgendaAmended',
+  'ResolutionIssued',
+  'ResolutionSuperseded',
 ]);
 
 /** 事件表结构（v1 起未变，v2 加 request_hash）。 */
@@ -136,6 +144,7 @@ CREATE TABLE IF NOT EXISTS org_projection_role_definition (
   committee_id       TEXT NOT NULL REFERENCES org_projection_committee(committee_id),
   name               TEXT NOT NULL CHECK (length(trim(name)) > 0),
   scope              TEXT NOT NULL CHECK (scope IN ('member', 'leadership')),
+  semantic_key       TEXT,
   defined_at         TEXT NOT NULL
 );
 
@@ -196,7 +205,8 @@ CREATE TABLE IF NOT EXISTS org_projection_mandate (
   revoked_at             TEXT,
   request_fingerprint    TEXT NOT NULL,
   -- POC-05：Decision → Mandate 追溯（历史 Mandate 为 NULL）
-  basis_decision_id      TEXT
+  basis_decision_id      TEXT,
+  basis_resolution_id    TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_org_mandate_grantee ON org_projection_mandate (grantee_principal_id);
@@ -249,7 +259,10 @@ CREATE TABLE IF NOT EXISTS org_projection_meeting (
   electorate_snapshot_hash TEXT,
   created_by              TEXT NOT NULL,
   created_at              TEXT NOT NULL,
-  cancelled_at            TEXT
+  cancelled_at            TEXT,
+  -- POC-13：会议开启时绑定的议程快照（历史会议为 NULL）
+  agenda_id               TEXT,
+  agenda_content_hash     TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_org_meeting_committee ON org_projection_meeting (committee_id);
@@ -354,6 +367,11 @@ CREATE TABLE IF NOT EXISTS org_projection_minutes (
   content_hash          TEXT NOT NULL,
   referenced_event_ids_json TEXT NOT NULL DEFAULT '[]',
   decision_ids_json     TEXT NOT NULL DEFAULT '[]',
+  -- POC-13：Minutes 与 Agenda / AgendaItem / Proposal / Resolution 的正式关联
+  agenda_id             TEXT,
+  agenda_item_ids_json  TEXT NOT NULL DEFAULT '[]',
+  proposal_ids_json     TEXT NOT NULL DEFAULT '[]',
+  resolution_ids_json   TEXT NOT NULL DEFAULT '[]',
   supersedes_minutes_id TEXT,
   status                TEXT NOT NULL CHECK (status IN ('draft', 'approved')),
   created_by            TEXT NOT NULL,
@@ -364,6 +382,65 @@ CREATE TABLE IF NOT EXISTS org_projection_minutes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_org_minutes_meeting ON org_projection_minutes (meeting_id);
+`;
+
+/** POC-13 组织实体化投影（Agenda / AgendaItem / Resolution）。 */
+export const ORGANIZATION_MODEL_PROJECTION_SQL = `
+CREATE TABLE IF NOT EXISTS org_projection_agenda (
+  agenda_id             TEXT NOT NULL PRIMARY KEY,
+  meeting_id            TEXT NOT NULL,
+  committee_id          TEXT NOT NULL,
+  revision              INTEGER NOT NULL CHECK (revision >= 1),
+  status                TEXT NOT NULL CHECK (status IN ('draft', 'frozen', 'amended')),
+  content_hash          TEXT NOT NULL,
+  supersedes_agenda_id  TEXT,
+  frozen_at             TEXT,
+  created_by            TEXT,
+  created_at            TEXT NOT NULL,
+  updated_at            TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_agenda_meeting ON org_projection_agenda (meeting_id);
+CREATE INDEX IF NOT EXISTS idx_org_agenda_committee ON org_projection_agenda (committee_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_org_agenda_revision ON org_projection_agenda (meeting_id, revision);
+
+CREATE TABLE IF NOT EXISTS org_projection_agenda_item (
+  agenda_item_id   TEXT NOT NULL PRIMARY KEY,
+  agenda_id        TEXT NOT NULL,
+  sequence         INTEGER NOT NULL,
+  title            TEXT NOT NULL,
+  description      TEXT,
+  item_type        TEXT NOT NULL CHECK (item_type IN ('report', 'discussion', 'deliberation', 'vote')),
+  proposal_id      TEXT,
+  status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'removed')),
+  created_at       TEXT NOT NULL,
+  UNIQUE (agenda_id, sequence)
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_agenda_item_agenda ON org_projection_agenda_item (agenda_id, sequence);
+
+CREATE TABLE IF NOT EXISTS org_projection_resolution (
+  resolution_id            TEXT NOT NULL PRIMARY KEY,
+  decision_id              TEXT NOT NULL,
+  committee_id             TEXT NOT NULL,
+  meeting_id               TEXT NOT NULL,
+  proposal_id              TEXT NOT NULL,
+  agenda_item_id           TEXT,
+  title                    TEXT NOT NULL,
+  body                     TEXT NOT NULL,
+  content_hash             TEXT NOT NULL,
+  version                  INTEGER NOT NULL CHECK (version >= 1),
+  supersedes_resolution_id TEXT,
+  status                   TEXT NOT NULL DEFAULT 'issued' CHECK (status IN ('issued', 'superseded')),
+  created_by               TEXT,
+  created_at               TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_resolution_committee ON org_projection_resolution (committee_id);
+CREATE INDEX IF NOT EXISTS idx_org_resolution_meeting ON org_projection_resolution (meeting_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_org_resolution_decision_version ON org_projection_resolution (decision_id, version);
+-- POC-13：同一 Decision 同时只能有一份 issued 的正式 Resolution（更正时旧版先转为 superseded）
+CREATE UNIQUE INDEX IF NOT EXISTS ux_org_resolution_issued_decision ON org_projection_resolution (decision_id) WHERE status = 'issued';
 `;
 
 /** 只追加保护（数据库层）。 */
@@ -382,4 +459,4 @@ END;
 `;
 
 /** 全新数据库初始化用的完整结构。 */
-export const CORE_SCHEMA_SQL = `${EVENT_TABLE_SQL}\n${PROJECTION_SQL}\n${AUTHORIZATION_PROJECTION_SQL}\n${GOVERNANCE_PROJECTION_SQL}`;
+export const CORE_SCHEMA_SQL = `${EVENT_TABLE_SQL}\n${PROJECTION_SQL}\n${AUTHORIZATION_PROJECTION_SQL}\n${GOVERNANCE_PROJECTION_SQL}\n${ORGANIZATION_MODEL_PROJECTION_SQL}`;

@@ -83,6 +83,7 @@ export function createAuthorizationService(store, { idFactory = makeId, now = ()
       parentMandateId = null,
       delegationId = null,
       basisDecisionId = null,
+      basisResolutionId = null,
       mandateId = idFactory('mnd'),
       actorRef,
       maxTtlMs = MAX_MANDATE_TTL_MS,
@@ -104,17 +105,33 @@ export function createAuthorizationService(store, { idFactory = makeId, now = ()
       assertKnownAction(action);
     }
 
+    const snap = readSnapshot();
+    let effectiveBasisDecisionId = basisDecisionId;
+    // POC-13：basisResolutionId 必须与真实 Resolution 一致，并继承其 decisionId；
+    // Resolution 不自动授权，只作为来源引用，仍须通过现有完整 Mandate 校验与显式签发。
+    if (basisResolutionId) {
+      const resolution = snap.resolutions?.find((r) => r.resolution_id === basisResolutionId);
+      if (!resolution || resolution.status !== 'issued') {
+        throw authError(AUTH_ERROR.MANDATE_INVALID_FIELDS, `Resolution 不存在或已失效：${basisResolutionId}`);
+      }
+      if (resolution.committee_id !== committeeId) {
+        throw authError(AUTH_ERROR.MANDATE_INVALID_FIELDS, 'Resolution 委员会与 Mandate 不一致');
+      }
+      if (effectiveBasisDecisionId && effectiveBasisDecisionId !== resolution.decision_id) {
+        throw authError(AUTH_ERROR.MANDATE_INVALID_FIELDS, 'basisDecisionId 与 Resolution.decisionId 不一致');
+      }
+      effectiveBasisDecisionId = resolution.decision_id;
+    }
     const payload = validatePayload('MandateIssued', {
       mandateId, issuerPrincipalId, granteePrincipalId, committeeId, membershipId,
       basisRoleAssignmentId, actions, toolIds, resourceScope, constraints,
       validFrom, expiresAt, delegable, maxDelegationDepth,
       parentMandateId, delegationId, policyVersion: ACTION_CATALOG_VERSION,
-      basisDecisionId,
+      basisDecisionId: effectiveBasisDecisionId,
+      basisResolutionId,
     });
 
     assertMandateFields(payload, { maxTtlMs, now: now() });
-
-    const snap = readSnapshot();
     const principals = new Map(snap.principals.map((p) => [p.principal_id, p]));
     const committees = new Map(snap.committees.map((c) => [c.committee_id, c]));
     const memberships = new Map(snap.memberships.map((m) => [m.membership_id, m]));

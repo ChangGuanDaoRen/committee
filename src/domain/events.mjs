@@ -8,7 +8,7 @@ import { domainError, ORG_ERROR } from './errors.mjs';
 import { validateGovernancePayload, isGovernanceEventType } from '../governance/governance-events.mjs';
 
 /** 事件结构版本。POC-03 新增授权事件为 v3；POC-01/POC-02 旧事件保持 v1/v2。 */
-export const EVENT_SCHEMA_VERSION = 4;
+export const EVENT_SCHEMA_VERSION = 5;
 export const LEGACY_EVENT_SCHEMA_VERSION = 1;
 
 export const PRINCIPAL_KINDS = Object.freeze(['user-root', 'agent', 'service']);
@@ -53,6 +53,14 @@ export const EVENT_TYPES = Object.freeze([
   'DecisionRecorded',
   'MeetingMinutesDrafted',
   'MeetingMinutesApproved',
+  // POC-13 组织实体化事件
+  'AgendaCreated',
+  'AgendaItemAdded',
+  'AgendaItemReordered',
+  'AgendaFrozen',
+  'AgendaAmended',
+  'ResolutionIssued',
+  'ResolutionSuperseded',
 ]);
 
 function requireNonEmptyString(value, field) {
@@ -100,6 +108,25 @@ function requireIsoString(value, field) {
  * 字符串数组：去重 + 确定性排序，保证指纹稳定。
  * allowEmpty=true 用于 toolIds：纯组织授权不授予任何工具，空数组是合法语义。
  */
+function requireOrderedStringArray(value, field) {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 必须是非空字符串数组`, { field });
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.trim() === '' || item.length > 200) {
+      throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 含非法元素`, { field, item });
+    }
+    if (seen.has(item)) {
+      throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 含重复元素`, { field, item });
+    }
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
 function requireSortedStringArray(value, field, { allowEmpty = false } = {}) {
   if (!Array.isArray(value)) {
     throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 必须是字符串数组`, { field });
@@ -299,6 +326,7 @@ export function validatePayload(eventType, payload, schemaVersion = EVENT_SCHEMA
         committeeId: requireNonEmptyString(p.committeeId, 'committeeId'),
         name: requireNonEmptyString(p.name, 'name'),
         scope: requireEnum(p.scope, ROLE_SCOPES, 'scope', ORG_ERROR.ROLE_INVALID_SCOPE),
+        ...(p.semanticKey === undefined ? {} : { semanticKey: requireNonEmptyString(p.semanticKey, 'semanticKey') }),
       };
 
     case 'RoleAssigned':
@@ -336,6 +364,7 @@ export function validatePayload(eventType, payload, schemaVersion = EVENT_SCHEMA
         policyVersion: requireNonEmptyString(p.policyVersion, 'policyVersion'),
         // POC-05：Decision → Mandate 依据关联（历史 Mandate 为 null）
         basisDecisionId: requireNullableString(p.basisDecisionId, 'basisDecisionId'),
+        basisResolutionId: requireNullableString(p.basisResolutionId, 'basisResolutionId'),
       };
 
     case 'MandateRevoked':
@@ -358,6 +387,75 @@ export function validatePayload(eventType, payload, schemaVersion = EVENT_SCHEMA
       return {
         delegationId: requireNonEmptyString(p.delegationId, 'delegationId'),
         ...(p.reason === undefined ? {} : { reason: requireNonEmptyString(p.reason, 'reason') }),
+      };
+
+    case 'AgendaCreated':
+      return {
+        agendaId: requireNonEmptyString(p.agendaId, 'agendaId'),
+        meetingId: requireNonEmptyString(p.meetingId, 'meetingId'),
+        committeeId: requireNonEmptyString(p.committeeId, 'committeeId'),
+        revision: requireNonNegativeInt(p.revision, 'revision'),
+        status: requireEnum(p.status, ['draft', 'frozen', 'amended'], 'status'),
+        contentHash: requireNonEmptyString(p.contentHash, 'contentHash'),
+        ...(p.createdBy === undefined ? {} : { createdBy: requireNonEmptyString(p.createdBy, 'createdBy') }),
+        ...(p.supersedesAgendaId === undefined ? {} : { supersedesAgendaId: requireNullableString(p.supersedesAgendaId, 'supersedesAgendaId') }),
+      };
+
+    case 'AgendaItemAdded':
+      return {
+        agendaId: requireNonEmptyString(p.agendaId, 'agendaId'),
+        agendaItemId: requireNonEmptyString(p.agendaItemId, 'agendaItemId'),
+        sequence: requireNonNegativeInt(p.sequence, 'sequence'),
+        title: requireNonEmptyString(p.title, 'title'),
+        description: requireNullableString(p.description, 'description'),
+        itemType: requireEnum(p.itemType, ['report', 'discussion', 'deliberation', 'vote'], 'itemType'),
+        ...(p.proposalId === undefined ? {} : { proposalId: requireNullableString(p.proposalId, 'proposalId') }),
+      };
+
+    case 'AgendaItemReordered':
+      return {
+        agendaId: requireNonEmptyString(p.agendaId, 'agendaId'),
+        order: requireOrderedStringArray(p.order, 'order'),
+      };
+
+    case 'AgendaFrozen':
+      return {
+        agendaId: requireNonEmptyString(p.agendaId, 'agendaId'),
+        meetingId: requireNonEmptyString(p.meetingId, 'meetingId'),
+        contentHash: requireNonEmptyString(p.contentHash, 'contentHash'),
+      };
+
+    case 'AgendaAmended':
+      return {
+        agendaId: requireNonEmptyString(p.agendaId, 'agendaId'),
+        meetingId: requireNonEmptyString(p.meetingId, 'meetingId'),
+        committeeId: requireNonEmptyString(p.committeeId, 'committeeId'),
+        supersedesAgendaId: requireNonEmptyString(p.supersedesAgendaId, 'supersedesAgendaId'),
+        revision: requireNonNegativeInt(p.revision, 'revision'),
+        contentHash: requireNonEmptyString(p.contentHash, 'contentHash'),
+        ...(p.createdBy === undefined ? {} : { createdBy: requireNonEmptyString(p.createdBy, 'createdBy') }),
+      };
+
+    case 'ResolutionIssued':
+      return {
+        resolutionId: requireNonEmptyString(p.resolutionId, 'resolutionId'),
+        decisionId: requireNonEmptyString(p.decisionId, 'decisionId'),
+        committeeId: requireNonEmptyString(p.committeeId, 'committeeId'),
+        meetingId: requireNonEmptyString(p.meetingId, 'meetingId'),
+        proposalId: requireNonEmptyString(p.proposalId, 'proposalId'),
+        agendaItemId: requireNullableString(p.agendaItemId, 'agendaItemId'),
+        title: requireNonEmptyString(p.title, 'title'),
+        body: requireNonEmptyString(p.body, 'body'),
+        contentHash: requireNonEmptyString(p.contentHash, 'contentHash'),
+        version: requireNonNegativeInt(p.version, 'version'),
+        ...(p.createdBy === undefined ? {} : { createdBy: requireNonEmptyString(p.createdBy, 'createdBy') }),
+        ...(p.supersedesResolutionId === undefined ? {} : { supersedesResolutionId: requireNullableString(p.supersedesResolutionId, 'supersedesResolutionId') }),
+      };
+
+    case 'ResolutionSuperseded':
+      return {
+        resolutionId: requireNonEmptyString(p.resolutionId, 'resolutionId'),
+        reason: requireNonEmptyString(p.reason, 'reason'),
       };
 
     default:

@@ -99,9 +99,9 @@ export function createAuthorizedOrganizationService({
     },
 
     // ---------------- Role ----------------
-    defineRole(actorContext, { roleDefinitionId, committeeId, name, scope = 'member' }) {
+    defineRole(actorContext, { roleDefinitionId, committeeId, name, scope = 'member', semanticKey = null }) {
       return guarded(actorContext, 'organization.role.define', { type: 'committee', id: committeeId }, ({ actorRef }) => (
-        org.defineRole({ roleDefinitionId, committeeId, name, scope, actorRef })
+        org.defineRole({ roleDefinitionId, committeeId, name, scope, semanticKey, actorRef })
       ));
     },
 

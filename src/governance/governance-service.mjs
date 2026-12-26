@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { canonicalJson } from '../persistence/canonical-json.mjs';
 import { validateGovernancePayload } from './governance-events.mjs';
 import { govError, GOV_ERROR } from './governance-errors.mjs';
+import { agendaContentHash } from './organization-model-service.mjs';
 import {
   electorateSnapshotHash, minutesContentHash, activeElectorateOf,
   requireMeeting, requireProposal, requireVote, requireDecision,
@@ -126,19 +127,59 @@ export function createGovernanceService({ store, ruleRegistry, now = () => Date.
       ruleSetFingerprint: meeting.rule_set_fingerprint,
     });
 
-    const event = appendOne('MeetingOpened', {
+    // POC-13：会议开启时绑定议程快照（与选举人冻结同一机制）
+    const actorRef = `principal:${actorContext.principalId}`;
+    const latestAgenda = snapshot.agendas
+      .filter((a) => a.meeting_id === meetingId)
+      .sort((a, b) => b.revision - a.revision)[0] ?? null;
+    let agendaId = null;
+    let agendaContentHashValue = null;
+    const preEvents = [];
+    if (latestAgenda) {
+      const items = snapshot.agendaItems
+        .filter((i) => i.agenda_id === latestAgenda.agenda_id)
+        .sort((a, b) => a.sequence - b.sequence);
+      const computedHash = agendaContentHash(items);
+      if (latestAgenda.status === 'draft') {
+        agendaId = latestAgenda.agenda_id;
+        agendaContentHashValue = computedHash;
+        preEvents.push({
+          eventType: 'AgendaFrozen',
+          payload: { agendaId, meetingId, contentHash: computedHash },
+          actorRef,
+          idempotencyKey: `agenda-frozen:${agendaId}`,
+        });
+      } else if (latestAgenda.status === 'frozen') {
+        if (latestAgenda.content_hash && latestAgenda.content_hash !== computedHash) {
+          throw govError(GOV_ERROR.INVALID_INPUT, `已冻结议程内容与 Hash 不一致：${latestAgenda.agenda_id}`);
+        }
+        agendaId = latestAgenda.agenda_id;
+        agendaContentHashValue = latestAgenda.content_hash ?? computedHash;
+      }
+    }
+
+    const openedPayload = validateGovernancePayload('MeetingOpened', {
       meetingId,
       electorateMembershipIds: electorate,
       electorateSnapshotHash: electorateSnapshotHash(electorate),
       ruleSetId: meeting.rule_set_id,
       ruleSetVersion: meeting.rule_set_version,
       ruleSetFingerprint: meeting.rule_set_fingerprint,
-    }, {
-      actorRef: `principal:${actorContext.principalId}`,
-      expectedRevision: snapshot.revision,
-      idempotencyKey: `meeting-opened:${meetingId}`,
+      ...(agendaId ? { agendaId, agendaContentHash: agendaContentHashValue } : {}),
     });
-    return { meetingId, electorate, event };
+    const allInputs = [
+      ...preEvents,
+      {
+        eventType: 'MeetingOpened', payload: openedPayload, actorRef,
+        idempotencyKey: `meeting-opened:${meetingId}`,
+      },
+    ];
+    const events = store.appendEvents(allInputs, { expectedRevision: snapshot.revision }).events;
+    const event = events[events.length - 1];
+    return {
+      meetingId, electorate, event,
+      agendaId, agendaContentHash: agendaContentHashValue,
+    };
   }
 
   function recordAttendance({ actorContext, meetingId, membershipId }) {
@@ -616,7 +657,11 @@ export function createGovernanceService({ store, ruleRegistry, now = () => Date.
   // Minutes
   // -------------------------------------------------------------------------
 
-  function draftMinutes({ actorContext, meetingId, content, referencedEventIds = [], decisionIds = [], supersedesMinutesId = null }) {
+  function draftMinutes({
+    actorContext, meetingId, content, referencedEventIds = [], decisionIds = [],
+    agendaId = null, agendaItemIds = [], proposalIds = [], resolutionIds = [],
+    supersedesMinutesId = null,
+  }) {
     const snapshot = store.readSnapshot();
     const meeting = requireMeeting(snapshot, meetingId);
     // 纪要只能在会议关闭后起草（本阶段规则）
@@ -634,12 +679,53 @@ export function createGovernanceService({ store, ruleRegistry, now = () => Date.
       if (!decision) {
         throw govError(GOV_ERROR.MINUTES_REFERENCE_INVALID, `引用的决议不存在：${decisionId}`, { decisionId });
       }
-      if (decision.meeting_id !== meetingId) {
+      if (decision.meeting_id !== meetingId || decision.committee_id !== meeting.committee_id) {
         throw govError(
           GOV_ERROR.MINUTES_REFERENCE_INVALID,
           `引用的决议不属于本会议：${decisionId}`,
           { decisionId, meetingId },
         );
+      }
+    }
+    // POC-13：Minutes 与 Agenda / AgendaItem / Proposal / Resolution 的关联必须真实且同会议同委员会
+    if (agendaId) {
+      const agenda = snapshot.agendas.find((a) => a.agenda_id === agendaId);
+      if (!agenda) {
+        throw govError(GOV_ERROR.MINUTES_REFERENCE_INVALID, `引用的议程不存在：${agendaId}`, { agendaId });
+      }
+      if (agenda.meeting_id !== meetingId || agenda.committee_id !== meeting.committee_id) {
+        throw govError(GOV_ERROR.MINUTES_REFERENCE_INVALID, `引用的议程不属于本会议：${agendaId}`, { agendaId, meetingId });
+      }
+    }
+    for (const agendaItemId of agendaItemIds) {
+      const item = snapshot.agendaItems.find((i) => i.agenda_item_id === agendaItemId);
+      const itemAgenda = item ? snapshot.agendas.find((a) => a.agenda_id === item.agenda_id) : null;
+      if (!item || !itemAgenda) {
+        throw govError(GOV_ERROR.MINUTES_REFERENCE_INVALID, `引用的议程项不存在：${agendaItemId}`, { agendaItemId });
+      }
+      if (itemAgenda.meeting_id !== meetingId || itemAgenda.committee_id !== meeting.committee_id) {
+        throw govError(GOV_ERROR.MINUTES_REFERENCE_INVALID, `引用的议程项不属于本会议：${agendaItemId}`, { agendaItemId, meetingId });
+      }
+      if (agendaId && item.agenda_id !== agendaId) {
+        throw govError(GOV_ERROR.MINUTES_REFERENCE_INVALID, `议程项不属于指定议程：${agendaItemId}`, { agendaItemId, agendaId });
+      }
+    }
+    for (const proposalId of proposalIds) {
+      const proposal = snapshot.proposals.find((p) => p.proposal_id === proposalId);
+      if (!proposal) {
+        throw govError(GOV_ERROR.MINUTES_REFERENCE_INVALID, `引用的提案不存在：${proposalId}`, { proposalId });
+      }
+      if (proposal.meeting_id !== meetingId || proposal.committee_id !== meeting.committee_id) {
+        throw govError(GOV_ERROR.MINUTES_REFERENCE_INVALID, `引用的提案不属于本会议：${proposalId}`, { proposalId, meetingId });
+      }
+    }
+    for (const resolutionId of resolutionIds) {
+      const resolution = snapshot.resolutions.find((r) => r.resolution_id === resolutionId);
+      if (!resolution) {
+        throw govError(GOV_ERROR.MINUTES_REFERENCE_INVALID, `引用的正式决议不存在：${resolutionId}`, { resolutionId });
+      }
+      if (resolution.meeting_id !== meetingId || resolution.committee_id !== meeting.committee_id) {
+        throw govError(GOV_ERROR.MINUTES_REFERENCE_INVALID, `引用的正式决议不属于本会议：${resolutionId}`, { resolutionId, meetingId });
       }
     }
     // supersedes 必须存在且属于同一会议
@@ -667,6 +753,10 @@ export function createGovernanceService({ store, ruleRegistry, now = () => Date.
       contentHash: minutesContentHash(content),
       referencedEventIds,
       decisionIds,
+      agendaId,
+      agendaItemIds,
+      proposalIds,
+      resolutionIds,
       supersedesMinutesId,
       createdBy: `principal:${actorContext.principalId}`,
     }, {

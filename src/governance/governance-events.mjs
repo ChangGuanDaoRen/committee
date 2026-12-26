@@ -269,6 +269,13 @@ export function validateGovernancePayload(eventType, payload) {
       if (electorate.length === 0) {
         throw govError(GOV_ERROR.MEETING_EMPTY_ELECTORATE, '会议开启时必须至少有一个有效成员');
       }
+      // POC-13：会议开启时绑定议程快照（历史事件无此字段时为 null）
+      const agendaId = requireNullableString(p.agendaId, 'agendaId');
+      const agendaContentHash = p.agendaContentHash === null || p.agendaContentHash === undefined
+        ? null : requireSha256(p.agendaContentHash, 'agendaContentHash');
+      if ((agendaId === null) !== (agendaContentHash === null)) {
+        throw govError(GOV_ERROR.INVALID_INPUT, 'agendaId 与 agendaContentHash 必须同时提供或同时为空');
+      }
       return {
         meetingId: requireNonEmptyString(p.meetingId, 'meetingId'),
         electorateMembershipIds: electorate,
@@ -276,6 +283,7 @@ export function validateGovernancePayload(eventType, payload) {
         ruleSetId: requireNonEmptyString(p.ruleSetId, 'ruleSetId'),
         ruleSetVersion: requirePositiveInt(p.ruleSetVersion, 'ruleSetVersion'),
         ruleSetFingerprint: requireSha256(p.ruleSetFingerprint, 'ruleSetFingerprint'),
+        ...(agendaId === null ? {} : { agendaId, agendaContentHash }),
       };
     }
 
@@ -410,6 +418,11 @@ export function validateGovernancePayload(eventType, payload) {
         contentHash: requireSha256(p.contentHash, 'contentHash'),
         referencedEventIds: requireStringArray(p.referencedEventIds ?? [], 'referencedEventIds', { allowEmpty: true }),
         decisionIds: requireStringArray(p.decisionIds ?? [], 'decisionIds', { allowEmpty: true }),
+        // POC-13：Minutes 与 Agenda / AgendaItem / Proposal / Resolution 的正式关联（历史事件为空）
+        agendaId: requireNullableString(p.agendaId, 'agendaId'),
+        agendaItemIds: requireStringArray(p.agendaItemIds ?? [], 'agendaItemIds', { allowEmpty: true }),
+        proposalIds: requireStringArray(p.proposalIds ?? [], 'proposalIds', { allowEmpty: true }),
+        resolutionIds: requireStringArray(p.resolutionIds ?? [], 'resolutionIds', { allowEmpty: true }),
         supersedesMinutesId: requireNullableString(p.supersedesMinutesId, 'supersedesMinutesId'),
         createdBy: requireNonEmptyString(p.createdBy, 'createdBy'),
       };

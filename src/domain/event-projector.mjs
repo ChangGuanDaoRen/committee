@@ -37,6 +37,8 @@ export function deriveProjectionRows(event) {
     // POC-05 治理投影
     meetings: [], attendances: [], proposals: [], votes: [], ballots: [],
     decisions: [], minutes: [],
+    // POC-13 组织实体化投影
+    agendas: [], agendaItems: [], resolutions: [],
   };
 
   switch (event.eventType) {
@@ -100,6 +102,7 @@ export function deriveProjectionRows(event) {
         committee_id: p.committeeId,
         name: p.name,
         scope: p.scope,
+        semantic_key: p.semanticKey ?? null,
         defined_at: at,
       });
       return out;
@@ -148,6 +151,7 @@ export function deriveProjectionRows(event) {
         revoked_at: null,
         request_fingerprint: event.requestHash ?? '',
         basis_decision_id: p.basisDecisionId ?? null,
+        basis_resolution_id: p.basisResolutionId ?? null,
       });
       return out;
 
@@ -214,6 +218,8 @@ export function deriveProjectionRows(event) {
         rule_set_id: p.ruleSetId,
         rule_set_version: p.ruleSetVersion,
         rule_set_fingerprint: p.ruleSetFingerprint,
+        agenda_id: p.agendaId ?? null,
+        agenda_content_hash: p.agendaContentHash ?? null,
       });
       return out;
 
@@ -377,6 +383,10 @@ export function deriveProjectionRows(event) {
         content_hash: p.contentHash,
         referenced_event_ids_json: canonicalJson(p.referencedEventIds ?? []),
         decision_ids_json: canonicalJson(p.decisionIds ?? []),
+        agenda_id: p.agendaId ?? null,
+        agenda_item_ids_json: canonicalJson(p.agendaItemIds ?? []),
+        proposal_ids_json: canonicalJson(p.proposalIds ?? []),
+        resolution_ids_json: canonicalJson(p.resolutionIds ?? []),
         supersedes_minutes_id: p.supersedesMinutesId ?? null,
         status: 'draft',
         created_by: p.createdBy,
@@ -393,6 +403,62 @@ export function deriveProjectionRows(event) {
         status: 'approved',
         approved_by: p.approvedBy,
         approved_at: p.approvedAt ?? at,
+      });
+      return out;
+
+    // ---- POC-13：Agenda / AgendaItem / Resolution ----
+    case 'AgendaCreated':
+      out.agendas.push({
+        agenda_id: p.agendaId, meeting_id: p.meetingId, committee_id: p.committeeId,
+        revision: p.revision, status: p.status, content_hash: p.contentHash,
+        supersedes_agenda_id: p.supersedesAgendaId ?? null,
+        created_by: p.createdBy ?? null,
+        frozen_at: null, created_at: at, updated_at: at,
+      });
+      return out;
+
+    case 'AgendaItemAdded':
+      out.agendaItems.push({
+        agenda_item_id: p.agendaItemId, agenda_id: p.agendaId, sequence: p.sequence,
+        title: p.title, description: p.description ?? null, item_type: p.itemType,
+        proposal_id: p.proposalId ?? null, status: 'active', created_at: at,
+      });
+      return out;
+
+    case 'AgendaItemReordered':
+      for (let i = 0; i < p.order.length; i += 1) {
+        out.agendaItems.push({ agenda_item_id: p.order[i], agenda_id: p.agendaId, sequence: i + 1 });
+      }
+      return out;
+
+    case 'AgendaFrozen':
+      out.agendas.push({
+        agenda_id: p.agendaId, status: 'frozen', content_hash: p.contentHash, frozen_at: at, updated_at: at,
+      });
+      return out;
+
+    case 'AgendaAmended':
+      out.agendas.push({
+        agenda_id: p.agendaId, meeting_id: p.meetingId, committee_id: p.committeeId,
+        revision: p.revision, status: 'draft', content_hash: p.contentHash,
+        supersedes_agenda_id: p.supersedesAgendaId, frozen_at: null,
+        created_by: p.createdBy ?? null, created_at: at, updated_at: at,
+      });
+      return out;
+
+    case 'ResolutionIssued':
+      out.resolutions.push({
+        resolution_id: p.resolutionId, decision_id: p.decisionId, committee_id: p.committeeId,
+        meeting_id: p.meetingId, proposal_id: p.proposalId, agenda_item_id: p.agendaItemId ?? null,
+        title: p.title, body: p.body, content_hash: p.contentHash, version: p.version,
+        supersedes_resolution_id: p.supersedesResolutionId ?? null, status: 'issued',
+        created_by: p.createdBy ?? null, created_at: at,
+      });
+      return out;
+
+    case 'ResolutionSuperseded':
+      out.resolutions.push({
+        resolution_id: p.resolutionId, status: 'superseded',
       });
       return out;
 
@@ -434,6 +500,7 @@ function deriveLegacyRole(event, role) {
       committee_id: p.committeeId,
       name,
       scope,
+      semantic_key: null,
       defined_at: event.recordedAt,
     },
     roleAssignment: {
@@ -514,10 +581,10 @@ export function applyEventToDb(db, event) {
   for (const r of rows.roleDefinitions) {
     db.run(
       `INSERT INTO org_projection_role_definition
-         (role_definition_id, committee_id, name, scope, defined_at)
-       VALUES (?, ?, ?, ?, ?)
+         (role_definition_id, committee_id, name, scope, semantic_key, defined_at)
+       VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(role_definition_id) DO NOTHING`,
-      r.role_definition_id, r.committee_id, r.name, r.scope, r.defined_at,
+      r.role_definition_id, r.committee_id, r.name, r.scope, r.semantic_key ?? null, r.defined_at,
     );
   }
 
@@ -536,13 +603,13 @@ export function applyEventToDb(db, event) {
            (mandate_id, issuer_principal_id, grantee_principal_id, committee_id, membership_id,
             basis_role_assignment_id, actions_json, tool_ids_json, resource_scope_json, constraints_json,
             valid_from, expires_at, delegable, max_delegation_depth, parent_mandate_id, delegation_id,
-            policy_version, status, issued_at, revoked_at, request_fingerprint, basis_decision_id)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            policy_version, status, issued_at, revoked_at, request_fingerprint, basis_decision_id, basis_resolution_id)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         r.mandate_id, r.issuer_principal_id, r.grantee_principal_id, r.committee_id, r.membership_id,
         r.basis_role_assignment_id, r.actions_json, r.tool_ids_json, r.resource_scope_json, r.constraints_json,
         r.valid_from, r.expires_at, r.delegable, r.max_delegation_depth, r.parent_mandate_id, r.delegation_id,
         r.policy_version, r.status, r.issued_at, r.revoked_at, r.request_fingerprint,
-        r.basis_decision_id ?? null,
+        r.basis_decision_id ?? null, r.basis_resolution_id ?? null,
       );
     }
   }
@@ -592,7 +659,69 @@ export function applyEventToDb(db, event) {
 
   // ---- POC-05 治理投影（Db）----
   applyGovernanceRowsToDb(db, rows);
+  applyOrganizationModelRowsToDb(db, rows);
 }
+
+/** POC-13：Agenda / AgendaItem / Resolution 投影写库。 */
+function applyOrganizationModelRowsToDb(db, rows) {
+  for (const r of rows.agendas) {
+    const existing = db.get('SELECT * FROM org_projection_agenda WHERE agenda_id = ?', r.agenda_id);
+    if (existing) {
+      db.run(`UPDATE org_projection_agenda SET status=?, revision=?, content_hash=?, frozen_at=?, updated_at=? WHERE agenda_id=?`,
+        r.status ?? existing.status, r.revision ?? existing.revision,
+        r.content_hash ?? existing.content_hash,
+        r.frozen_at !== undefined ? r.frozen_at : existing.frozen_at,
+        r.updated_at ?? atNow(existing), r.agenda_id);
+    } else {
+      db.run(`INSERT INTO org_projection_agenda
+        (agenda_id, meeting_id, committee_id, revision, status, content_hash, supersedes_agenda_id, frozen_at, created_by, created_at, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+        r.agenda_id, r.meeting_id, r.committee_id, r.revision, r.status, r.content_hash,
+        r.supersedes_agenda_id ?? null, r.frozen_at ?? null, r.created_by ?? null, r.created_at, r.updated_at);
+    }
+  }
+  for (const r of rows.agendaItems) {
+    const existing = db.get('SELECT * FROM org_projection_agenda_item WHERE agenda_item_id = ?', r.agenda_item_id);
+    if (existing) {
+      const seq = r.sequence ?? existing.sequence;
+      // 重排时避免 UNIQUE(agenda_id, sequence) 瞬时冲突：先临时移出冲突行。
+      const clash = db.get('SELECT agenda_item_id FROM org_projection_agenda_item WHERE agenda_id=? AND sequence=?', existing.agenda_id, seq);
+      if (clash && clash.agenda_item_id !== existing.agenda_item_id) {
+        db.run('UPDATE org_projection_agenda_item SET sequence = -1 WHERE agenda_item_id = ?', clash.agenda_item_id);
+      }
+      db.run('UPDATE org_projection_agenda_item SET agenda_id=?, sequence=?, status=? WHERE agenda_item_id=?',
+        r.agenda_id ?? existing.agenda_id, seq, r.status ?? existing.status, r.agenda_item_id);
+      if (clash && clash.agenda_item_id !== existing.agenda_item_id) {
+        db.run('UPDATE org_projection_agenda_item SET sequence=? WHERE agenda_item_id=?', existing.sequence, clash.agenda_item_id);
+      }
+    } else {
+      db.run(`INSERT INTO org_projection_agenda_item
+        (agenda_item_id, agenda_id, sequence, title, description, item_type, proposal_id, status, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?)`,
+        r.agenda_item_id, r.agenda_id, r.sequence, r.title, r.description ?? null,
+        r.item_type, r.proposal_id ?? null, r.status ?? 'active', r.created_at);
+    }
+  }
+  for (const r of rows.resolutions) {
+    if (r.supersedes_resolution_id) {
+      db.run("UPDATE org_projection_resolution SET status = 'superseded' WHERE resolution_id = ?", r.supersedes_resolution_id);
+    }
+    const existing = db.get('SELECT * FROM org_projection_resolution WHERE resolution_id = ?', r.resolution_id);
+    if (existing) {
+      db.run('UPDATE org_projection_resolution SET status=?, supersedes_resolution_id=? WHERE resolution_id=?',
+        r.status ?? existing.status, r.supersedes_resolution_id ?? existing.supersedes_resolution_id, r.resolution_id);
+    } else {
+      db.run(`INSERT INTO org_projection_resolution
+        (resolution_id, decision_id, committee_id, meeting_id, proposal_id, agenda_item_id,
+         title, body, content_hash, version, supersedes_resolution_id, status, created_by, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        r.resolution_id, r.decision_id, r.committee_id, r.meeting_id, r.proposal_id,
+        r.agenda_item_id ?? null, r.title, r.body, r.content_hash, r.version,
+        r.supersedes_resolution_id ?? null, r.status ?? 'issued', r.created_by ?? null, r.created_at);
+    }
+  }
+}
+function atNow(existing) { return existing.updated_at ?? existing.created_at ?? ''; }
 
 // ---------------------------------------------------------------------------
 // 内存版（一致性自检用）
@@ -615,6 +744,10 @@ export function createMemoryProjection() {
     ballots: new Map(),
     decisions: new Map(),
     minutes: new Map(),
+    // POC-13
+    agendas: new Map(),
+    agendaItems: new Map(),
+    resolutions: new Map(),
   };
 }
 
@@ -717,6 +850,29 @@ export function applyEventToMemory(state, event) {
 
   // ---- POC-05 治理投影（Memory）----
   applyGovernanceRowsToMemory(state, rows);
+  applyOrganizationModelRowsToMemory(state, rows);
+}
+
+/** POC-13：Agenda / AgendaItem / Resolution 内存投影。 */
+function applyOrganizationModelRowsToMemory(state, rows) {
+  for (const r of rows.agendas) {
+    const existing = state.agendas.get(r.agenda_id);
+    state.agendas.set(r.agenda_id, existing
+      ? { ...existing, ...r, frozen_at: r.frozen_at !== undefined ? r.frozen_at : existing.frozen_at }
+      : { ...r });
+  }
+  for (const r of rows.agendaItems) {
+    const existing = state.agendaItems.get(r.agenda_item_id);
+    state.agendaItems.set(r.agenda_item_id, existing ? { ...existing, ...r } : { ...r });
+  }
+  for (const r of rows.resolutions) {
+    if (r.supersedes_resolution_id) {
+      const prev = state.resolutions.get(r.supersedes_resolution_id);
+      if (prev) state.resolutions.set(prev.resolution_id, { ...prev, status: 'superseded' });
+    }
+    const existing = state.resolutions.get(r.resolution_id);
+    state.resolutions.set(r.resolution_id, existing ? { ...existing, ...r } : { ...r });
+  }
 }
 
 /** 把内存投影转成与 SQLite 查询结果同形的数组（排序一致）。 */
@@ -740,6 +896,9 @@ export function memoryProjectionToRows(state) {
       .sort((a, b) => a.vote_id.localeCompare(b.vote_id) || a.membership_id.localeCompare(b.membership_id)),
     decisions: [...state.decisions.values()].sort(byKey('decision_id')),
     minutes: [...state.minutes.values()].sort(byKey('minutes_id')),
+    agendas: [...state.agendas.values()].sort(byKey('agenda_id')),
+    agendaItems: [...state.agendaItems.values()].sort((a, b) => a.agenda_id.localeCompare(b.agenda_id) || a.sequence - b.sequence || a.agenda_item_id.localeCompare(b.agenda_item_id)),
+    resolutions: [...state.resolutions.values()].sort(byKey('resolution_id')),
   };
 }
 
@@ -756,7 +915,8 @@ function applyGovernanceRowsToDb(db, rows) {
         `UPDATE org_projection_meeting SET
            title = ?, description = ?, scheduled_at = ?, opened_at = ?, closed_at = ?,
            status = ?, rule_set_id = ?, rule_set_version = ?, rule_set_fingerprint = ?,
-           electorate_json = ?, electorate_snapshot_hash = ?, cancelled_at = ?
+           electorate_json = ?, electorate_snapshot_hash = ?, cancelled_at = ?,
+           agenda_id = ?, agenda_content_hash = ?
          WHERE meeting_id = ?`,
         r.title ?? existing.title,
         r.description ?? existing.description,
@@ -770,6 +930,8 @@ function applyGovernanceRowsToDb(db, rows) {
         r.electorate_json ?? existing.electorate_json,
         r.electorate_snapshot_hash !== undefined ? r.electorate_snapshot_hash : existing.electorate_snapshot_hash,
         r.cancelled_at !== undefined ? r.cancelled_at : existing.cancelled_at,
+        r.agenda_id !== undefined ? r.agenda_id : existing.agenda_id,
+        r.agenda_content_hash !== undefined ? r.agenda_content_hash : existing.agenda_content_hash,
         r.meeting_id,
       );
     } else {
@@ -777,13 +939,14 @@ function applyGovernanceRowsToDb(db, rows) {
         `INSERT INTO org_projection_meeting
            (meeting_id, committee_id, title, description, scheduled_at, opened_at, closed_at,
             status, rule_set_id, rule_set_version, rule_set_fingerprint, electorate_json,
-            electorate_snapshot_hash, created_by, created_at, cancelled_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            electorate_snapshot_hash, created_by, created_at, cancelled_at, agenda_id, agenda_content_hash)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         r.meeting_id, r.committee_id, r.title, r.description ?? '', r.scheduled_at ?? null,
         r.opened_at ?? null, r.closed_at ?? null, r.status ?? 'scheduled',
         r.rule_set_id, r.rule_set_version, r.rule_set_fingerprint,
         r.electorate_json ?? canonicalJson([]), r.electorate_snapshot_hash ?? null,
         r.created_by, r.created_at, r.cancelled_at ?? null,
+        r.agenda_id ?? null, r.agenda_content_hash ?? null,
       );
     }
   }
@@ -901,10 +1064,13 @@ function applyGovernanceRowsToDb(db, rows) {
       db.run(
         `INSERT INTO org_projection_minutes
            (minutes_id, meeting_id, version, content, content_hash, referenced_event_ids_json,
-            decision_ids_json, supersedes_minutes_id, status, created_by, created_at, approved_by, approved_at)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            decision_ids_json, agenda_id, agenda_item_ids_json, proposal_ids_json, resolution_ids_json,
+            supersedes_minutes_id, status, created_by, created_at, approved_by, approved_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         r.minutes_id, r.meeting_id, r.version, r.content, r.content_hash,
         r.referenced_event_ids_json ?? canonicalJson([]), r.decision_ids_json ?? canonicalJson([]),
+        r.agenda_id ?? null, r.agenda_item_ids_json ?? canonicalJson([]),
+        r.proposal_ids_json ?? canonicalJson([]), r.resolution_ids_json ?? canonicalJson([]),
         r.supersedes_minutes_id ?? null, r.status ?? 'draft', r.created_by, r.created_at,
         r.approved_by ?? null, r.approved_at ?? null,
       );

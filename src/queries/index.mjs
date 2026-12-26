@@ -20,7 +20,7 @@ import { authError, AUTH_ERROR } from '../authorization/errors.mjs';
  * @param {function} [deps.now]
  */
 export function createQueryFacade({
-  integrityAuditor = null, store, runStore, journal, assertContext, now = () => Date.now() }) {
+  integrityAuditor = null, store, runStore, journal, workStore = null, assertContext, now = () => Date.now() }) {
   /**
    * 通用授权检查：验证身份 + 评估组织策略。
    *
@@ -200,6 +200,181 @@ export function createQueryFacade({
           })),
       };
     },
+    // POC-13：统一 Committee Overview（只读领域视图，按授权过滤）
+    committeeOverview: (actorContext, { committeeId }) => {
+      const { snapshot } = authorize({
+        actorContext, action: 'organization.committee.read', committeeId,
+      });
+      const committee = snapshot.committees.find((c) => c.committee_id === committeeId);
+      const childIds = snapshot.committees.filter((c) => c.parent_id === committeeId).map((c) => c.committee_id);
+      const descendantIds = [];
+      {
+        const queue = [...childIds];
+        const seen = new Set([committeeId]);
+        while (queue.length > 0) {
+          const id = queue.shift();
+          if (seen.has(id)) continue;
+          seen.add(id);
+          descendantIds.push(id);
+          for (const c of snapshot.committees) if (c.parent_id === id) queue.push(c.committee_id);
+        }
+      }
+      const ancestorIds = [];
+      let cur = committee?.parent_id ?? null;
+      const guard = new Set();
+      while (cur && !guard.has(cur)) {
+        guard.add(cur);
+        ancestorIds.push(cur);
+        cur = snapshot.committees.find((c) => c.committee_id === cur)?.parent_id ?? null;
+      }
+      const memberships = snapshot.memberships.filter((m) => m.committee_id === committeeId);
+      const membershipIds = new Set(memberships.map((m) => m.membership_id));
+      const roleDefinitions = snapshot.roleDefinitions.filter((r) => r.committee_id === committeeId);
+      const roleDefIds = new Set(roleDefinitions.map((r) => r.role_definition_id));
+      const roleAssignments = snapshot.roleAssignments.filter((a) => membershipIds.has(a.membership_id));
+      const principalById = new Map(snapshot.principals.map((p) => [p.principal_id, p]));
+      const memberView = (m) => {
+        const p = principalById.get(m.principal_id);
+        return {
+        principalId: m.principal_id,
+        principal: p ? {
+          principalId: p.principal_id, kind: p.kind,
+          displayName: p.display_name, createdAt: p.created_at,
+        } : null,
+        membershipId: m.membership_id, status: m.status,
+        grantedAt: m.granted_at, revokedAt: m.revoked_at ?? null,
+        roleAssignments: roleAssignments
+          .filter((a) => a.membership_id === m.membership_id)
+          .map((a) => ({
+            roleAssignmentId: a.role_assignment_id,
+            roleDefinitionId: a.role_definition_id,
+            semanticKey: roleDefinitions.find((r) => r.role_definition_id === a.role_definition_id)?.semantic_key ?? null,
+            status: a.status, assignedAt: a.assigned_at, revokedAt: a.revoked_at ?? null,
+          })),
+        };
+      };
+      const memberHistory = memberships.map(memberView);
+      const members = memberships.filter((m) => m.status === 'active').map(memberView);
+      const chairHistory = roleAssignments
+        .filter((a) => roleDefinitions.some((r) => r.role_definition_id === a.role_definition_id && r.semantic_key === 'committee.chair'))
+        .map((a) => ({
+          roleAssignmentId: a.role_assignment_id,
+          membershipId: a.membership_id,
+          principalId: memberships.find((m) => m.membership_id === a.membership_id)?.principal_id ?? null,
+          status: a.status,
+          assignedAt: a.assigned_at,
+          revokedAt: a.revoked_at ?? null,
+        }));
+      const chairAssignments = chairHistory
+        .filter((a) => a.status === 'active')
+        .map((a) => ({
+          roleAssignmentId: a.roleAssignmentId,
+          membershipId: a.membershipId,
+          principalId: a.principalId,
+          assignedAt: a.assignedAt,
+          note: 'Chair 是职务身份，不是授权来源；Mandate 才是权限',
+        }));
+      const meetings = snapshot.meetings.filter((m) => m.committee_id === committeeId);
+      const meetingIds = new Set(meetings.map((m) => m.meeting_id));
+      const proposals = snapshot.proposals.filter((p) => p.committee_id === committeeId);
+      const proposalIds = new Set(proposals.map((p) => p.proposal_id));
+      const decisions = snapshot.decisions.filter((d) => d.committee_id === committeeId);
+      const decisionIds = new Set(decisions.map((d) => d.decision_id));
+      const resolutions = snapshot.resolutions.filter((r) => r.committee_id === committeeId);
+      const agendas = snapshot.agendas.filter((a) => a.committee_id === committeeId);
+      const agendaIds = new Set(agendas.map((a) => a.agenda_id));
+      const agendaItems = snapshot.agendaItems.filter((i) => agendaIds.has(i.agenda_id));
+      const agendaItemIds = new Set(agendaItems.map((i) => i.agenda_item_id));
+      const minutes = snapshot.minutes.filter((m) => meetingIds.has(m.meeting_id));
+      const mandates = snapshot.mandates.filter((m) => m.committee_id === committeeId);
+      const workPackages = workStore
+        ? workStore.listWorks({ committeeId }).map((w) => {
+          const links = workStore.listLinks(w.workId);
+          return {
+            workId: w.workId, status: w.status, title: w.title,
+            resolutionId: w.resolutionId ?? null, agendaItemId: w.agendaItemId ?? null,
+            mandateId: w.mandateId ?? null,
+            mandateStatus: w.mandateId
+              ? (mandates.find((m) => m.mandate_id === w.mandateId)?.status ?? null)
+              : null,
+            runIds: links.filter((l) => l.linkType === 'run').map((l) => l.refId),
+            artifactIds: links.filter((l) => l.linkType === 'artifact').map((l) => l.refId),
+            reviews: workStore.listReviews(w.workId).map((r) => ({
+              reviewId: r.reviewId, reviewerPrincipalId: r.reviewerPrincipalId,
+              decision: r.decision, evidenceSnapshotHash: r.evidenceSnapshotHash,
+            })),
+          };
+        })
+        : [];
+      return {
+        committee: { committeeId, name: committee?.name ?? null, parentId: committee?.parent_id ?? null, status: committee?.status ?? null },
+        hierarchy: { parentIds: ancestorIds, childIds, descendantIds },
+        members, memberHistory,
+        roleDefinitions: roleDefinitions.map((r) => ({
+          roleDefinitionId: r.role_definition_id, name: r.name, scope: r.scope,
+          semanticKey: r.semantic_key ?? null,
+        })),
+        roleAssignments: roleAssignments.map((a) => ({
+          roleAssignmentId: a.role_assignment_id, membershipId: a.membership_id,
+          roleDefinitionId: a.role_definition_id, status: a.status,
+          assignedAt: a.assigned_at, revokedAt: a.revoked_at ?? null,
+        })),
+        chairs: { current: chairAssignments, history: chairHistory, note: '主席身份由 RoleAssignment 语义决定，不自动签发 Mandate' },
+        mandates: mandates.map((m) => ({
+          mandateId: m.mandate_id, granteePrincipalId: m.grantee_principal_id,
+          status: m.status, basisDecisionId: m.basis_decision_id ?? null,
+          basisResolutionId: m.basis_resolution_id ?? null, expiresAt: m.expires_at,
+        })),
+        meetings: meetings.map((m) => ({
+          meetingId: m.meeting_id, status: m.status, title: m.title,
+          agendaId: m.agenda_id ?? null, agendaContentHash: m.agenda_content_hash ?? null,
+        })),
+        agendas: agendas.map((a) => ({
+          agendaId: a.agenda_id, meetingId: a.meeting_id, revision: a.revision,
+          status: a.status, contentHash: a.content_hash, supersedesAgendaId: a.supersedes_agenda_id ?? null,
+          items: agendaItems.filter((i) => i.agenda_id === a.agenda_id).map((i) => ({
+            agendaItemId: i.agenda_item_id, sequence: i.sequence, title: i.title,
+            itemType: i.item_type, proposalId: i.proposal_id ?? null,
+          })),
+        })),
+        proposals: proposals.map((p) => ({ proposalId: p.proposal_id, meetingId: p.meeting_id, status: p.status })),
+        votes: snapshot.votes.filter((v) => proposalIds.has(v.proposal_id)).map((v) => ({
+          voteId: v.vote_id, proposalId: v.proposal_id, status: v.status, outcome: v.outcome,
+        })),
+        decisions: decisions.map((d) => {
+          const rs = resolutions.filter((r) => r.decision_id === d.decision_id)
+            .sort((a, b) => b.version - a.version)[0] ?? null;
+          return {
+            decisionId: d.decision_id, proposalId: d.proposal_id, outcome: d.outcome,
+            resolutionId: rs?.resolution_id ?? null,
+            resolutionStatus: rs ? rs.status : 'none',
+          };
+        }),
+        resolutions: resolutions.map((r) => ({
+          resolutionId: r.resolution_id, decisionId: r.decision_id, meetingId: r.meeting_id,
+          proposalId: r.proposal_id, agendaItemId: r.agenda_item_id ?? null,
+          version: r.version, status: r.status, contentHash: r.content_hash,
+          createdBy: r.created_by ?? null,
+          minutesIds: minutes.filter((m) => JSON.parse(m.resolution_ids_json ?? '[]').includes(r.resolution_id))
+            .map((m) => m.minutes_id),
+        })),
+        minutes: minutes.map((m) => ({
+          minutesId: m.minutes_id, meetingId: m.meeting_id, version: m.version,
+          status: m.status, contentHash: m.content_hash,
+          decisionIds: JSON.parse(m.decision_ids_json ?? '[]'),
+          agendaId: m.agenda_id ?? null,
+          agendaItemIds: JSON.parse(m.agenda_item_ids_json ?? '[]'),
+          proposalIds: JSON.parse(m.proposal_ids_json ?? '[]'),
+          resolutionIds: JSON.parse(m.resolution_ids_json ?? '[]'),
+        })),
+        workPackages,
+        relationshipSummary: {
+          decisionCount: decisionIds.size, resolutionCount: resolutions.length,
+          agendaItemCount: agendaItemIds.size, minutesCount: minutes.length,
+          mandateCount: mandates.length,
+        },
+      };
+    },
   });
 
   // ---- Authorization ----
@@ -225,6 +400,7 @@ export function createQueryFacade({
           expiresAt: m.expires_at,
           status: m.status,
           basisDecisionId: m.basis_decision_id ?? null,
+          basisResolutionId: m.basis_resolution_id ?? null,
           parentMandateId: m.parent_mandate_id,
           issuedAt: m.issued_at,
           revokedAt: m.revoked_at,
@@ -321,8 +497,14 @@ export function createQueryFacade({
         .map((m) => ({
           minutesId: m.minutes_id, meetingId: m.meeting_id, version: m.version,
           status: m.status, contentHash: m.content_hash,
+          agendaId: m.agenda_id ?? null,
+          agendaItemIds: JSON.parse(m.agenda_item_ids_json ?? '[]'),
+          proposalIds: JSON.parse(m.proposal_ids_json ?? '[]'),
+          resolutionIds: JSON.parse(m.resolution_ids_json ?? '[]'),
+          decisionIds: JSON.parse(m.decision_ids_json ?? '[]'),
         }));
     },
+
   });
 
   // ---- Runtime（独立门禁：不因能读 Run 就能读全部 Artifact）----

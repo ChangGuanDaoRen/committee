@@ -143,6 +143,9 @@ export function openOrgStore({
           ballots: p.ballots,
           decisions: p.decisions,
           minutes: p.minutes,
+          agendas: p.agendas,
+          agendaItems: p.agendaItems,
+          resolutions: p.resolutions,
         };
       }, { immediate: false });
     },
@@ -258,6 +261,9 @@ function initializeSchema(db) {
 /** 内部重建（不依赖 store 对象，供初始化与公开 API 共用）。 */
 function rebuildProjectionInternal(db) {
   return db.transaction(() => {
+    db.exec('DELETE FROM org_projection_resolution');
+    db.exec('DELETE FROM org_projection_agenda_item');
+    db.exec('DELETE FROM org_projection_agenda');
     db.exec('DELETE FROM org_projection_delegation');
     db.exec('DELETE FROM org_projection_mandate');
     db.exec('DELETE FROM org_projection_role_assignment');
@@ -529,6 +535,10 @@ function readProjection(db) {
     ballots: db.all('SELECT * FROM org_projection_ballot ORDER BY vote_id ASC, membership_id ASC'),
     decisions: db.all('SELECT * FROM org_projection_decision ORDER BY decision_id ASC'),
     minutes: db.all('SELECT * FROM org_projection_minutes ORDER BY minutes_id ASC'),
+    // POC-13
+    agendas: db.all('SELECT * FROM org_projection_agenda ORDER BY agenda_id ASC'),
+    agendaItems: db.all('SELECT * FROM org_projection_agenda_item ORDER BY agenda_id ASC, sequence ASC, agenda_item_id ASC'),
+    resolutions: db.all('SELECT * FROM org_projection_resolution ORDER BY resolution_id ASC'),
   };
 }
 

@@ -344,7 +344,7 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
   // -------------------------------------------------------------------------
 
   function defineRole({
-    roleDefinitionId = idFactory('role'), committeeId, name, scope = 'member', actorRef,
+    roleDefinitionId = idFactory('role'), committeeId, name, scope = 'member', semanticKey = null, actorRef,
   }) {
     if (!ROLE_SCOPES.includes(scope)) {
       throw domainError(
@@ -353,7 +353,10 @@ export function createOrganizationService(store, { idFactory = makeId } = {}) {
         { scope },
       );
     }
-    const payload = validatePayload('RoleDefined', { roleDefinitionId, committeeId, name, scope });
+    const payload = validatePayload('RoleDefined', {
+      roleDefinitionId, committeeId, name, scope,
+      ...(semanticKey ? { semanticKey } : {}),
+    });
     const snap = readSnapshot();
     assertCanDefineRole(snap, payload);
 

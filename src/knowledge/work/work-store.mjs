@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import { openDatabase } from '../../persistence/database-adapter.mjs';
 import { canonicalJson } from '../../persistence/canonical-json.mjs';
 
-export const WORK_DB_SCHEMA_VERSION = 6;
+export const WORK_DB_SCHEMA_VERSION = 7;
 
 export const WORK_STATUS = Object.freeze({
   DRAFT: 'draft',
@@ -107,7 +107,10 @@ function schemaStatements() {
        updated_at TEXT NOT NULL,
        outcome_note TEXT,
        acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
-       criteria_frozen_at TEXT
+       criteria_frozen_at TEXT,
+       resolution_id TEXT,
+       agenda_item_id TEXT,
+       mandate_id TEXT
      )`,
     `CREATE TABLE IF NOT EXISTS work_context_manifest (
        manifest_id TEXT PRIMARY KEY,
@@ -201,6 +204,10 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
   if (reviewCols.size > 0 && !reviewCols.has('snapshot_json')) {
     db.exec(`ALTER TABLE work_review ADD COLUMN snapshot_json TEXT`);
   }
+  const workCols = new Set(db.all('PRAGMA table_info(work_package)').map((r) => r.name));
+  for (const col of ['resolution_id', 'agenda_item_id', 'mandate_id']) {
+    if (workCols.size > 0 && !workCols.has(col)) db.exec(`ALTER TABLE work_package ADD COLUMN ${col} TEXT`);
+  }
   const evidenceCols = new Set(db.all('PRAGMA table_info(work_evidence_snapshot)').map((r) => r.name));
   if (evidenceCols.size > 0 && !evidenceCols.has('snapshot_hash')) db.exec('ALTER TABLE work_evidence_snapshot ADD COLUMN snapshot_hash TEXT');
   if (evidenceCols.size > 0 && !evidenceCols.has('event_id')) db.exec('ALTER TABLE work_evidence_snapshot ADD COLUMN event_id TEXT');
@@ -234,11 +241,12 @@ export function openWorkStore({ file, busyTimeoutMs = 5000 } = {}) {
     db.run(
       `INSERT INTO work_package (work_id, project_id, committee_id, title, objective, status,
          created_by, allowed_source_ids_json, context_manifest_id, created_at, updated_at, outcome_note,
-         acceptance_criteria_json, criteria_frozen_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,?,NULL)`,
+         acceptance_criteria_json, criteria_frozen_at, resolution_id, agenda_item_id, mandate_id)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,?,NULL,?,?,?)`,
       w.workId, w.projectId, w.committeeId, w.title, w.objective, w.status,
       w.createdBy, canonicalJson(w.allowedSourceIds ?? []), w.contextManifestId ?? null,
       w.createdAt, w.updatedAt, canonicalJson(w.acceptanceCriteria ?? []),
+      w.resolutionId ?? null, w.agendaItemId ?? null, w.mandateId ?? null,
     );
     return getWork(w.workId);
   }
@@ -493,6 +501,9 @@ function rowToWork(r) {
     contextManifestId: r.context_manifest_id,
     acceptanceCriteria: JSON.parse(r.acceptance_criteria_json ?? '[]'),
     criteriaFrozenAt: r.criteria_frozen_at ?? null,
+    resolutionId: r.resolution_id ?? null,
+    agendaItemId: r.agenda_item_id ?? null,
+    mandateId: r.mandate_id ?? null,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
     outcomeNote: r.outcome_note,
