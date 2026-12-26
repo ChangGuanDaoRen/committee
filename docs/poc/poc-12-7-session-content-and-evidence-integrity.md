@@ -68,7 +68,28 @@ POC-12.7 验收建议：**通过（带已知限制）**。`production_readiness 
 
 本机：`npm run test:non-docker` **1460 tests / 1454 pass / 0 fail / 6 skip**；Windows sandbox **12/12**；AppContainer Integration **4/4**；WorkPackage→Run→Review **2/2**；全部 Demo（poc10–poc12:7）**12/12 exit 0**；`audit:legacy` ok=true。
 
-CI 与最终 HEAD 见最终回填。
+## 四、Git 与 CI
+
+- 分支：`feat/poc-12-7-session-content-and-evidence-integrity`
+- 基线：`27d2a32a5fa0c737fecf38c954e8885a0a8adc5c`
+- 提交：
+  - `70ad1e2` feat(poc-12.7): content auth, scoped integrity, persisted deadline and evidence integrity
+  - `e90bfc0` test(poc-12.7): add SCA/SIS/RDP/MTI/EV fault injection tests
+  - `7c08e86` docs(poc-12.7): report, architecture, security, runbook, ADR-146..150, demo and CI
+- 代码完成 HEAD：`7c08e86`（后续仅文档回填提交，不改变代码）
+
+POC-12.2 非 Docker Workflow（`7c08e86`）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51891707973
+
+| Job | 结果 | 链接 |
+|---|---|---|
+| Windows non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51891707973/job/160434436896 |
+| Linux non-docker | **success** | https://github.com/ChangGuanDaoRen/committee/actions/runs/51891707973/job/160434437016 |
+| Docker scope notice | success（仅范围声明） | https://github.com/ChangGuanDaoRen/committee/actions/runs/51891707973/job/160434436602 |
+
+POC-09 CI（Docker，`7c08e86`）：https://github.com/ChangGuanDaoRen/committee/actions/runs/51891707975
+- Windows platform (DPAPI)：success
+- Linux unit + integration / Linux Docker (real containers)：failure（既有真实失败保留：DNS 未隔离、`/proc/1/root/etc/shadow` 可见、Root Filesystem UNKNOWN；未修绿、未跳过、未放宽断言）
+- DW9/DW10 错误映射未在本阶段修改，原测试保留原样。
 
 ## 五、未验证 / 仍受限能力（不得当作生产就绪）
 
