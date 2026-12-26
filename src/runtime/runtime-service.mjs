@@ -76,7 +76,7 @@ function normalizeRequestMetadata(metadata) {
  * @param {function} [deps.now]
  * @param {string} deps.artifactDir
  */
-export function createRuntimeService({ onAgentEvent = null, agentContextResolver = null, actorContextOf = null,
+export function createRuntimeService({ onAgentEvent = null, agentContextResolver = null, actorContextOf = null, contextBudget = null,
   runStore,
   registry,
   orgStore,
@@ -102,6 +102,9 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
     if (r.requestId) requestIndex.set(r.requestId, r.runId);
     if (activeStatuses.has(r.status)) admittedCount += 1;
   }
+
+  let contextBudgetRef = contextBudget;
+  function setContextBudget(budget) { contextBudgetRef = budget; }
 
   function nowIso() { return new Date(now()).toISOString(); }
 
@@ -135,10 +138,26 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
     if (typeof text !== 'string') {
       throw new RuntimeError('text 必须是字符串', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
     }
+    // POC-12.7：规范化并持久化原始 Run 预算与绝对 Deadline。
+    // 当前全局配置只能作为新 Run 的预算上限输入，绝不作为恢复时历史 Run 的事实来源。
+    const RUN_MAX_WALL_CLOCK_MS = 3600000;
+    const defaultBudgetMs = Number(contextBudgetRef?.maxWallClockMs ?? 120000);
+    if (maxWallClockMs !== null && maxWallClockMs !== undefined
+      && (!Number.isInteger(maxWallClockMs) || maxWallClockMs <= 0 || maxWallClockMs > RUN_MAX_WALL_CLOCK_MS)) {
+      throw new RuntimeError(`maxWallClockMs 必须是 1..${RUN_MAX_WALL_CLOCK_MS} 的整数`, { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
+    }
+    const originalMaxWallClockMs = Number.isInteger(maxWallClockMs) && maxWallClockMs > 0
+      ? maxWallClockMs : defaultBudgetMs;
+    if (!Number.isInteger(originalMaxWallClockMs) || originalMaxWallClockMs <= 0 || originalMaxWallClockMs > RUN_MAX_WALL_CLOCK_MS) {
+      throw new RuntimeError('Run 原始预算非法', { code: RUNTIME_ERROR.CONTRACT_VIOLATION });
+    }
+    const createdAtMs = now();
+    const originalDeadlineAt = createdAtMs + originalMaxWallClockMs;
+    const requestPayloadBase = { createdAtMs, originalDeadlineAt };
     // ---- 2) 幂等（持久化 Store 是唯一事实来源；内存 Map 只是缓存） ----
     const safeMetadata = normalizeRequestMetadata(metadata);
     const fingerprint = runRequestFingerprint({
-      principalId, membershipId: null, committeeId, adapterId, text, workId, riskLevel, maxWallClockMs,
+      principalId, membershipId: null, committeeId, adapterId, text, workId, riskLevel, maxWallClockMs: originalMaxWallClockMs,
     });
     const persistedPrior = runStore.getRunByRequestId(runRequestId);
     if (persistedPrior && !requestIndex.has(runRequestId)) requestIndex.set(runRequestId, persistedPrior.runId);
@@ -228,6 +247,8 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
       requestFingerprint: fingerprint,
       text,
       workId,
+      originalMaxWallClockMs,
+      originalDeadlineAt,
     };
 
     // ---- RunRequested 与 Outbox 必须在**同一事务**提交 ----
@@ -242,7 +263,8 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
           runId,
           eventType: 'RunRequested',
           adapterId: resolved.record.adapterId,
-          payload: requestPayload,
+          payload: { ...requestPayload, createdAtMs, originalDeadlineAt },
+          recordedAt: new Date(createdAtMs).toISOString(),
           idempotencyKey: `requested:${runRequestId}`,
         }],
         {
@@ -989,6 +1011,7 @@ export function createRuntimeService({ onAgentEvent = null, agentContextResolver
     createToolProxyHandler,
     startRun,
     requestRun,
+    setContextBudget,
     dispatchRun,
     observeRun,
     waitForRun,

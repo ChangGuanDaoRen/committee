@@ -345,7 +345,16 @@ export function createAgentContextResolver({
     // ---- 6) Deadline / Budget ----
     const createdAtMs = Date.parse(run.createdAt ?? '');
     if (!Number.isFinite(createdAtMs)) throw fail(CTX.DEADLINE_INVALID, 'Run.createdAt 非法，无法计算 Deadline');
-    const deadlineAt = Number.isFinite(Number(run.deadlineAt)) ? Number(run.deadlineAt) : createdAtMs + maxWallClockMs;
+    // POC-12.7：只接受 Run 持久化原始 Deadline；当前全局预算不得补造历史 Run 事实。
+    const persistedDeadline = run.originalDeadlineAt ?? run.deadlineAt ?? null;
+    if (persistedDeadline === null || !Number.isFinite(Number(persistedDeadline))) {
+      throw fail(CTX.DEADLINE_INVALID, 'Run 缺少持久化的原始 Deadline，拒绝以当前配置补造');
+    }
+    const deadlineAt = Number(persistedDeadline);
+    if (run.originalMaxWallClockMs !== null && run.originalMaxWallClockMs !== undefined
+      && (!Number.isInteger(run.originalMaxWallClockMs) || run.originalMaxWallClockMs <= 0)) {
+      throw fail(CTX.DEADLINE_INVALID, 'Run 持久化原始预算非法');
+    }
     if (!Number.isFinite(deadlineAt) || deadlineAt <= createdAtMs) {
       throw fail(CTX.DEADLINE_INVALID, 'Run Deadline 非法', { deadlineAt });
     }

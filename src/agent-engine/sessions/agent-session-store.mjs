@@ -339,50 +339,85 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     if (typeof requestId !== 'string' || requestId === '') throw storeError('MODEL_TURN_INVALID', 'Model Turn 需要 requestId');
     if (!MODEL_TURN_STATES.includes(state)) throw storeError('MODEL_TURN_INVALID', `非法 Model Turn 状态：${state}`);
     const at = nowIso();
-    const existing = getModelTurn(requestId);
-    if (!existing) {
-      // 首次出现：直接记录当前已知状态；之后的更新受严格状态机约束。
-      db.prepare(`INSERT INTO agent_model_turn
-        (request_id, session_id, run_id, turn, state, provider_result_state, response_ref, response_hash,
-         action_snapshot_id, action_hash, usage_json, engine_build_hash, created_at, updated_at, settled_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-        requestId, sessionId, runId, turn, state, providerResultState, responseRef, responseHash,
-        actionSnapshotId, actionHash, usage === null ? null : canonicalJson(usage),
-        engineBuildHash, at, at, settledAt,
-      );
-      return getModelTurn(requestId);
-    }
-    // 不可变绑定：任何身份字段变化都拒绝
-    const conflicts = [];
-    if (existing.sessionId !== sessionId) conflicts.push('sessionId');
-    if ((existing.runId ?? null) !== (runId ?? null)) conflicts.push('runId');
-    if (Number(existing.turn) !== turn) conflicts.push('turn');
-    if (engineBuildHash !== null && existing.engineBuildHash !== null && existing.engineBuildHash !== engineBuildHash) conflicts.push('engineBuildHash');
-    if (conflicts.length > 0) {
-      throw storeError('MODEL_TURN_CONFLICT', `Model Turn 不可变绑定冲突：${requestId}（${conflicts.join(',')}）`);
-    }
-    if (state === existing.state) return existing;
-    const allowed = TURN_TRANSITIONS[existing.state] ?? [];
-    if (!allowed.includes(state)) {
-      const RANK = { prepared: 0, dispatch_started: 1, response_received: 2, action_persisted: 3, action_applied: 4, settled: 5, failed: 6, outcome_unknown: 6 };
-      const terminal = ['settled', 'failed', 'outcome_unknown'].includes(existing.state);
-      // 迟到的旧事件（rank 更低）不回退状态，也不覆盖终态；非法前进/终态改写仍抛错。
-      if (!terminal && (RANK[state] ?? 0) < (RANK[existing.state] ?? 0)) return existing;
-      if (terminal) {
-        throw storeError('MODEL_TURN_TERMINAL', `Model Turn 已终态（${existing.state}），拒绝改为 ${state}：${requestId}`);
+    return db.exec('BEGIN IMMEDIATE'), (() => {
+      try {
+        const existing = getModelTurn(requestId);
+        const usageJson = usage === null || usage === undefined ? null : canonicalJson(usage);
+        if (!existing) {
+          db.prepare(`INSERT INTO agent_model_turn
+            (request_id, session_id, run_id, turn, state, provider_result_state, response_ref, response_hash,
+             action_snapshot_id, action_hash, usage_json, engine_build_hash, created_at, updated_at, settled_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+            requestId, sessionId, runId, turn, state, providerResultState, responseRef, responseHash,
+            actionSnapshotId, actionHash, usageJson, engineBuildHash, at, at, settledAt,
+          );
+          const created = getModelTurn(requestId);
+          db.exec('COMMIT');
+          return created;
+        }
+        // 不可变身份字段：任何变化都拒绝
+        const conflicts = [];
+        if (existing.sessionId !== sessionId) conflicts.push('sessionId');
+        if ((existing.runId ?? null) !== (runId ?? null)) conflicts.push('runId');
+        if (Number(existing.turn) !== turn) conflicts.push('turn');
+        if (engineBuildHash !== null && existing.engineBuildHash !== null && existing.engineBuildHash !== engineBuildHash) conflicts.push('engineBuildHash');
+        // 不可变结果证据字段：null → 确定值允许补充；已确定值再次写入必须逐字段相同
+        const evidenceFields = [
+          ['providerResultState', providerResultState ?? null],
+          ['responseRef', responseRef ?? null],
+          ['responseHash', responseHash ?? null],
+          ['actionSnapshotId', actionSnapshotId ?? null],
+          ['actionHash', actionHash ?? null],
+          ['usage', usageJson],
+          ['settledAt', settledAt ?? null],
+        ];
+        for (const [field, next] of evidenceFields) {
+          const prev = field === 'usage'
+            ? (existing.usage === null || existing.usage === undefined ? null : canonicalJson(existing.usage))
+            : (existing[field] ?? null);
+          if (prev !== null && next !== null && prev !== next) conflicts.push(field);
+        }
+        if (conflicts.length > 0) {
+          throw storeError('MODEL_TURN_CONFLICT', `Model Turn 不可变绑定冲突：${requestId}（${conflicts.join(',')}）`);
+        }
+        const terminal = ['settled', 'failed', 'outcome_unknown'].includes(existing.state);
+        if (state !== existing.state) {
+          const allowed = TURN_TRANSITIONS[existing.state] ?? [];
+          if (!allowed.includes(state)) {
+            const RANK = { prepared: 0, dispatch_started: 1, response_received: 2, action_persisted: 3, action_applied: 4, settled: 5, failed: 6, outcome_unknown: 6 };
+            if (!terminal && (RANK[state] ?? 0) < (RANK[existing.state] ?? 0)) {
+              db.exec('COMMIT');
+              return existing;
+            }
+            if (terminal) {
+              throw storeError('MODEL_TURN_TERMINAL', `Model Turn 已终态（${existing.state}），拒绝改为 ${state}：${requestId}`);
+            }
+            throw storeError('MODEL_TURN_INVALID_TRANSITION', `非法 Model Turn 状态转移：${existing.state} → ${state}（${requestId}）`);
+          }
+        }
+        if (terminal && (state !== existing.state || evidenceFields.some(([field, next]) => {
+          const prev = field === 'usage' ? (existing.usage === null ? null : canonicalJson(existing.usage)) : (existing[field] ?? null);
+          return next !== null && prev !== next;
+        }))) {
+          throw storeError('MODEL_TURN_TERMINAL', `Model Turn 已终态（${existing.state}），拒绝修改：${requestId}`);
+        }
+        db.prepare(`UPDATE agent_model_turn SET state=?, provider_result_state=COALESCE(?, provider_result_state),
+          response_ref=COALESCE(?, response_ref), response_hash=COALESCE(?, response_hash),
+          action_snapshot_id=COALESCE(?, action_snapshot_id), action_hash=COALESCE(?, action_hash),
+          usage_json=COALESCE(?, usage_json), engine_build_hash=COALESCE(?, engine_build_hash),
+          updated_at=?, settled_at=COALESCE(?, settled_at)
+          WHERE request_id=?`).run(
+          state, providerResultState, responseRef, responseHash, actionSnapshotId, actionHash,
+          usageJson, engineBuildHash, at, settledAt, requestId,
+        );
+        const updated = getModelTurn(requestId);
+        db.exec('COMMIT');
+        return updated;
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        throw error;
       }
-      throw storeError('MODEL_TURN_INVALID_TRANSITION', `非法 Model Turn 状态转移：${existing.state} → ${state}（${requestId}）`);
-    }
-    db.prepare(`UPDATE agent_model_turn SET state=?, provider_result_state=COALESCE(?, provider_result_state),
-      response_ref=COALESCE(?, response_ref), response_hash=COALESCE(?, response_hash),
-      action_snapshot_id=COALESCE(?, action_snapshot_id), action_hash=COALESCE(?, action_hash),
-      usage_json=COALESCE(?, usage_json), engine_build_hash=COALESCE(?, engine_build_hash),
-      updated_at=?, settled_at=COALESCE(?, settled_at)
-      WHERE request_id=?`).run(
-      state, providerResultState, responseRef, responseHash, actionSnapshotId, actionHash,
-      usage === null ? null : canonicalJson(usage), engineBuildHash, at, settledAt, requestId,
-    );
-    return getModelTurn(requestId);
+    })();
   }
 
   function rowToModelTurn(row) {
@@ -509,24 +544,77 @@ export function openAgentSessionStore({ file, busyTimeoutMs = 5000 } = {}) {
     };
   }
 
-  function checkIntegrity() {
+  /** 范围内只读完整性检查；不泄露范围外数据，不修复/删除任何事实。 */
+  function checkIntegrity(scope = null) {
+    const scoped = scope && typeof scope === 'object'
+      && (scope.principalId !== undefined || scope.committeeId !== undefined || Array.isArray(scope.sessionIds));
     const problems = [];
-    const orphans = db.prepare('SELECT session_id FROM agent_session WHERE last_checkpoint_id IS NOT NULL AND last_checkpoint_id NOT IN (SELECT checkpoint_id FROM agent_checkpoint)').all();
-    if (orphans.length > 0) problems.push({ type: 'MISSING_CHECKPOINT', sessionIds: orphans.map((r) => r.session_id) });
-    const dup = db.prepare('SELECT session_id, sequence, COUNT(*) n FROM agent_event GROUP BY session_id, sequence HAVING n>1').all();
-    if (dup.length > 0) problems.push({ type: 'DUPLICATE_SEQUENCE', count: dup.length });
-    const badSnapshot = db.prepare('SELECT checkpoint_id, conversation_hash, snapshot_hash FROM agent_checkpoint WHERE snapshot_hash IS NOT NULL AND conversation_hash IS NOT NULL AND snapshot_hash != conversation_hash').all();
+    const where = [];
+    const params = [];
+    if (scoped && scope.principalId !== undefined) { where.push('agent_principal_id = ?'); params.push(scope.principalId); }
+    if (scoped && scope.committeeId !== undefined) { where.push('committee_id = ?'); params.push(scope.committeeId); }
+    if (scoped && Array.isArray(scope.sessionIds)) {
+      if (scope.sessionIds.length === 0) {
+        return {
+          scope: 'scoped', ok: true, status: 'ok', unavailable: false, problems,
+          schemaVersion: AGENT_SESSION_SCHEMA_VERSION,
+          sessionCount: 0, eventCount: 0, checkpointCount: 0, actionSnapshotCount: 0, modelTurnCount: 0,
+        };
+      }
+      where.push(`session_id IN (${scope.sessionIds.map(() => '?').join(',')})`);
+      params.push(...scope.sessionIds);
+    }
+    const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    let sessions, events, checkpoints, actions, turns;
+    const cpIds = new Set();
+    const actIds = new Set();
+    try {
+      sessions = db.prepare(`SELECT * FROM agent_session ${clause}`).all(...params).map((row) => ({
+        sessionId: row.session_id, agentPrincipalId: row.agent_principal_id, committeeId: row.committee_id,
+        lastCheckpointId: row.last_checkpoint_id,
+      }));
+      const ids = new Set(sessions.map((r) => r.sessionId));
+      const idList = [...ids];
+      const inIds = idList.length > 0 ? `(${idList.map(() => '?').join(',')})` : '(NULL)';
+      events = db.prepare(`SELECT session_id, sequence FROM agent_event WHERE session_id IN ${inIds}`).all(...idList);
+      checkpoints = db.prepare(`SELECT * FROM agent_checkpoint WHERE session_id IN ${inIds}`).all(...idList);
+      for (const cp of checkpoints) cpIds.add(cp.checkpoint_id);
+      actions = idList.length > 0
+        ? db.prepare(`SELECT * FROM agent_action_snapshot WHERE session_id IN ${inIds}`).all(...idList)
+        : [];
+      for (const a of actions) actIds.add(a.snapshot_id);
+      turns = idList.length > 0
+        ? db.prepare(`SELECT * FROM agent_model_turn WHERE session_id IN ${inIds}`).all(...idList)
+        : [];
+    } catch (error) {
+      return {
+        scope: scoped ? 'scoped' : 'global', ok: null, status: 'unavailable', unavailable: true,
+        reasons: [error?.code ?? 'AGENT_SESSION_INTEGRITY_UNAVAILABLE'], problems: [],
+        schemaVersion: AGENT_SESSION_SCHEMA_VERSION,
+        sessionCount: null, eventCount: null, checkpointCount: null, actionSnapshotCount: null, modelTurnCount: null,
+      };
+    }
+    const orphans = sessions.filter((s) => s.lastCheckpointId && !cpIds.has(s.lastCheckpointId));
+    if (orphans.length > 0) problems.push({ type: 'MISSING_CHECKPOINT', sessionIds: orphans.map((r) => r.sessionId) });
+    const seqSeen = new Set();
+    let dupCount = 0;
+    for (const e of events) {
+      const key = `${e.session_id}:${e.sequence}`;
+      if (seqSeen.has(key)) dupCount += 1;
+      seqSeen.add(key);
+    }
+    if (dupCount > 0) problems.push({ type: 'DUPLICATE_SEQUENCE', count: dupCount });
+    const badSnapshot = checkpoints.filter((cp) => cp.snapshot_hash && cp.conversation_hash && cp.snapshot_hash !== cp.conversation_hash);
     if (badSnapshot.length > 0) problems.push({ type: 'SNAPSHOT_HASH_MISMATCH', count: badSnapshot.length });
-    const badAction = db.prepare('SELECT checkpoint_id FROM agent_checkpoint WHERE action_snapshot_id IS NOT NULL AND action_snapshot_id NOT IN (SELECT snapshot_id FROM agent_action_snapshot)').all();
+    const badAction = checkpoints.filter((cp) => cp.action_snapshot_id && !actIds.has(cp.action_snapshot_id));
     if (badAction.length > 0) problems.push({ type: 'MISSING_ACTION_SNAPSHOT', count: badAction.length });
+    const badTurnAction = turns.filter((t) => t.action_snapshot_id && !actIds.has(t.action_snapshot_id));
+    if (badTurnAction.length > 0) problems.push({ type: 'MISSING_TURN_ACTION_SNAPSHOT', count: badTurnAction.length });
     return {
-      ok: problems.length === 0, problems,
+      scope: scoped ? 'scoped' : 'global', ok: problems.length === 0, status: 'ok', unavailable: false, problems,
       schemaVersion: AGENT_SESSION_SCHEMA_VERSION,
-      sessionCount: db.prepare('SELECT COUNT(*) n FROM agent_session').get().n,
-      eventCount: db.prepare('SELECT COUNT(*) n FROM agent_event').get().n,
-      checkpointCount: db.prepare('SELECT COUNT(*) n FROM agent_checkpoint').get().n,
-      actionSnapshotCount: db.prepare('SELECT COUNT(*) n FROM agent_action_snapshot').get().n,
-      modelTurnCount: db.prepare('SELECT COUNT(*) n FROM agent_model_turn').get().n,
+      sessionCount: sessions.length, eventCount: events.length, checkpointCount: checkpoints.length,
+      actionSnapshotCount: actions.length, modelTurnCount: turns.length,
     };
   }
 

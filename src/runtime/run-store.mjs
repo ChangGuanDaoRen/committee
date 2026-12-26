@@ -99,6 +99,12 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
   // ---- 初始化（幂等）----
   db.transaction(() => {
     for (const sql of runSchemaStatements()) db.exec(sql);
+    // v4 → v5 迁移：run_projection 持久化原始 Run Deadline 事实。
+    // 历史 Run 缺失原始预算时必须保持 NULL（unavailable），不得猜测或放宽。
+    const cols = new Set(db.all('PRAGMA table_info(run_projection)').map((r) => r.name));
+    for (const [name, type] of [['original_max_wall_clock_ms', 'INTEGER'], ['original_deadline_at', 'INTEGER']]) {
+      if (!cols.has(name)) db.exec(`ALTER TABLE run_projection ADD COLUMN ${name} ${type}`);
+    }
     for (const sql of runAppendOnlyTriggers()) db.exec(sql);
     db.run(
       'INSERT INTO run_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING',
@@ -200,7 +206,7 @@ export function openRunStore({ file, busyTimeoutMs = 5000 } = {}) {
         streamSeq += 1;
         const runSeq = (perRunSeq.get(runId) ?? currentRunSequence(runId)) + 1;
         perRunSeq.set(runId, runSeq);
-        const recordedAt = nowIso();
+        const recordedAt = input.recordedAt ?? nowIso();
 
         db.run(
           `INSERT INTO run_event (
@@ -768,6 +774,8 @@ function rowToRun(row) {
     resultSummary: row.result_summary_json ? JSON.parse(row.result_summary_json) : null,
     usage: row.usage_json ? JSON.parse(row.usage_json) : null,
     errorCode: row.error_code,
+    originalMaxWallClockMs: row.original_max_wall_clock_ms === null ? null : Number(row.original_max_wall_clock_ms),
+    originalDeadlineAt: row.original_deadline_at === null ? null : Number(row.original_deadline_at),
     lastRunSequence: Number(row.last_run_sequence),
   };
 }
@@ -851,6 +859,9 @@ function applyRunEventToMap(map, event) {
       result_summary_json: null,
       usage_json: null,
       error_code: null,
+      original_max_wall_clock_ms: p.originalMaxWallClockMs ?? null,
+      original_deadline_at: p.originalDeadlineAt !== undefined ? p.originalDeadlineAt
+        : (p.createdAtMs !== undefined && p.originalMaxWallClockMs !== undefined ? p.createdAtMs + p.originalMaxWallClockMs : null),
       last_run_sequence: event.runSequence,
     });
     return;
@@ -945,11 +956,13 @@ function applyRunEventInPlace(db, event) {
          run_id, principal_id, membership_id, committee_id, mandate_ids_json,
          organization_revision, policy_version, adapter_id, adapter_version,
          request_id, request_fingerprint, request_text, status,
-         created_at, updated_at, last_run_sequence
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?)`,
+         created_at, updated_at, last_run_sequence, original_max_wall_clock_ms, original_deadline_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'requested', ?, ?, ?, ?, ?)`,
       runId, p.principalId, p.membershipId, p.committeeId, canonicalJson(p.mandateIds ?? []),
       p.organizationRevision, p.policyVersion, p.adapterId, p.adapterVersion,
       p.requestId, p.requestFingerprint, p.text ?? null, at, at, event.runSequence,
+      p.originalMaxWallClockMs ?? null,
+      p.originalDeadlineAt !== undefined ? p.originalDeadlineAt : (p.createdAtMs !== undefined ? p.createdAtMs + p.originalMaxWallClockMs : null),
     );
     return;
   }

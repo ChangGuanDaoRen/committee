@@ -48,6 +48,7 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
         const code = `RUN_${String(runtimeFacts.runStatus).toUpperCase()}`;
         if (!reasons.includes(code)) reasons.push(code);
       }
+      if (runtimeFacts.originalDeadlineUnavailable === true) reasons.push('ORIGINAL_RUN_DEADLINE_UNAVAILABLE');
       if (Number.isFinite(runtimeFacts.originalDeadlineAt) && Number.isFinite(checkpoint.deadlineAt)
         && checkpoint.deadlineAt > runtimeFacts.originalDeadlineAt + 5000) reasons.push('DEADLINE_EXTENDED');
     }
@@ -197,8 +198,10 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
     if (!validation.ok) return { mode: 'quarantine', canResume: false, reasons: validation.reasons, checkpoint };
     if (!checkpoint.conversationSnapshot) return { mode: 'quarantine', canResume: false, reasons: ['NO_CONVERSATION_SNAPSHOT'], checkpoint };
     // 有效 Deadline = min(checkpointDeadline, originalRunDeadline, currentAuthorizedDeadline)
-    const deadlineCandidates = [checkpoint.deadlineAt];
-    if (runtimeFacts && Number.isFinite(runtimeFacts.originalDeadlineAt)) deadlineCandidates.push(runtimeFacts.originalDeadlineAt);
+    if (runtimeFacts?.originalDeadlineUnavailable === true || !Number.isFinite(runtimeFacts?.originalDeadlineAt)) {
+      return { mode: 'quarantine', canResume: false, reasons: ['ORIGINAL_RUN_DEADLINE_UNAVAILABLE'], checkpoint };
+    }
+    const deadlineCandidates = [checkpoint.deadlineAt, runtimeFacts.originalDeadlineAt];
     if (runtimeFacts && Number.isFinite(runtimeFacts.authorizedDeadlineAt)) deadlineCandidates.push(runtimeFacts.authorizedDeadlineAt);
     const effectiveDeadlineAt = Math.min(...deadlineCandidates);
     return {
@@ -240,8 +243,8 @@ export function createCheckpointManager({ store, engineBuildHash = null, now = (
     /**
      * 兼容旧调用：只做计划判定，不实际执行。
      */
-    evaluate({ sessionId, runStatus, conversationHash = null } = {}) {
-      const result = restoreSession({ sessionId, runStatus, conversationHash });
+    evaluate({ sessionId, runStatus, conversationHash = null, runtimeFacts = null } = {}) {
+      const result = restoreSession({ sessionId, runStatus, conversationHash, runtimeFacts });
       return { canResume: result.canResume, mode: result.mode, reasons: result.reasons, checkpoint: result.checkpoint };
     },
     completedToolCallIds(sessionId) {

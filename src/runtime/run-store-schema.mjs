@@ -8,7 +8,7 @@
 // 本文件只定义 runtime.db 的结构与版本。不引用 org 或 journal 的任何表。
 
 /** 数据库结构版本。变更必须提升并写迁移。 */
-export const RUN_DB_SCHEMA_VERSION = 4;
+export const RUN_DB_SCHEMA_VERSION = 5;
 
 /** Run 事件结构版本。 */
 export const RUN_EVENT_SCHEMA_VERSION = 1;
@@ -134,6 +134,8 @@ export function runSchemaStatements() {
        result_summary_json TEXT,
        usage_json TEXT,
        error_code TEXT,
+       original_max_wall_clock_ms INTEGER,
+       original_deadline_at INTEGER,
        last_run_sequence INTEGER NOT NULL DEFAULT 0
      )`,
 

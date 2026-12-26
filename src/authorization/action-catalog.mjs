@@ -130,6 +130,7 @@ const RUNTIME_ACTIONS = Object.freeze([
   'runtime.run.resume',
   'runtime.run.inspect',
   'runtime.run.events.read',
+  'runtime.run.checkpoint.content.read',
   'runtime.run.result.read',
   'runtime.run.artifact.read',
 ]);

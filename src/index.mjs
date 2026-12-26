@@ -896,11 +896,7 @@ export function openCommittee({
       return journal.listAllInvocations()
         .filter((inv) => String(inv.invocationId ?? '').startsWith(`inv-${runId}-`));
     },
-    modelRequestLookup: ({ runId }) => {
-      try {
-        return agentSessionStore.listModelTurns(`session-${runId}`);
-      } catch { return []; }
-    },
+    modelRequestLookup: ({ runId }) => agentSessionStore.listModelTurns(`session-${runId}`),
     getMembership: ({ principalId, committeeId }) => {
       const snap = store.readSnapshot();
       const m = snap.memberships.find((x) => x.principal_id === principalId && x.committee_id === committeeId);
@@ -982,6 +978,7 @@ export function openCommittee({
     ...configuredContextBudget,
     maxWallClockMs: Number(configuredContextBudget?.maxWallClockMs ?? 120000),
   };
+  runtime.setContextBudget?.(contextBudget);
   agentContextResolverRef = createAgentContextResolver({
     orgStore: store,
     workService,
@@ -1123,9 +1120,8 @@ export function openCommittee({
       contextReason = error?.code ?? 'RUNTIME_CONTEXT_ERROR';
       if (contextReason === 'RUNTIME_CONTEXT_UNAVAILABLE') contextUnavailable = true;
     }
-    const createdMs = Date.parse(run.createdAt ?? '');
-    const maxWall = Number(contextBudget?.maxWallClockMs ?? 120000);
-    const originalDeadlineAt = Number.isFinite(createdMs) && Number.isFinite(maxWall) ? createdMs + maxWall : null;
+    // POC-12.7：原始 Deadline 只来自 Run 持久化事实；当前全局配置不得补造或延长。
+    const originalDeadlineAt = Number.isFinite(Number(run.originalDeadlineAt)) ? Number(run.originalDeadlineAt) : null;
     return {
       session, run, runId: effectiveRunId,
       runtimeFacts: {
@@ -1199,12 +1195,16 @@ export function openCommittee({
     },
     events(actorContext, input = {}) {
       const { session } = authorizeSessionAccess(actorContext, input.sessionId, { action: 'runtime.run.events.read' });
-      return agentSessionStore.listEvents(session.sessionId, { afterSequence: input.afterSequence ?? 0 });
+      return agentSessionStore.listEvents(session.sessionId, { afterSequence: input.afterSequence ?? 0 })
+        .map((e) => ({
+          eventId: e.eventId, sessionId: e.sessionId, runId: e.runId, sequence: e.sequence,
+          eventType: e.eventType, createdAt: e.createdAt,
+        }));
     },
     latestCheckpoint(actorContext, input = {}) {
       const includeContent = input.includeContent === true;
       const { session } = authorizeSessionAccess(actorContext, input.sessionId, {
-        action: includeContent ? 'runtime.run.events.read' : 'runtime.run.read',
+        action: includeContent ? 'runtime.run.checkpoint.content.read' : 'runtime.run.read',
       });
       return sanitizeCheckpoint(agentCheckpointManager.latest(session.sessionId), { includeContent });
     },
@@ -1283,19 +1283,21 @@ export function openCommittee({
       if (decision.outcome !== 'allow') {
         throw new RuntimeError(`Session integrity 授权被拒绝：${decision.reasonCodes.join(',')}`, { code: 'RUNTIME_SESSION_FORBIDDEN' });
       }
-      const sessions = agentSessionStore.listSessions({ committeeId, limit: 1000 })
-        .filter((s) => s.agentPrincipalId === context.principalId);
-      const sessionIds = new Set(sessions.map((s) => s.sessionId));
-      let eventCount = 0; let checkpointCount = 0;
-      for (const s of sessions) {
-        try { eventCount += agentSessionStore.listEvents(s.sessionId).length; } catch { /* ignore */ }
-        try { checkpointCount += agentSessionStore.listCheckpoints?.(s.sessionId)?.length ?? (s.lastCheckpointId ? 1 : 0); } catch { /* ignore */ }
+      try {
+        const report = agentSessionStore.checkIntegrity({ principalId: context.principalId, committeeId });
+        return {
+          scope: 'scoped', integrityScope: report.scope, committeeId, principalId: context.principalId,
+          status: report.status, ok: report.ok, unavailable: report.unavailable, reasons: report.reasons,
+          sessionCount: report.sessionCount, eventCount: report.eventCount, checkpointCount: report.checkpointCount,
+          actionSnapshotCount: report.actionSnapshotCount, modelTurnCount: report.modelTurnCount,
+        };
+      } catch (error) {
+        return {
+          scope: 'scoped', integrityScope: 'scoped', committeeId, principalId: context.principalId,
+          status: 'unavailable', ok: null, unavailable: true, reasons: [error?.code ?? 'SESSION_INTEGRITY_UNAVAILABLE'],
+          sessionCount: null, eventCount: null, checkpointCount: null,
+        };
       }
-      const full = agentSessionStore.checkIntegrity();
-      return {
-        scope: 'scoped', committeeId, ok: full.ok === true,
-        sessionCount: sessions.length, eventCount, checkpointCount,
-      };
     },
   });
 
@@ -2633,6 +2635,8 @@ export function openCommittee({
       workStore,
       workService,
       workReconciler,
+      agentSessionStore,
+      agentCheckpointManager,
       knowledgeService,
       knowledgeGate,
       contentStore,
