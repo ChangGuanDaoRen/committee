@@ -14,6 +14,12 @@ const ACTIONS = [
   'governance.proposal.submit', 'governance.proposal.read',
   'governance.vote.open', 'governance.vote.cast', 'governance.vote.close', 'governance.vote.read',
   'governance.decision.read',
+  'governance.agenda.create',
+  'governance.agenda.edit',
+  'governance.agenda.freeze',
+  'governance.agenda.amend',
+  'governance.resolution.issue',
+  'governance.resolution.supersede',
   'knowledge.work.create', 'knowledge.work.read',
 ];
 

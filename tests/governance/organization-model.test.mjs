@@ -38,7 +38,7 @@ async function setup(t) {
   c.commands.grantMembership(root, { principalId: 'child-viewer', committeeId: childId });
   const rules = ruleRegistry.list()[0];
   const ruleSet = rules ?? { ruleSetId: 'candidate-simple-majority-v1', ruleSetVersion: 1, ruleSetFingerprint: 'test-fingerprint' };
-  const mandate = (principalId, committeeId = seed.committeeId, actions = ['organization.committee.read', 'governance.meeting.read', 'governance.proposal.read', 'governance.vote.read', 'governance.decision.read', 'governance.minutes.read', 'knowledge.work.create']) => {
+  const mandate = (principalId, committeeId = seed.committeeId, actions = ['organization.committee.read', 'governance.meeting.read', 'governance.proposal.read', 'governance.vote.read', 'governance.decision.read', 'governance.minutes.read', 'governance.agenda.create','governance.agenda.edit','governance.agenda.freeze','governance.agenda.amend','governance.resolution.issue','governance.resolution.supersede', 'knowledge.work.create']) => {
     const m = c.__internal.store.readSnapshot().memberships.find((x) => x.principal_id === principalId && x.committee_id === committeeId && x.status === 'active');
     c.commands.issueMandate(root, {
       granteePrincipalId: principalId, committeeId, membershipId: m.membership_id,
@@ -104,7 +104,7 @@ test('OM3：Member 视图 = Principal + Membership + RoleAssignment；撤任与�
 
 test('OM4：Agenda / AgendaItem 版本化、冻结、Hash、Proposal 同会议同委员会约束与历史兼容', async (t) => {
   const env = await setup(t);
-  env.mandate('agent-member', env.seed.committeeId, ['organization.committee.read', 'governance.meeting.read', 'governance.meeting.create', 'governance.meeting.open', 'governance.proposal.submit', 'governance.proposal.read', 'governance.vote.read', 'governance.decision.read', 'governance.minutes.read']);
+  env.mandate('agent-member', env.seed.committeeId, ['organization.committee.read', 'governance.meeting.read', 'governance.meeting.create', 'governance.meeting.open', 'governance.proposal.submit', 'governance.proposal.read', 'governance.vote.read', 'governance.decision.read', 'governance.minutes.read', 'governance.agenda.create','governance.agenda.edit','governance.agenda.freeze','governance.agenda.amend','governance.resolution.issue','governance.resolution.supersede']);
   const rs = env.ruleRegistry.list()[0];
   const meeting = env.c.governance.scheduleMeeting(env.member, {
     committeeId: env.seed.committeeId, title: '正式会议',
@@ -142,7 +142,7 @@ test('OM4：Agenda / AgendaItem 版本化、冻结、Hash、Proposal 同会议�
 test('OM5：Agenda 重排、冻结哈希、补充版本与完整性审计', async (t) => {
   const env = await setup(t);
   env.mandate('agent-member', env.seed.committeeId, [
-    'organization.committee.read', 'governance.meeting.read', 'governance.meeting.create',
+    'organization.committee.read', 'governance.meeting.read', 'governance.meeting.create', 'governance.agenda.create','governance.agenda.edit','governance.agenda.freeze','governance.agenda.amend','governance.resolution.issue','governance.resolution.supersede',
   ]);
   const rs = env.ruleRegistry.list()[0];
   const meeting = env.c.governance.scheduleMeeting(env.member, {

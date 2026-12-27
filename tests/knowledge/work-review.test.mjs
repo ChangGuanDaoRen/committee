@@ -6,7 +6,7 @@ import path from 'node:path';
 import { openWorkStore, WORK_STATUS } from '../../src/knowledge/work/work-store.mjs';
 import { createWorkService } from '../../src/knowledge/work/work-service.mjs';
 
-function setup(t, { allowReview = true, reviewerMembership = true } = {}) {
+function setup(t, { allowReview = true, allowReviewCurrent = true, reviewerMembership = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'work-review-'));
   const store = openWorkStore({ file: path.join(dir, 'work.db') });
   const runs = new Map([['run-1', { runId: 'run-1', principalId: 'agent-1', status: 'completed' }]]);
@@ -15,6 +15,7 @@ function setup(t, { allowReview = true, reviewerMembership = true } = {}) {
     getMembership: ({ principalId, committeeId }) => (reviewerMembership && principalId === 'reviewer-1'
       ? { membershipId: 'm-review', principal_id: principalId, committee_id: committeeId, status: 'active' } : null),
     authorizeReview: () => (allowReview ? { outcome: 'allow', reasonCodes: [], mandateIds: ['m-review'], decisionRef: 'decision-1' } : { outcome: 'deny', reasonCodes: ['AUTH_NO_MANDATE'] }),
+    authorizeReviewCurrent: () => (allowReviewCurrent ? { outcome: 'allow', reasonCodes: [], mandateIds: ['m-review-current'] } : { outcome: 'deny', reasonCodes: ['AUTH_MANDATE_NOT_FOUND'] }),
   });
   t.after(() => { try { store.close(); } catch {} fs.rmSync(dir, { recursive: true, force: true }); });
   return { store, service, runs };
@@ -85,4 +86,13 @@ test('RV6：reviewConfirmed 布尔审批被拒绝', (t) => {
   const { service } = setup(t);
   const work = makeReviewReady(service);
   assert.throws(() => service.complete({ workId: work.workId, reviewConfirmed: true }), /不再接受 reviewConfirmed/);
+});
+
+
+test('RV7：复核后复核人当前授权失效，旧 Review 不能完成 WorkPackage', (t) => {
+  const { service } = setup(t, { allowReviewCurrent: false });
+  const work = makeReviewReady(service);
+  const review = service.submitReview({ workId: work.workId, actorContext: { principalId: 'reviewer-1' }, decision: 'approved' });
+  assert.throws(() => service.complete({ workId: work.workId, reviewId: review.reviewId }),
+    (e) => e.code === 'WORK_REVIEW_UNAUTHORIZED');
 });

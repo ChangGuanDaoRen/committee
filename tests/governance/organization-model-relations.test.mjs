@@ -15,6 +15,12 @@ const ACTIONS = [
   'governance.proposal.submit', 'governance.proposal.amend', 'governance.proposal.read',
   'governance.vote.open', 'governance.vote.cast', 'governance.vote.close', 'governance.vote.read',
   'governance.decision.read',
+  'governance.agenda.create',
+  'governance.agenda.edit',
+  'governance.agenda.freeze',
+  'governance.agenda.amend',
+  'governance.resolution.issue',
+  'governance.resolution.supersede',
   'governance.minutes.draft', 'governance.minutes.approve', 'governance.minutes.read',
   'knowledge.work.create', 'knowledge.work.read',
 ];
@@ -57,7 +63,7 @@ async function setup(t, { memberCount = 2 } = {}) {
   const grant = (principalId, committeeId) => c.commands.grantMembership(root, { principalId, committeeId }).payload.membershipId;
   issueMandate(seed.rootPrincipal, seed.committeeId, [
     'organization.committee.read', 'organization.membership.read', 'organization.role.read',
-    'governance.meeting.read', 'governance.decision.read', 'governance.minutes.read',
+    'governance.meeting.read', 'governance.decision.read', 'governance.minutes.read', 'governance.agenda.create','governance.agenda.edit','governance.agenda.freeze','governance.agenda.amend','governance.resolution.issue','governance.resolution.supersede',
     'authorization.mandate.read',
   ]);
   const chairRoleId = c.__internal.store.readSnapshot().roleDefinitions

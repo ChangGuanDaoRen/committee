@@ -288,3 +288,19 @@ test('EV12：Evidence Hash 覆盖 Tool 授权/结果、Model Provider/Usage/Resp
   const ev3 = await env.c.workPackages.finalizeEvidence(env.root, { committeeId: env.committeeId, workId: work.workId });
   assert.notEqual(ev3.evidenceHash, ev2.evidenceHash, 'Model Response Hash 变化必须改变 Evidence Hash');
 });
+
+test('EV13：Review 后撤销复核人 Mandate → 旧 Review 不能用于 Complete', async (t) => {
+  const env = await setup(t);
+  const { work } = await makeReadyWork(env, 'ev13');
+  await env.c.workPackages.submitForReview(env.root, { committeeId: env.committeeId, workId: work.workId });
+  const review = await env.c.workPackages.submitReview(env.reviewer, { committeeId: env.committeeId, workId: work.workId, decision: 'approved' });
+  const mandate = env.c.__internal.store.readSnapshot().mandates.find((m) => m.grantee_principal_id === 'p-reviewer'
+    && m.committee_id === env.committeeId && m.status === 'active');
+  assert.ok(mandate, '复核人应有 active Mandate');
+  env.c.commands.revokeMandate(env.root, { mandateId: mandate.mandate_id, reason: 'POC-13.1 EV13' });
+  await assert.rejects(
+    () => env.c.workPackages.complete(env.reviewer, { committeeId: env.committeeId, workId: work.workId, reviewId: review.reviewId }),
+    (e) => ['WORK_REVIEW_UNAUTHORIZED', 'WORK_REVIEWER_NOT_MEMBER', 'AUTH_POLICY_DENIED'].includes(e.code),
+  );
+  assert.equal(env.c.workPackages.reviews(env.root, { committeeId: env.committeeId, workId: work.workId }).length, 1);
+});
