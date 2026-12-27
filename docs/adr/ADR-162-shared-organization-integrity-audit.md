@@ -11,3 +11,6 @@ Accepted（POC-13.1）
 
 ## 理由
 POC-13 的两套审计口径不一致，范围审计会漏报本委员会内的议程跨委员会篡改，且 Work Store 读取失败可能被当成无错误。统一模块 + fail-closed 消除口径漂移。
+
+## POC-13.2 修订
+- `auditOrg` 与 `auditGovernance` 统一委托 `src/governance/organization-integrity.mjs`；Work Store 缺失/读取异常与日期损坏 Mandate 一律 fail-closed，范围孤儿输出 `*_UNRESOLVED_SCOPE`（ADR-164）。

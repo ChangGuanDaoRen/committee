@@ -22,3 +22,4 @@
 - 统一完整性审计模块 `src/governance/organization-integrity.mjs`；Work Store 依赖失败 `WORK_AUDIT_DEPENDENCY_UNAVAILABLE` fail-closed；公开 API 仅范围审计。
 - 治理写动作独立（ADR-161），领域服务入口要求可信 ActorContext。
 - `workService.complete()` 复核当前 review 授权；撤销 Mandate/Membership 后旧 Review 失效。
+- POC-13.2：日期损坏 Mandate、Work Store 缺失/读取异常、范围孤儿与恢复跳过审计全部 fail-closed（ADR-164）；恢复 POC-13 Membership/RoleAssignment/RoleDefinition.semantic_key/Ballot 覆盖。

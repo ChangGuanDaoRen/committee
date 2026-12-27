@@ -12,6 +12,7 @@ import { openCommittee, MODES } from '../src/index.mjs';
 import { CANDIDATE_SIMPLE_MAJORITY_V1_REF as REF } from '../src/governance/policy/candidate-simple-majority-v1.mjs';
 import { createFakeObsidianCli, createFakeVault } from '../src/knowledge/providers/obsidian-cli/testing/fake-obsidian-cli.mjs';
 import { openDatabase } from '../src/persistence/database-adapter.mjs';
+import { auditOrganizationRelations } from '../src/governance/organization-integrity.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poc13-demo-'));
 const steps = [];
@@ -267,7 +268,49 @@ try {
   if (JSON.stringify(viewBefore) !== JSON.stringify(viewAfter)) throw new Error('投影重建后议程视图不一致');
   const integrityAfter = c.organizationModel.integrity(agent, { committeeId: seed.committeeId });
   if (!integrityAfter.ok) throw new Error('重建后完整性审计失败');
-  record('Overview / Integrity / Rebuild', `ok=${integrityAfter.ok} resolutions=${overview.resolutions.length}`);
+
+  // POC-13.2：日期损坏 Mandate 被审计检出（与 complete() 判定一致）
+  const reviewerMandateIds = c.__internal.store.readSnapshot().mandates
+    .filter((m) => m.grantee_principal_id === 'reviewer-1' && m.status === 'active')
+    .map((m) => m.mandate_id);
+  if (reviewerMandateIds.length === 0) throw new Error('缺少复核人 Mandate');
+  const rawDbCorrupt = openDatabase(path.join(dir, 'org.db'));
+  try {
+    for (const id of reviewerMandateIds) {
+      rawDbCorrupt.run('UPDATE org_projection_mandate SET valid_from = ? WHERE mandate_id = ?', 'corrupted-date', id);
+    }
+  } finally { rawDbCorrupt.close(); }
+  const corruptIntegrity = c.organizationModel.integrity(agent, { committeeId: seed.committeeId });
+  if (corruptIntegrity.ok) throw new Error('日期损坏 Mandate 未被完整性审计检出');
+  record('Mandate 日期损坏 fail-closed', `ok=${corruptIntegrity.ok} problems=${corruptIntegrity.problems.map((p) => p.type).join(',')}`);
+
+  // POC-13.2：Work Store 缺失必须报依赖不可用
+  const missingStore = auditOrganizationRelations({
+    snapshot: c.__internal.store.readSnapshot(), workStore: null, committeeId: seed.committeeId,
+  });
+  if (!missingStore.some((f) => f.code === 'WORK_AUDIT_DEPENDENCY_UNAVAILABLE')) {
+    throw new Error('Work Store 缺失未报依赖不可用');
+  }
+  record('Work Store 缺失 fail-closed', 'WORK_AUDIT_DEPENDENCY_UNAVAILABLE');
+
+  // POC-13.2：重复 committee.chair 语义键被检出
+  const rawDbDup = openDatabase(path.join(dir, 'org.db'));
+  try {
+    rawDbDup.run('INSERT INTO org_projection_role_definition'
+      + ' (role_definition_id, committee_id, name, scope, semantic_key, defined_at) VALUES (?,?,?,?,?,?)',
+      'rd-demo-duplicate-chair', seed.committeeId, '重复主席', 'leadership', 'committee.chair', new Date().toISOString());
+  } finally { rawDbDup.close(); }
+  const dupIntegrity = c.organizationModel.integrity(agent, { committeeId: seed.committeeId });
+  if (!dupIntegrity.problems.some((p) => p.type === 'ORG_ROLE_SEMANTIC_KEY_DUPLICATE')) {
+    throw new Error('重复 Chair 语义键未被检出');
+  }
+  record('重复 Chair 语义键被检出', `problems=${dupIntegrity.problems.map((p) => p.type).join(',')}`);
+
+  // 重建恢复 ok=true
+  c.__internal.store.rebuildProjection();
+  const restoredIntegrity = c.organizationModel.integrity(agent, { committeeId: seed.committeeId });
+  if (!restoredIntegrity.ok) throw new Error('修复后完整性审计未恢复 ok=true');
+  record('重建后恢复 ok=true', `ok=${restoredIntegrity.ok} resolutions=${overview.resolutions.length}`);
 
   const resView = overview.resolutions.find((r) => r.resolutionId === res2.resolutionId);
   const workView = overview.workPackages.find((w) => w.workId === work.workId);
@@ -284,7 +327,7 @@ try {
   console.log(`  workReviews                  ${workView.reviews.length}（${workView.reviews[0]?.decision}）`);
   console.log(`  evidenceHash                 ${evidence.evidenceHash}`);
   console.log(`  overviewRelationshipSummary  ${JSON.stringify(overview.relationshipSummary)}`);
-  console.log(`  integrityOk                  ${integrityAfter.ok}`);
+  console.log(`  integrityOk                  ${restoredIntegrity.ok}（日期损坏/Work Store 缺失/重复 Chair 均检出后重建恢复）`);
   console.log(`  productionReadiness          not_ready`);
   console.log(`  临时目录已清理：true`);
 } catch (error) {

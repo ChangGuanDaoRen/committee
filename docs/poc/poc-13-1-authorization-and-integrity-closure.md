@@ -6,7 +6,7 @@
 - 分支：`feat/poc-13-1-authorization-and-integrity-closure`（已推送，本地=远程）
 - 代码完成 HEAD：`be782e96693737c4021afce2914d31fb9f7f6bb3`（CI 在此 HEAD 运行）
 - 最终 HEAD：`960f63b`（仅追加本报告读数，无代码变更）
-- 相对基线的 5 个逻辑提交：
+- 相对基线的 7 个提交（5 个代码/文档逻辑提交 + 2 个读数修订提交）：
   1. `bce71ee` feat(poc-13-1): separate agenda/resolution write actions
   2. `96c59cc` feat(poc-13-1): unify fail-closed organization integrity audit
   3. `82aba96` fix(poc-13-1): tighten org event payload and current review authority
@@ -80,3 +80,6 @@
 - 跨机器/跨用户 Worker Token 与 Job 验证未做；Runtime Supervisor Resume 未实现、不得伪造；Controlled Worker Adapter 保持 `resume:false`。
 - 制度性问题（主席人数/任期/表决权/法定人数/通过门槛/秘密投票/生效程序）保留待批准，POC-13.1 未写入生产规则。
 - 结论：POC-13.1 收尾修复后仍待用户验收，不进入正式治理或 POC-14 实施。
+
+## POC-13.2 后续修订说明
+POC-13.2 在独立分支 `feat/poc-13-2-integrity-fail-closed-closure` 修复了本节实现中发现的审计可靠性问题（日期损坏 Mandate、Work Store 缺失/读取异常、范围孤儿、恢复跳过审计、POC-13 组织覆盖回归），详见 `C:\committee\docs\poc\poc-13-2-integrity-fail-closed-closure.md` 与 ADR-164。

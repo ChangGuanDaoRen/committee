@@ -34,3 +34,8 @@
 ## 7. 数据迁移
 - Org Store schema 5→6、Work Store 6→7 自动迁移补列；历史行保持 `null` / 空数组，不伪造历史关联。
 - 投影重建后应与快照一致；Hash 不一致会在 `integrity` 中报 `*_CONTENT_HASH_MISMATCH`。
+
+## 5. POC-13.2 fail-closed 判据
+- 日期损坏或过期 Mandate 不得用于 Review 完成或恢复审计；审计与 `complete()` 结论一致。
+- `organizationModel.integrity` 在 Work Store 缺失时返回 `WORK_AUDIT_DEPENDENCY_UNAVAILABLE`（`ok=false`）；范围孤儿报 `*_UNRESOLVED_SCOPE`，不泄露范围外详情。
+- `createRestoreApplier` 未传 `auditIntegrity` 时结果标 `auditSkipped=true / auditStatus='unknown'`；生产恢复审计钩子通过 `c.__internal.createRestoreApplier` 接入全部 Store 并前置校验 `workStore`。
