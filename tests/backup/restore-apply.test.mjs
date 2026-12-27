@@ -489,6 +489,7 @@ test('RA26：完整审计聚合所有域', (t) => {
     knowledgeStore: c.__internal.knowledgeStore,
     contentStore: c.__internal.contentStore,
     authStore: c.__internal.authStore,
+    workStore: c.__internal.workStore,
   });
   assert.equal(r.ok, true);
   assert.ok('org' in r.domains);
