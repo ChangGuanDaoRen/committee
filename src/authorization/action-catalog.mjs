@@ -10,7 +10,7 @@
 
 import { authError, AUTH_ERROR } from './errors.mjs';
 
-export const ACTION_CATALOG_VERSION = 'poc-11-action-catalog-v3';
+export const ACTION_CATALOG_VERSION = 'poc-13-action-catalog-v4';
 
 /** 组织管理动作。 */
 const ORGANIZATION_ACTIONS = Object.freeze([
@@ -71,6 +71,14 @@ const GOVERNANCE_ACTIONS = Object.freeze([
   'governance.minutes.draft',
   'governance.minutes.approve',
   'governance.minutes.read',
+
+  // POC-13：议程与正式决议（读写分离；读动作不能执行写操作）
+  'governance.agenda.create',
+  'governance.agenda.edit',
+  'governance.agenda.freeze',
+  'governance.agenda.amend',
+  'governance.resolution.issue',
+  'governance.resolution.supersede',
 ]);
 
 /**

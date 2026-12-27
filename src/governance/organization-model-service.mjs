@@ -14,7 +14,20 @@ export function agendaContentHash(items) {
   })).sort((a, b) => a.sequence - b.sequence)));
 }
 
-export function createOrganizationModelService({ store, now = () => Date.now() }) {
+export function createOrganizationModelService({ store, assertActorContext = null }) {
+  function actorOf(actorContext) {
+    if (typeof assertActorContext === 'function') {
+      try { assertActorContext(actorContext); }
+      catch (error) {
+        throw govError(GOV_ERROR.INVALID_INPUT, `议程/决议写入需要可信 ActorContext：${error?.code ?? error?.message ?? error}`);
+      }
+    }
+    const principalId = actorContext?.principalId;
+    if (typeof principalId !== 'string' || principalId.trim() === '') {
+      throw govError(GOV_ERROR.INVALID_INPUT, '议程/决议写入需要非空 principalId');
+    }
+    return `principal:${principalId}`;
+  }
   function appendOne(eventType, payload, { actorRef, expectedRevision, idempotencyKey = null }) {
     const result = store.appendEvents([{
       eventType, payload, actorRef, expectedRevision,
@@ -47,6 +60,7 @@ export function createOrganizationModelService({ store, now = () => Date.now() }
   }
 
   function createAgenda({ actorContext, meetingId, agendaId = newId('agenda'), revision = 1, supersedesAgendaId = null }) {
+    const actorRef = actorOf(actorContext);
     const snapshot = store.readSnapshot();
     const meeting = requireMeeting(snapshot, meetingId);
     assertScheduledMeeting(meeting);
@@ -60,17 +74,18 @@ export function createOrganizationModelService({ store, now = () => Date.now() }
     const payload = {
       agendaId, meetingId, committeeId: meeting.committee_id,
       revision, status: 'draft', contentHash: sha(canonicalJson({ agendaId, meetingId, revision, items: [] })),
-      createdBy: `principal:${actorContext.principalId}`,
+      createdBy: actorRef,
       ...(supersedesAgendaId ? { supersedesAgendaId } : {}),
     };
     const event = appendOne('AgendaCreated', payload, {
-      actorRef: `principal:${actorContext.principalId}`, expectedRevision: snapshot.revision,
+      actorRef, expectedRevision: snapshot.revision,
       idempotencyKey: `agenda-created:${agendaId}`,
     });
     return { agendaId, event };
   }
 
   function addAgendaItem({ actorContext, agendaId, agendaItemId = newId('agitem'), title, description = null, itemType = 'discussion', proposalId = null, sequence = null }) {
+    const actorRef = actorOf(actorContext);
     const snapshot = store.readSnapshot();
     const agenda = requireAgenda(snapshot, agendaId);
     const meeting = requireMeeting(snapshot, agenda.meeting_id);
@@ -91,13 +106,14 @@ export function createOrganizationModelService({ store, now = () => Date.now() }
       agendaId, agendaItemId, sequence: seq, title, description, itemType,
       ...(proposalId ? { proposalId } : {}),
     }, {
-      actorRef: `principal:${actorContext.principalId}`, expectedRevision: snapshot.revision,
+      actorRef, expectedRevision: snapshot.revision,
       idempotencyKey: `agenda-item-added:${agendaItemId}`,
     });
     return { agendaItemId, event };
   }
 
   function reorderAgendaItems({ actorContext, agendaId, order }) {
+    const actorRef = actorOf(actorContext);
     const snapshot = store.readSnapshot();
     const agenda = requireAgenda(snapshot, agendaId);
     assertWritableMeeting(requireMeeting(snapshot, agenda.meeting_id));
@@ -110,12 +126,13 @@ export function createOrganizationModelService({ store, now = () => Date.now() }
       throw govError(GOV_ERROR.INVALID_INPUT, '议程排序包含不属于该议程的条目');
     }
     const event = appendOne('AgendaItemReordered', { agendaId, order: [...order] }, {
-      actorRef: `principal:${actorContext.principalId}`, expectedRevision: snapshot.revision,
+      actorRef, expectedRevision: snapshot.revision,
     });
     return { agendaId, event };
   }
 
   function freezeAgenda({ actorContext, agendaId }) {
+    const actorRef = actorOf(actorContext);
     const snapshot = store.readSnapshot();
     const agenda = requireAgenda(snapshot, agendaId);
     const meeting = requireMeeting(snapshot, agenda.meeting_id);
@@ -124,13 +141,14 @@ export function createOrganizationModelService({ store, now = () => Date.now() }
     const items = snapshot.agendaItems.filter((i) => i.agenda_id === agendaId).sort((a, b) => a.sequence - b.sequence);
     const contentHash = agendaContentHash(items);
     const event = appendOne('AgendaFrozen', { agendaId, meetingId: meeting.meeting_id, contentHash }, {
-      actorRef: `principal:${actorContext.principalId}`, expectedRevision: snapshot.revision,
+      actorRef, expectedRevision: snapshot.revision,
       idempotencyKey: `agenda-frozen:${agendaId}`,
     });
     return { agendaId, contentHash, event };
   }
 
   function amendAgenda({ actorContext, meetingId, supersedesAgendaId, agendaId = newId('agenda') }) {
+    const actorRef = actorOf(actorContext);
     const snapshot = store.readSnapshot();
     const meeting = requireMeeting(snapshot, meetingId);
     const prev = requireAgenda(snapshot, supersedesAgendaId);
@@ -138,6 +156,12 @@ export function createOrganizationModelService({ store, now = () => Date.now() }
     if (prev.status !== 'frozen') throw govError(GOV_ERROR.INVALID_INPUT, '只能对已冻结议程追加补充版本');
     if (meeting.status === 'closed' || meeting.status === 'cancelled') {
       throw govError(GOV_ERROR.MEETING_INVALID_STATE, '会议已结束，不能追加议程');
+    }
+    const latest = snapshot.agendas
+      .filter((a) => a.meeting_id === meetingId)
+      .sort((a, b) => b.revision - a.revision)[0] ?? null;
+    if (!latest || latest.agenda_id !== prev.agenda_id || latest.status !== 'frozen') {
+      throw govError(GOV_ERROR.INVALID_INPUT, '只能对会议最新冻结议程追加补充版本，禁止补旧版本造成分叉');
     }
     const revision = Math.max(...snapshot.agendas.filter((a) => a.meeting_id === meetingId).map((a) => a.revision)) + 1;
     const prevItems = snapshot.agendaItems.filter((i) => i.agenda_id === supersedesAgendaId).sort((a, b) => a.sequence - b.sequence);
@@ -149,7 +173,6 @@ export function createOrganizationModelService({ store, now = () => Date.now() }
       agenda_item_id: x.agendaItemId, sequence: x.sequence, title: x.title,
       description: x.description, item_type: x.itemType, proposal_id: x.proposalId,
     })));
-    const actorRef = `principal:${actorContext.principalId}`;
     const inputs = [
       {
         eventType: 'AgendaAmended',
@@ -196,6 +219,7 @@ export function createOrganizationModelService({ store, now = () => Date.now() }
     actorContext, decisionId, title, body, resolutionId = newId('res'), agendaItemId = null,
     supersedesResolutionId = null,
   }) {
+    const actorRef = actorOf(actorContext);
     const snapshot = store.readSnapshot();
     const decision = snapshot.decisions.find((d) => d.decision_id === decisionId);
     if (!decision) throw govError(GOV_ERROR.DECISION_NOT_FOUND, `Decision 不存在：${decisionId}`);
@@ -234,17 +258,18 @@ export function createOrganizationModelService({ store, now = () => Date.now() }
     const payload = {
       resolutionId, decisionId, committeeId: decision.committee_id, meetingId: decision.meeting_id,
       proposalId: decision.proposal_id, agendaItemId, title, body, contentHash, version,
-      createdBy: `principal:${actorContext.principalId}`,
+      createdBy: actorRef,
       ...(supersedesResolutionId ? { supersedesResolutionId } : {}),
     };
     const event = appendOne('ResolutionIssued', payload, {
-      actorRef: `principal:${actorContext.principalId}`, expectedRevision: snapshot.revision,
+      actorRef, expectedRevision: snapshot.revision,
       idempotencyKey: `resolution-issued:${resolutionId}`,
     });
     return { resolutionId, contentHash, version, event };
   }
 
   function supersedeResolution({ actorContext, resolutionId, reason }) {
+    const actorRef = actorOf(actorContext);
     const snapshot = store.readSnapshot();
     const prev = snapshot.resolutions.find((r) => r.resolution_id === resolutionId);
     if (!prev) throw govError(GOV_ERROR.INVALID_INPUT, `Resolution 不存在：${resolutionId}`);
@@ -252,7 +277,7 @@ export function createOrganizationModelService({ store, now = () => Date.now() }
     const event = appendOne('ResolutionSuperseded', {
       resolutionId, reason,
     }, {
-      actorRef: `principal:${actorContext.principalId}`, expectedRevision: snapshot.revision,
+      actorRef, expectedRevision: snapshot.revision,
       idempotencyKey: `resolution-superseded:${resolutionId}`,
     });
     return { resolutionId, event };
