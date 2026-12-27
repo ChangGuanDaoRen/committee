@@ -39,67 +39,16 @@ function finding({ domain, level, code, message, details = null }) {
 }
 
 /**
- * 审计 Org Store 引用完整性。
+ * 审计 Org Store 引用完整性（POC-13.2：委托共享模块，保持单一口径）。
  *
  * @param {object} snapshot store.readSnapshot() 的返回
+ * @param {object} [options]
+ * @param {string|null} [options.committeeId]
  */
-export function auditOrg(snapshot) {
-  const out = [];
-  const principals = new Map((snapshot.principals ?? []).map((p) => [p.principal_id, p]));
-  const memberships = new Map((snapshot.memberships ?? []).map((m) => [m.membership_id, m]));
-  const committees = new Map((snapshot.committees ?? []).map((c) => [c.committee_id, c]));
-
-  // Membership → Principal
-  for (const m of snapshot.memberships ?? []) {
-    if (!principals.has(m.principal_id)) {
-      out.push(finding({
-        domain: AUDIT_DOMAIN.ORG, level: AUDIT_LEVEL.ERROR, code: 'ORG_MEMBERSHIP_PRINCIPAL_MISSING',
-        message: `Membership ${m.membership_id} 指向不存在的 Principal ${m.principal_id}`,
-        details: { membershipId: m.membership_id, principalId: m.principal_id },
-      }));
-    }
-    // Membership → Committee
-    if (!committees.has(m.committee_id)) {
-      out.push(finding({
-        domain: AUDIT_DOMAIN.ORG, level: AUDIT_LEVEL.ERROR, code: 'ORG_MEMBERSHIP_COMMITTEE_MISSING',
-        message: `Membership ${m.membership_id} 指向不存在的 Committee ${m.committee_id}`,
-        details: { membershipId: m.membership_id, committeeId: m.committee_id },
-      }));
-    }
-  }
-
-  // RoleAssignment → Membership
-  for (const ra of snapshot.role_assignments ?? []) {
-    if (!memberships.has(ra.membership_id)) {
-      out.push(finding({
-        domain: AUDIT_DOMAIN.ORG, level: AUDIT_LEVEL.ERROR, code: 'ORG_ROLE_ASSIGNMENT_MEMBERSHIP_MISSING',
-        message: `RoleAssignment ${ra.assignment_id ?? '(no id)'} 指向不存在的 Membership ${ra.membership_id}`,
-        details: { membershipId: ra.membership_id },
-      }));
-    }
-  }
-
-  // Committee 父子关系
-  for (const c of snapshot.committees ?? []) {
-    if (c.parent_committee_id !== null && c.parent_committee_id !== undefined) {
-      if (!committees.has(c.parent_committee_id)) {
-        out.push(finding({
-          domain: AUDIT_DOMAIN.ORG, level: AUDIT_LEVEL.ERROR, code: 'ORG_COMMITTEE_PARENT_MISSING',
-          message: `Committee ${c.committee_id} 的父委员会 ${c.parent_committee_id} 不存在`,
-          details: { committeeId: c.committee_id, parentId: c.parent_committee_id },
-        }));
-      }
-      if (c.parent_committee_id === c.committee_id) {
-        out.push(finding({
-          domain: AUDIT_DOMAIN.ORG, level: AUDIT_LEVEL.ERROR, code: 'ORG_COMMITTEE_SELF_PARENT',
-          message: `Committee ${c.committee_id} 把自己当父委员会`,
-          details: { committeeId: c.committee_id },
-        }));
-      }
-    }
-  }
-
-  return out;
+export function auditOrg(snapshot, { committeeId = null } = {}) {
+  return auditOrganizationRelations({
+    snapshot, committeeId, includeOrganization: true, includeWork: false,
+  });
 }
 
 /**
@@ -300,7 +249,7 @@ export function auditGovernance(snapshot) {
     ...f,
     domain: AUDIT_DOMAIN.GOVERNANCE,
     level: AUDIT_LEVEL.ERROR,
-    code: f.code.startsWith('GOVERNANCE_') ? f.code : `GOVERNANCE_${f.code}`,
+    code: f.code.startsWith('ORG_') || f.code.startsWith('GOVERNANCE_') ? f.code : `GOVERNANCE_${f.code}`,
   }));
 }
 
@@ -324,13 +273,33 @@ export function auditGovernance(snapshot) {
  */
 export function auditWork({ workStore, runStore = null, knowledgeStore = null, artifactLookup = null }) {
   const out = [];
-  if (!workStore || typeof workStore.listWorks !== 'function') return out;
+  if (!workStore || typeof workStore.listWorks !== 'function') {
+    return [finding({
+      domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.ERROR,
+      code: 'WORK_AUDIT_DEPENDENCY_UNAVAILABLE',
+      message: 'Work Store 缺失，无法完成 Work 域审计',
+      details: { dependency: 'workStore' },
+    })];
+  }
+
+  let works;
+  try {
+    works = workStore.listWorks({});
+    if (!Array.isArray(works)) throw new Error('listWorks 返回非数组');
+  } catch {
+    return [finding({
+      domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.ERROR,
+      code: 'WORK_AUDIT_DEPENDENCY_UNAVAILABLE',
+      message: 'Work Store 读取失败，无法完成 Work 域审计',
+      details: { dependency: 'workStore.listWorks' },
+    })];
+  }
 
   let runLinks = 0;
   let artifactLinks = 0;
   let proposalLinks = 0;
 
-  for (const w of workStore.listWorks({})) {
+  for (const w of works) {
     const criteria = Array.isArray(w.acceptanceCriteria) ? w.acceptanceCriteria : [];
     const unmet = criteria.filter((c) => c.required && c.status !== 'satisfied');
     if (['review_required', 'completed'].includes(w.status) && unmet.length > 0) {
@@ -432,18 +401,60 @@ export function runIntegrityAudit({
   if (!store || typeof store.readSnapshot !== 'function') {
     throw new Error('完整性审计需要 Org Store（提供 readSnapshot）');
   }
-  const snapshot = store.readSnapshot();
+  let snapshot;
+  try { snapshot = store.readSnapshot(); } catch {
+    return {
+      auditedAt: new Date(now()).toISOString(),
+      domains: { org: 1, runtime: 0, knowledge: 0, auth: 0, governance: 0, work: 0 },
+      findings: [finding({
+        domain: AUDIT_DOMAIN.ORG, level: AUDIT_LEVEL.ERROR,
+        code: 'ORG_AUDIT_DEPENDENCY_UNAVAILABLE',
+        message: 'Org Store snapshot 读取失败，无法完成完整性检查',
+        details: { dependency: 'store.readSnapshot' },
+      })],
+      errorCount: 1, warnCount: 0, ok: false, repaired: false,
+      note: '本审计只报告，不修复事实、不删除历史。引用缺失必须人工处理。',
+    };
+  }
   const findings = [];
 
-  findings.push(...auditOrg(snapshot));
+  const orgFindings = auditOrg(snapshot);
+  findings.push(...orgFindings);
+  if (orgFindings.some((f) => f.code === 'ORG_AUDIT_DEPENDENCY_UNAVAILABLE')) {
+    return {
+      auditedAt: new Date(now()).toISOString(),
+      domains: { org: 1, runtime: 0, knowledge: 0, auth: 0, governance: 0, work: 0 },
+      findings: orgFindings,
+      errorCount: orgFindings.length, warnCount: 0, ok: false, repaired: false,
+      note: '本审计只报告，不修复事实、不删除历史。引用缺失必须人工处理。',
+    };
+  }
   if (runStore) findings.push(...auditRuntime({ runStore, snapshot, journal }));
   if (knowledgeStore) findings.push(...auditKnowledge({ knowledgeStore, contentStore }));
   if (authStore) findings.push(...auditAuth({ authStore, snapshot }));
   findings.push(...auditGovernance(snapshot));
-  if (workStore) {
-    findings.push(...auditOrganizationRelations({
-      snapshot, workStore, includeOrganization: false, includeWork: true,
+  if (!workStore || typeof workStore.listWorks !== 'function') {
+    findings.push(finding({
+      domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.ERROR,
+      code: 'WORK_AUDIT_DEPENDENCY_UNAVAILABLE',
+      message: 'Work Store 缺失或不可用，无法完成完整性检查',
+      details: { dependency: 'workStore' },
     }));
+  } else {
+    const workOrgFindings = auditOrganizationRelations({
+      snapshot, workStore, includeOrganization: false, includeWork: true,
+    });
+    if (workOrgFindings.some((f) => f.code === 'WORK_AUDIT_DEPENDENCY_UNAVAILABLE'
+      || f.code === 'ORG_AUDIT_DEPENDENCY_UNAVAILABLE')) {
+      return {
+        auditedAt: new Date(now()).toISOString(),
+        domains: { org: 0, runtime: 0, knowledge: 0, auth: 0, governance: 0, work: 1 },
+        findings: workOrgFindings,
+        errorCount: workOrgFindings.length, warnCount: 0, ok: false, repaired: false,
+        note: '本审计只报告，不修复事实、不删除历史。引用缺失必须人工处理。',
+      };
+    }
+    findings.push(...workOrgFindings);
     try {
       findings.push(...auditWork({ workStore, runStore, knowledgeStore, artifactLookup }));
     } catch {

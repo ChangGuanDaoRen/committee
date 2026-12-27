@@ -169,7 +169,7 @@ export async function restorePreflight({
  * @param {string} options.dataDir Committee 数据目录
  * @param {function} options.createBackup 创建备份 `async ({targetDir}) => backupResult`
  * @param {function} options.restoreStaging 恢复 staging `async ({backupRoot, stagingDir}) => result`
- * @param {function} [options.auditIntegrity] 完整性审计 `async (stagingDir) => auditResult`
+ * @param {function} [options.auditIntegrity] 完整性审计 `async (stagingDir) => auditResult`；未传时视为审计跳过（auditSkipped/unknown）
  * @param {function} [options.now]
  */
 export function createRestoreApplier({
@@ -317,15 +317,21 @@ export function createRestoreApplier({
           { journal },
         );
       }
-      if (audit && audit.ok === false) {
-        step('integrity_audit', 'failed', { errorCount: audit.errorCount, findings: audit.findings?.slice(0, 20) });
+      if (!audit || audit.ok !== true) {
+        step('integrity_audit', 'failed', {
+          auditSkipped: !audit, status: audit ? 'unknown' : 'unknown',
+          errorCount: audit?.errorCount, findings: audit?.findings?.slice(0, 20),
+        });
         throw restoreError(
           RESTORE_APPLY_ERROR.INTEGRITY_FAILED,
-          `跨 Store 完整性审计发现 ${audit.errorCount} 个错误，中止恢复（旧数据未动）`,
-          { journal, findings: audit.findings?.slice(0, 50) },
+          audit ? `跨 Store 完整性审计未通过（ok=${audit.ok ?? 'unknown'}），中止恢复（旧数据未动）`
+            : '跨 Store 完整性审计未返回结果（unknown），中止恢复（旧数据未动）',
+          { journal, auditSkipped: !audit, findings: audit?.findings?.slice(0, 50) },
         );
       }
       step('integrity_audit', 'ok');
+    } else {
+      step('integrity_audit', 'skipped', { auditSkipped: true, status: 'unknown' });
     }
 
     // ---- 6) Restore Intent 记录 ----
@@ -419,13 +425,15 @@ export function createRestoreApplier({
     if (auditIntegrity !== null) {
       try {
         const postAudit = await auditIntegrity(resolvedDataDir);
-        if (postAudit && postAudit.ok === false) {
-          step('post_verify', 'failed', { errorCount: postAudit.errorCount });
+        if (!postAudit || postAudit.ok !== true) {
+          step('post_verify', 'failed', {
+            auditSkipped: !postAudit, status: 'unknown', errorCount: postAudit?.errorCount,
+          });
           throw restoreError(
             RESTORE_APPLY_ERROR.VERIFY_FAILED,
-            `恢复后完整性校验失败（${postAudit.errorCount} 个错误）。`
+            `恢复后完整性校验未通过（ok=${postAudit?.ok ?? 'unknown'}）。`
             + `旧数据保留在 ${previousDir}，Pre-Restore Backup ${preBackup.backupId} 也可用`,
-            { journal, findings: postAudit.findings?.slice(0, 50) },
+            { journal, auditSkipped: !postAudit, findings: postAudit?.findings?.slice(0, 50) },
           );
         }
         step('post_verify', 'ok');
@@ -438,6 +446,8 @@ export function createRestoreApplier({
           { journal },
         );
       }
+    } else {
+      step('post_verify', 'skipped', { auditSkipped: true, status: 'unknown' });
     }
 
     // ---- 9) 写完成记录 ----
@@ -450,6 +460,7 @@ export function createRestoreApplier({
     };
     fs.writeFileSync(completedFile, JSON.stringify(completed, null, 2));
 
+    const skipped = journal.steps.filter((s) => s.status === 'skipped').length > 0;
     return {
       applied: true,
       backupId,
@@ -458,6 +469,8 @@ export function createRestoreApplier({
       previousDir,
       completedFile,
       steps: journal.steps,
+      auditSkipped: skipped,
+      auditStatus: skipped ? 'unknown' : 'ok',
       // 明确：旧数据未被删除
       oldDataPreserved: true,
     };

@@ -1,5 +1,6 @@
-// POC-13.1：委员会组织关系只读完整性检查（统一口径）。
+// POC-13.2：委员会组织关系只读完整性检查（唯一口径；fail-closed）。
 // 只报告事实，不修复、不删除；范围审计不泄露范围外对象详情。
+// 依赖不可用（Work Store 缺失/读取异常、Snapshot 集合损坏）与孤儿归属不可定时一律 fail-closed。
 import crypto from 'node:crypto';
 import { canonicalJson } from '../persistence/canonical-json.mjs';
 
@@ -15,13 +16,15 @@ export function hasActiveReviewMandate(snapshot, review, nowMs = Date.now()) {
   const mandates = (snapshot.mandates ?? []).filter((m) => m.grantee_principal_id === review.reviewerPrincipalId
     && m.committee_id === review.committeeId && m.status === 'active');
   return mandates.some((m) => {
-    let actions = [];
-    try { actions = JSON.parse(m.actions_json ?? '[]'); } catch { actions = []; }
-    const validFrom = Date.parse(m.valid_from ?? '');
-    const expiresAt = Date.parse(m.expires_at ?? '');
-    return actions.includes('knowledge.work.review')
-      && (!Number.isFinite(validFrom) || validFrom <= nowMs)
-      && (!Number.isFinite(expiresAt) || expiresAt > nowMs);
+    if (typeof m.valid_from !== 'string' || typeof m.expires_at !== 'string') return false;
+    const validFrom = Date.parse(m.valid_from);
+    const expiresAt = Date.parse(m.expires_at);
+    if (!Number.isFinite(validFrom) || !Number.isFinite(expiresAt)) return false;
+    if (validFrom > nowMs || expiresAt <= nowMs) return false;
+    let actions;
+    try { actions = JSON.parse(m.actions_json); } catch { return false; }
+    if (!Array.isArray(actions)) return false;
+    return actions.includes('knowledge.work.review');
   });
 }
 
@@ -37,7 +40,30 @@ export function auditOrganizationRelations({
   snapshot, workStore = null, committeeId = null, includeOrganization = true, includeWork = true,
   now = () => Date.now(),
 }) {
-  if (!snapshot || typeof snapshot !== 'object') throw new Error('组织完整性审计需要 snapshot');
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    return [finding('ORG_AUDIT_DEPENDENCY_UNAVAILABLE', '组织完整性审计需要有效的 snapshot', { dependency: 'snapshot' })];
+  }
+  const REQUIRED_COLLECTIONS = [
+    'principals', 'committees', 'memberships', 'roleDefinitions', 'roleAssignments',
+    'mandates', 'meetings', 'attendances', 'proposals', 'votes', 'ballots',
+    'decisions', 'minutes', 'agendas', 'agendaItems', 'resolutions',
+  ];
+  // 兼容旧版测试传入的最小 partial snapshot；任何存在但非数组的集合都视为损坏输入。
+  const invalid = REQUIRED_COLLECTIONS.filter((k) => k in snapshot && !Array.isArray(snapshot[k]));
+  if (invalid.length > 0) {
+    return [finding('ORG_AUDIT_DEPENDENCY_UNAVAILABLE',
+      `组织快照集合类型非法：${invalid.join(', ')}`,
+      { dependency: 'snapshot', invalidCollections: invalid })];
+  }
+  const col = (k) => (Array.isArray(snapshot[k]) ? snapshot[k] : []);
+  if (REQUIRED_COLLECTIONS.every((k) => !(k in snapshot))) {
+    return [finding('ORG_AUDIT_DEPENDENCY_UNAVAILABLE', '组织快照为空集合，无法证明审计覆盖度',
+      { dependency: 'snapshot' })];
+  }
+  if (includeWork && (!workStore || typeof workStore.listWorks !== 'function')) {
+    return [finding('WORK_AUDIT_DEPENDENCY_UNAVAILABLE', 'Work Store 缺失或不可用，无法审计组织引用',
+      { dependency: 'workStore' }, 'work')];
+  }
   const out = [];
   const scoped = committeeId !== null && committeeId !== undefined;
   const inScope = (cid) => !scoped || cid === committeeId;
@@ -49,41 +75,129 @@ export function auditOrganizationRelations({
     ownerId, ownerCommitteeId: ownerCid, ...extra,
   });
 
-  const committees = new Map((snapshot.committees ?? []).map((c) => [c.committee_id, c]));
-  const meetings = new Map((snapshot.meetings ?? []).map((m) => [m.meeting_id, m]));
-  const agendas = new Map((snapshot.agendas ?? []).map((a) => [a.agenda_id, a]));
-  const agendaItems = new Map((snapshot.agendaItems ?? []).map((i) => [i.agenda_item_id, i]));
-  const proposals = new Map((snapshot.proposals ?? []).map((p) => [p.proposal_id, p]));
-  const votes = new Map((snapshot.votes ?? []).map((v) => [v.vote_id, v]));
-  const decisions = new Map((snapshot.decisions ?? []).map((d) => [d.decision_id, d]));
-  const resolutions = new Map((snapshot.resolutions ?? []).map((r) => [r.resolution_id, r]));
-  const minutes = new Map((snapshot.minutes ?? []).map((m) => [m.minutes_id, m]));
-  const mandates = new Map((snapshot.mandates ?? []).map((m) => [m.mandate_id, m]));
-  const memberships = new Map((snapshot.memberships ?? []).map((m) => [m.membership_id, m]));
-  const principals = new Set((snapshot.principals ?? []).map((p) => p.principal_id));
+  const committees = new Map((col('committees') ?? []).map((c) => [c.committee_id, c]));
+  const meetings = new Map((col('meetings') ?? []).map((m) => [m.meeting_id, m]));
+  const agendas = new Map((col('agendas') ?? []).map((a) => [a.agenda_id, a]));
+  const agendaItems = new Map((col('agendaItems') ?? []).map((i) => [i.agenda_item_id, i]));
+  const proposals = new Map((col('proposals') ?? []).map((p) => [p.proposal_id, p]));
+  const votes = new Map((col('votes') ?? []).map((v) => [v.vote_id, v]));
+  const decisions = new Map((col('decisions') ?? []).map((d) => [d.decision_id, d]));
+  const resolutions = new Map((col('resolutions') ?? []).map((r) => [r.resolution_id, r]));
+  const minutes = new Map((col('minutes') ?? []).map((m) => [m.minutes_id, m]));
+  const mandates = new Map((col('mandates') ?? []).map((m) => [m.mandate_id, m]));
+  const memberships = new Map((col('memberships') ?? []).map((m) => [m.membership_id, m]));
+  const principals = new Set(col('principals').map((p) => p.principal_id));
+  const roleDefinitions = new Map(col('roleDefinitions').map((r) => [r.role_definition_id, r]));
+  const roleAssignments = col('roleAssignments').length > 0 ? col('roleAssignments') : col('role_assignments');
+  const ballots = col('ballots');
 
   if (includeOrganization) {
+    // Membership → Principal / Committee
+    for (const m of col('memberships')) {
+      if (!inScope(m.committee_id)) continue;
+      if (!principals.has(m.principal_id)) {
+        push('ORG_MEMBERSHIP_PRINCIPAL_MISSING', `Membership ${m.membership_id} 指向不存在的 Principal`,
+          safeDetails(m.membership_id, m.committee_id));
+      }
+      if (!committees.has(m.committee_id)) {
+        push('ORG_MEMBERSHIP_COMMITTEE_MISSING', `Membership ${m.membership_id} 指向不存在的 Committee`,
+          safeDetails(m.membership_id, m.committee_id));
+      }
+    }
+
+    // RoleDefinition.semantic_key 委员会内唯一（历史 null 不参与冲突）
+    const semanticKeys = new Map();
+    for (const rd of col('roleDefinitions')) {
+      if (!inScope(rd.committee_id)) continue;
+      if (!committees.has(rd.committee_id)) {
+        push('ORG_ROLE_DEFINITION_COMMITTEE_MISSING', `RoleDefinition ${rd.role_definition_id} 指向不存在的 Committee`,
+          safeDetails(rd.role_definition_id, rd.committee_id));
+      }
+      if (rd.semantic_key === null || rd.semantic_key === undefined) continue;
+      const key = `${rd.committee_id}\u0000${rd.semantic_key}`;
+      if (semanticKeys.has(key)) {
+        push('ORG_ROLE_SEMANTIC_KEY_DUPLICATE', `委员会内 Role semantic_key 重复：${rd.semantic_key}`,
+          safeDetails(rd.role_definition_id, rd.committee_id));
+      } else semanticKeys.set(key, rd);
+    }
+
+    // RoleAssignment → Membership / RoleDefinition 且同委员会
+    for (const ra of roleAssignments) {
+      const mem = memberships.get(ra.membership_id);
+      const rd = roleDefinitions.get(ra.role_definition_id);
+      const ownerCid = mem?.committee_id ?? rd?.committee_id ?? null;
+      if (scoped && ownerCid === null) {
+        push('ORG_ROLE_ASSIGNMENT_UNRESOLVED_SCOPE', 'RoleAssignment 归属无法确定（Membership/RoleDefinition 缺失）',
+          { ownerId: ra.role_assignment_id, ownerCommitteeId: null });
+        continue;
+      }
+      if (!inScope(ownerCid)) continue;
+      if (!mem) {
+        push('ORG_ROLE_ASSIGNMENT_MEMBERSHIP_MISSING', `RoleAssignment ${ra.role_assignment_id} 指向不存在的 Membership`,
+          safeDetails(ra.role_assignment_id, ownerCid));
+      }
+      if (!rd) {
+        push('ORG_ROLE_ASSIGNMENT_ROLE_DEFINITION_MISSING', `RoleAssignment ${ra.role_assignment_id} 指向不存在的 RoleDefinition`,
+          safeDetails(ra.role_assignment_id, ownerCid));
+      }
+      if (mem && rd && mem.committee_id !== rd.committee_id) {
+        push('ORG_ROLE_ASSIGNMENT_COMMITTEE_MISMATCH', 'RoleAssignment 的 Membership 与 RoleDefinition 不属于同一委员会',
+          safeDetails(ra.role_assignment_id, ownerCid));
+      }
+    }
+
+    // Ballot → Vote / Membership，且 Vote 与 Membership 归属一致
+    for (const b of ballots) {
+      const vote = votes.get(b.vote_id);
+      const mem = memberships.get(b.membership_id);
+      const ownerCid = vote?.committee_id ?? mem?.committee_id ?? null;
+      if (scoped && ownerCid === null) {
+        push('ORG_BALLOT_UNRESOLVED_SCOPE', 'Ballot 归属无法确定（Vote/Membership 缺失）',
+          { ownerId: `${b.vote_id}:${b.membership_id}`, ownerCommitteeId: null });
+        continue;
+      }
+      if (!inScope(ownerCid)) continue;
+      if (!vote) {
+        push('ORG_BALLOT_VOTE_MISSING', `Ballot 指向不存在的 Vote`,
+          safeDetails(`${b.vote_id}:${b.membership_id}`, ownerCid));
+      }
+      if (!mem) {
+        push('ORG_BALLOT_MEMBERSHIP_MISSING', `Ballot 指向不存在的 Membership`,
+          safeDetails(`${b.vote_id}:${b.membership_id}`, ownerCid));
+      }
+      if (vote && mem && vote.committee_id !== mem.committee_id) {
+        push('ORG_BALLOT_COMMITTEE_MISMATCH', 'Ballot 的 Vote 与 Membership 不属于同一委员会',
+          safeDetails(`${b.vote_id}:${b.membership_id}`, ownerCid));
+      }
+    }
+
     // 委员会父子无环
-    for (const c of snapshot.committees ?? []) {
+    for (const c of col('committees')) {
       if (!inScope(c.committee_id)) continue;
+      if (c.parent_committee_id === c.committee_id || c.parent_id === c.committee_id) {
+        push('ORG_COMMITTEE_SELF_PARENT', `Committee ${c.committee_id} 把自己当父委员会`, safeDetails(c.committee_id, c.committee_id));
+      } else if ((c.parent_committee_id || c.parent_id) && !committees.has(c.parent_committee_id ?? c.parent_id)) {
+        push('ORG_COMMITTEE_PARENT_MISSING', `Committee ${c.committee_id} 的父委员会不存在`, safeDetails(c.committee_id, c.committee_id));
+      }
       const seen = new Set([c.committee_id]);
       let cur = c;
-      while (cur.parent_id) {
-        if (seen.has(cur.parent_id)) { push('COMMITTEE_PARENT_CYCLE', '委员会父子关系形成环', safeDetails(c.committee_id, c.committee_id)); break; }
-        seen.add(cur.parent_id);
-        cur = committees.get(cur.parent_id);
+      while (cur.parent_committee_id ?? cur.parent_id) {
+        const pid = cur.parent_committee_id ?? cur.parent_id;
+        if (seen.has(pid)) { push('COMMITTEE_PARENT_CYCLE', '委员会父子关系形成环', safeDetails(c.committee_id, c.committee_id)); break; }
+        seen.add(pid);
+        cur = committees.get(pid);
         if (!cur) break;
       }
     }
 
     // Proposal / Vote / Decision 基础引用
-    for (const p of snapshot.proposals ?? []) {
+    for (const p of col('proposals') ?? []) {
       if (!inScope(p.committee_id)) continue;
       const mt = meetings.get(p.meeting_id);
       if (!mt) push('PROPOSAL_MEETING_MISSING', `提案 ${p.proposal_id} 指向不存在的会议`, safeDetails(p.proposal_id, p.committee_id));
       else if (mt.committee_id !== p.committee_id) push('PROPOSAL_MEETING_OUT_OF_SCOPE_REFERENCE', '提案与会议不属于同一委员会', safeDetails(p.proposal_id, p.committee_id));
     }
-    for (const v of snapshot.votes ?? []) {
+    for (const v of col('votes') ?? []) {
       if (!inScope(v.committee_id)) continue;
       const p = proposals.get(v.proposal_id);
       const mt = meetings.get(v.meeting_id);
@@ -93,7 +207,7 @@ export function auditOrganizationRelations({
         push('VOTE_REFERENCE_MISMATCH', '表决、提案、会议归属不一致', safeDetails(v.vote_id, v.committee_id));
       }
     }
-    for (const d of snapshot.decisions ?? []) {
+    for (const d of col('decisions') ?? []) {
       if (!inScope(d.committee_id)) continue;
       const mt = meetings.get(d.meeting_id);
       const p = proposals.get(d.proposal_id);
@@ -109,13 +223,13 @@ export function auditOrganizationRelations({
     }
 
     // Agenda / AgendaItem
-    for (const a of snapshot.agendas ?? []) {
+    for (const a of col('agendas') ?? []) {
       const mt = meetings.get(a.meeting_id);
       const ownerCid = mt?.committee_id ?? a.committee_id;
       if (!inScope(ownerCid)) continue;
       if (!mt) push('AGENDA_MEETING_MISSING', `议程 ${a.agenda_id} 指向不存在的会议`, safeDetails(a.agenda_id, ownerCid));
       else if (mt.committee_id !== a.committee_id) push('AGENDA_COMMITTEE_MISMATCH', '议程与会议不属于同一委员会', safeDetails(a.agenda_id, ownerCid));
-      const items = (snapshot.agendaItems ?? []).filter((i) => i.agenda_id === a.agenda_id).sort((x, y) => x.sequence - y.sequence);
+      const items = (col('agendaItems') ?? []).filter((i) => i.agenda_id === a.agenda_id).sort((x, y) => x.sequence - y.sequence);
       if (a.status === 'frozen' && a.content_hash) {
         const actual = sha(canonicalJson(items.map((x) => ({
           agendaItemId: x.agenda_item_id, sequence: x.sequence, title: x.title,
@@ -127,13 +241,20 @@ export function auditOrganizationRelations({
         push('MEETING_AGENDA_HASH_MISMATCH', '会议开启时绑定的议程 Hash 与议程当前 Hash 不一致', safeDetails(a.agenda_id, ownerCid));
       }
     }
-    for (const i of snapshot.agendaItems ?? []) {
+    for (const i of col('agendaItems')) {
       const a = agendas.get(i.agenda_id);
       if (!a) {
         if (!scoped) push('AGENDA_ITEM_AGENDA_MISSING', `议程项 ${i.agenda_item_id} 指向不存在的议程`, null);
+        else push('AGENDA_ITEM_UNRESOLVED_SCOPE', '议程项所属议程缺失，归属无法确定',
+          { ownerId: i.agenda_item_id, ownerCommitteeId: null });
         continue;
       }
       const ownerCid = meetings.get(a.meeting_id)?.committee_id ?? a.committee_id;
+      if (scoped && ownerCid === undefined) {
+        push('AGENDA_ITEM_UNRESOLVED_SCOPE', '议程项归属委员会无法确定',
+          { ownerId: i.agenda_item_id, ownerCommitteeId: null });
+        continue;
+      }
       if (!inScope(ownerCid)) continue;
       if (i.proposal_id) {
         const p = proposals.get(i.proposal_id);
@@ -146,7 +267,7 @@ export function auditOrganizationRelations({
 
     // Resolution
     const issuedByDecision = new Map();
-    for (const r of snapshot.resolutions ?? []) {
+    for (const r of col('resolutions') ?? []) {
       const ownerCid = decisions.get(r.decision_id)?.committee_id
         ?? meetings.get(r.meeting_id)?.committee_id ?? r.committee_id;
       if (!inScope(ownerCid)) continue;
@@ -183,7 +304,7 @@ export function auditOrganizationRelations({
     }
 
     // Minutes 组织关联
-    for (const m of snapshot.minutes ?? []) {
+    for (const m of col('minutes') ?? []) {
       const mt = meetings.get(m.meeting_id);
       if (!mt) { if (!scoped) push('MINUTES_MEETING_MISSING', `纪要 ${m.minutes_id} 指向不存在的会议`, null); continue; }
       if (!inScope(mt.committee_id)) continue;
@@ -217,7 +338,7 @@ export function auditOrganizationRelations({
     }
 
     // Mandate 来源引用
-    for (const m of snapshot.mandates ?? []) {
+    for (const m of col('mandates') ?? []) {
       if (!inScope(m.committee_id)) continue;
       if (m.basis_decision_id && !decisions.has(m.basis_decision_id)) {
         push('MANDATE_DECISION_MISSING', `Mandate ${m.mandate_id} 的依据 Decision 不存在`, safeDetails(m.mandate_id, m.committee_id));
@@ -232,7 +353,7 @@ export function auditOrganizationRelations({
     }
   }
 
-  if (includeWork && workStore) {
+  if (includeWork) {
     let works = [];
     try {
       works = workStore.listWorks(scoped ? { committeeId } : {});

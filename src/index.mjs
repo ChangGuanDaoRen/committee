@@ -73,6 +73,7 @@ import { openDefaultKeyProvider, createInMemoryKeyProvider } from './security/cr
 import { openEncryptedContentStore } from './security/crypto/encrypted-content-store.mjs';
 import { buildSqliteEncryptionReport } from './security/posture/sqlite-encryption-assessment.mjs';
 import { runIntegrityAudit } from './backup/integrity-auditor.mjs';
+import { createRestoreApplier } from './backup/restore-applier.mjs';
 import { createProcessDataDirLock, INSTANCE_LOCK_STATE } from './runtime/lock/process-data-dir-lock.mjs';
 import { createSourceRegistry, SOURCE_REGISTRY_VERSION } from './knowledge/sources/source-registry.mjs';
 import { createKnowledgeSourceService } from './knowledge/sources/knowledge-source-service.mjs';
@@ -124,11 +125,32 @@ function createOrganizationIntegrity({ store, getWorkStore = () => null }) {
       if (typeof committeeId !== 'string' || committeeId === '') {
         throw new Error('organizationModel.integrity 需要 committeeId');
       }
-      const findings = auditOrganizationRelations({
-        snapshot: store.readSnapshot(), committeeId, workStore: getWorkStore(),
-      });
+      const workStore = getWorkStore();
+      if (!workStore || typeof workStore.listWorks !== 'function') {
+        const findings = [{
+          domain: 'work', level: 'error', code: 'WORK_AUDIT_DEPENDENCY_UNAVAILABLE',
+          message: 'Work Store 缺失或不可用，无法审计组织引用', details: { dependency: 'workStore' },
+        }];
+        return {
+          scope: 'scoped', committeeId, status: 'error', ok: false,
+          problems: findings.map((f) => ({ type: f.code })), findings,
+        };
+      }
+      let snapshot;
+      try { snapshot = store.readSnapshot(); } catch {
+        const findings = [{
+          domain: 'governance', level: 'error', code: 'ORG_AUDIT_DEPENDENCY_UNAVAILABLE',
+          message: 'Org Store snapshot 读取失败', details: { dependency: 'store.readSnapshot' },
+        }];
+        return {
+          scope: 'scoped', committeeId, status: 'error', ok: false,
+          problems: findings.map((f) => ({ type: f.code })), findings,
+        };
+      }
+      const findings = auditOrganizationRelations({ snapshot, committeeId, workStore });
       return {
-        scope: 'scoped', committeeId, status: 'ok', ok: findings.length === 0,
+        scope: 'scoped', committeeId,
+        status: findings.length === 0 ? 'ok' : 'error', ok: findings.length === 0,
         problems: findings.map((f) => ({ type: f.code, ...(f.details && f.details.workId ? { workId: f.details.workId } : {}) })),
         findings,
       };
@@ -2809,6 +2831,20 @@ export function openCommittee({
           .some((l) => (runStore.listArtifacts(l.refId) ?? []).some((a) => a.artifactId === artifactId)),
         ...opts,
       }),
+      createRestoreApplier: ({ dataDir, createBackup, restoreStaging, now: restoreNow = () => Date.now() } = {}) => {
+        if (!workStore || typeof workStore.listWorks !== 'function') {
+          throw new Error('WORK_AUDIT_DEPENDENCY_UNAVAILABLE: 恢复审计要求 workStore 存在');
+        }
+        return createRestoreApplier({
+          dataDir, createBackup, restoreStaging, now: restoreNow,
+          auditIntegrity: async (stagingDir) => runIntegrityAudit({
+            store, runStore, journal, knowledgeStore, contentStore, authStore, workStore,
+            artifactLookup: ({ workId, artifactId }) => workStore.listLinks(workId, 'run')
+              .some((l) => (runStore.listArtifacts(l.refId) ?? []).some((a) => a.artifactId === artifactId)),
+            stagingDir,
+          }),
+        });
+      },
       knowledgeStore,
       workStore,
       workService,

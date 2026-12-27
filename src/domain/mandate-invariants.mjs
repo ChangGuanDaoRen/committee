@@ -87,10 +87,15 @@ export function assertMandateChainValid(snapshot, mandate, { now = Date.now() } 
     if (cursor.status !== 'active') {
       throw authError(AUTH_ERROR.MANDATE_REVOKED, `授权已撤销：${id}`, { mandateId: id });
     }
-    if (Date.parse(cursor.expires_at) <= now) {
+    const expiresAt = Date.parse(cursor.expires_at);
+    const validFrom = Date.parse(cursor.valid_from);
+    if (!Number.isFinite(validFrom) || !Number.isFinite(expiresAt)) {
+      throw authError(AUTH_ERROR.MANDATE_INVALID_DURATION, `授权有效期损坏：${id}`, { mandateId: id });
+    }
+    if (expiresAt <= now) {
       throw authError(AUTH_ERROR.MANDATE_EXPIRED, `授权已过期：${id}`, { mandateId: id });
     }
-    if (Date.parse(cursor.valid_from) > now) {
+    if (validFrom > now) {
       throw authError(AUTH_ERROR.MANDATE_NOT_YET_VALID, `授权尚未生效：${id}`, { mandateId: id });
     }
 
