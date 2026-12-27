@@ -43,6 +43,7 @@ import { createAgentContextResolver } from './runtime/context/agent-context-reso
 import { openAgentSessionStore, createAgentSession, createCheckpointManager, createEngineRegistry, NATIVE_ENGINE_ID, NATIVE_ENGINE_VERSION } from './agent-engine/index.mjs';
 import { createGovernanceService } from './governance/governance-service.mjs';
 import { createOrganizationModelService } from './governance/organization-model-service.mjs';
+import { auditOrganizationRelations } from './governance/organization-integrity.mjs';
 import { createGovernancePolicyGate } from './authorization/governance-policy-gate.mjs';
 import { openKnowledgeStore } from './knowledge/knowledge-store.mjs';
 import { openContentStore } from './knowledge/content-store.mjs';
@@ -116,266 +117,23 @@ export const MODES = Object.freeze({
  * @param {object} [options.approvalProvider]
  * @param {function} [options.now]
  */
-/** POC-13：组织关系完整性只读审计（不修复、不删除、不泄露范围外详情）。 */
+/** POC-13.1：组织关系只读完整性审计（统一模块；公开 API 只允许范围审计）。 */
 function createOrganizationIntegrity({ store, getWorkStore = () => null }) {
-  const sha = (text) => crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
-  function check({ committeeId = null } = {}) {
-    const problems = [];
-    const snap = store.readSnapshot();
-    const scoped = committeeId !== null;
-    const inScope = (cid) => !scoped || cid === committeeId;
-    const push = (type, cid = null, extra = {}) => {
-      if (scoped && cid !== committeeId) return;
-      problems.push({ type, ...(cid ? { committeeId: cid } : {}), ...extra });
-    };
-    const pushGlobalOnly = (type, extra = {}) => {
-      if (scoped) return;
-      problems.push({ type, ...extra });
-    };
-    const byId = (arr, key) => new Map(arr.map((x) => [x[key], x]));
-    const committees = byId(snap.committees, 'committee_id');
-    const principalIds = new Set(snap.principals.map((p) => p.principal_id));
-    const membershipById = byId(snap.memberships, 'membership_id');
-    const roleDefById = byId(snap.roleDefinitions, 'role_definition_id');
-    const meetings = byId(snap.meetings, 'meeting_id');
-    const proposals = byId(snap.proposals, 'proposal_id');
-    const votes = byId(snap.votes, 'vote_id');
-    const decisions = byId(snap.decisions, 'decision_id');
-    const agendas = byId(snap.agendas, 'agenda_id');
-    const agendaItems = byId(snap.agendaItems, 'agenda_item_id');
-    const resolutions = byId(snap.resolutions, 'resolution_id');
-    const mandates = byId(snap.mandates, 'mandate_id');
-
-    // 1. 委员会父子无环
-    for (const c of snap.committees) {
-      if (!inScope(c.committee_id)) continue;
-      const seen = new Set([c.committee_id]);
-      let cur = c;
-      while (cur.parent_id) {
-        if (seen.has(cur.parent_id)) { push('COMMITTEE_PARENT_CYCLE', c.committee_id); break; }
-        seen.add(cur.parent_id);
-        cur = committees.get(cur.parent_id);
-        if (!cur) break;
+  return {
+    check({ committeeId = null } = {}) {
+      if (typeof committeeId !== 'string' || committeeId === '') {
+        throw new Error('organizationModel.integrity 需要 committeeId');
       }
-    }
-    // 2. Membership
-    for (const m of snap.memberships) {
-      if (!principalIds.has(m.principal_id)) push('MEMBERSHIP_PRINCIPAL_MISSING', m.committee_id);
-      if (!committees.has(m.committee_id) && inScope(m.committee_id)) push('MEMBERSHIP_COMMITTEE_MISSING', m.committee_id);
-    }
-    // 3. RoleAssignment
-    for (const a of snap.roleAssignments) {
-      const m = membershipById.get(a.membership_id);
-      const rd = roleDefById.get(a.role_definition_id);
-      const cid = rd?.committee_id ?? m?.committee_id ?? null;
-      if (!m || !rd || (m && rd && m.committee_id !== rd.committee_id)) {
-        if (cid === null) pushGlobalOnly('ROLE_ASSIGNMENT_REFERENCE_MISMATCH');
-        else push('ROLE_ASSIGNMENT_REFERENCE_MISMATCH', cid);
-      }
-    }
-    // 3.1 显式 semantic key 唯一（历史未映射为 null 不视为错误）
-    const semanticSeen = new Set();
-    for (const r of snap.roleDefinitions) {
-      if (!r.semantic_key) continue;
-      const key = `${r.committee_id}|${r.semantic_key}`;
-      if (semanticSeen.has(key)) push('ROLE_SEMANTIC_KEY_DUPLICATE', r.committee_id);
-      else semanticSeen.add(key);
-    }
-    // 4. Agenda / AgendaItem
-    for (const a of snap.agendas) {
-      const meeting = meetings.get(a.meeting_id);
-      if (!meeting) push('AGENDA_MEETING_MISSING', a.committee_id);
-      if (meeting && meeting.committee_id !== a.committee_id) push('AGENDA_COMMITTEE_MISMATCH', a.committee_id);
-      const items = snap.agendaItems.filter((i) => i.agenda_id === a.agenda_id).sort((x, y) => x.sequence - y.sequence);
-      if (a.status === 'frozen' && a.content_hash && a.content_hash !== sha(canonicalJson(items.map((x) => ({
-        agendaItemId: x.agenda_item_id, sequence: x.sequence, title: x.title,
-        description: x.description ?? null, itemType: x.item_type, proposalId: x.proposal_id ?? null,
-      }))))) {
-        push('AGENDA_CONTENT_HASH_MISMATCH', a.committee_id);
-      }
-      if (meeting && meeting.agenda_id && meeting.agenda_id === a.agenda_id
-        && meeting.agenda_content_hash && meeting.agenda_content_hash !== a.content_hash) {
-        push('MEETING_AGENDA_HASH_MISMATCH', a.committee_id);
-      }
-    }
-    for (const i of snap.agendaItems) {
-      const a = agendas.get(i.agenda_id);
-      if (!a) { pushGlobalOnly('AGENDA_ITEM_AGENDA_MISSING'); continue; }
-      const p = i.proposal_id ? proposals.get(i.proposal_id) : null;
-      if (i.proposal_id && (!p || p.meeting_id !== a.meeting_id || p.committee_id !== a.committee_id)) {
-        push('AGENDA_ITEM_PROPOSAL_MISMATCH', a.committee_id);
-      }
-    }
-    // 5. Vote / Decision
-    for (const v of snap.votes) {
-      const p = proposals.get(v.proposal_id);
-      const mt = meetings.get(v.meeting_id);
-      if (!p || !mt) push('VOTE_REFERENCE_MISSING', v.committee_id);
-      else if (p.meeting_id !== v.meeting_id || p.committee_id !== v.committee_id || mt.committee_id !== v.committee_id) {
-        push('VOTE_REFERENCE_MISMATCH', v.committee_id);
-      }
-    }
-    for (const b of snap.ballots) {
-      const v = votes.get(b.vote_id);
-      if (!v) pushGlobalOnly('BALLOT_VOTE_MISSING');
-      else if (!membershipById.has(b.membership_id)) push('BALLOT_MEMBERSHIP_MISSING', v.committee_id);
-    }
-    for (const d of snap.decisions) {
-      const mt = meetings.get(d.meeting_id);
-      const p = proposals.get(d.proposal_id);
-      const v = votes.get(d.vote_id);
-      if (!mt || !p || !v) push('DECISION_REFERENCE_MISSING', d.committee_id);
-      else if (p.meeting_id !== d.meeting_id || p.committee_id !== d.committee_id
-        || v.proposal_id !== d.proposal_id || v.meeting_id !== d.meeting_id || v.committee_id !== d.committee_id
-        || mt.committee_id !== d.committee_id) {
-        push('DECISION_REFERENCE_MISMATCH', d.committee_id);
-      }
-      const rs = snap.resolutions.filter((r) => r.decision_id === d.decision_id);
-      if (rs.some((r) => r.meeting_id !== d.meeting_id || r.proposal_id !== d.proposal_id || r.committee_id !== d.committee_id)) {
-        push('RESOLUTION_DECISION_MISMATCH', d.committee_id);
-      }
-      if (rs.filter((r) => r.status === 'issued').length > 1) push('RESOLUTION_MULTIPLE_ISSUED', d.committee_id);
-    }
-    // 6. Resolution
-    for (const r of snap.resolutions) {
-      const d = decisions.get(r.decision_id);
-      if (!d || !meetings.has(r.meeting_id) || !proposals.has(r.proposal_id) || !committees.has(r.committee_id)) {
-        push('RESOLUTION_REFERENCE_MISSING', r.committee_id);
-      }
-      if (d && d.outcome !== 'adopted') push('RESOLUTION_DECISION_NOT_ADOPTED', r.committee_id);
-      if (r.agenda_item_id) {
-        const item = agendaItems.get(r.agenda_item_id);
-        const ag = item ? agendas.get(item.agenda_id) : null;
-        if (!item || !ag || ag.meeting_id !== r.meeting_id || ag.committee_id !== r.committee_id
-          || (item.proposal_id && item.proposal_id !== r.proposal_id)) {
-          push('RESOLUTION_AGENDA_ITEM_MISMATCH', r.committee_id);
-        }
-      }
-      if (sha(canonicalJson({ decisionId: r.decision_id, committeeId: r.committee_id, meetingId: r.meeting_id,
-        proposalId: r.proposal_id, title: r.title, body: r.body, version: r.version })) !== r.content_hash) {
-        push('RESOLUTION_CONTENT_HASH_MISMATCH', r.committee_id);
-      }
-    }
-    // 7. Mandate 来源引用
-    for (const m of snap.mandates) {
-      if (m.basis_decision_id && !decisions.has(m.basis_decision_id)) push('MANDATE_DECISION_MISSING', m.committee_id);
-      if (m.basis_resolution_id) {
-        const r = resolutions.get(m.basis_resolution_id);
-        if (!r || r.decision_id !== m.basis_decision_id || r.committee_id !== m.committee_id) {
-          push('MANDATE_RESOLUTION_MISMATCH', m.committee_id);
-        }
-      }
-    }
-    // 8. Minutes 关联
-    for (const mi of snap.minutes) {
-      const mt = meetings.get(mi.meeting_id);
-      if (!mt) { pushGlobalOnly('MINUTES_MEETING_MISSING'); continue; }
-      const cid = mt.committee_id;
-      if (sha(mi.content) !== mi.content_hash) push('MINUTES_CONTENT_HASH_MISMATCH', cid);
-      if (mi.agenda_id) {
-        const ag = agendas.get(mi.agenda_id);
-        if (!ag || ag.meeting_id !== mi.meeting_id || ag.committee_id !== cid) push('MINUTES_AGENDA_MISMATCH', cid);
-      }
-      for (const did of JSON.parse(mi.decision_ids_json ?? '[]')) {
-        const d = decisions.get(did);
-        if (!d || d.meeting_id !== mi.meeting_id || d.committee_id !== cid) push('MINUTES_DECISION_MISMATCH', cid);
-      }
-      for (const iid of JSON.parse(mi.agenda_item_ids_json ?? '[]')) {
-        const item = agendaItems.get(iid);
-        const ag = item ? agendas.get(item.agenda_id) : null;
-        if (!item || !ag || ag.meeting_id !== mi.meeting_id || ag.committee_id !== cid
-          || (mi.agenda_id && item.agenda_id !== mi.agenda_id)) {
-          push('MINUTES_AGENDA_ITEM_MISMATCH', cid);
-        }
-      }
-      for (const pid of JSON.parse(mi.proposal_ids_json ?? '[]')) {
-        const p = proposals.get(pid);
-        if (!p || p.meeting_id !== mi.meeting_id || p.committee_id !== cid) push('MINUTES_PROPOSAL_MISMATCH', cid);
-      }
-      for (const rid of JSON.parse(mi.resolution_ids_json ?? '[]')) {
-        const r = resolutions.get(rid);
-        if (!r || r.meeting_id !== mi.meeting_id || r.committee_id !== cid) push('MINUTES_RESOLUTION_MISMATCH', cid);
-      }
-    }
-    // 9. WorkPackage / Independent Review 跨 Store
-    let workStore = null;
-    try { workStore = getWorkStore(); } catch { workStore = null; }
-    if (workStore) {
-      let works = [];
-      try { works = workStore.listWorks(scoped ? { committeeId } : {}); } catch { works = []; }
-      for (const w of works) {
-        const cid = w.committeeId;
-        if (!committees.has(cid)) push('WORKPACKAGE_COMMITTEE_MISSING', cid);
-        if (w.resolutionId) {
-          const r = resolutions.get(w.resolutionId);
-          if (!r) push('WORKPACKAGE_RESOLUTION_MISSING', cid);
-          else if (r.committee_id !== cid) push('WORKPACKAGE_RESOLUTION_MISMATCH', cid);
-        }
-        if (w.agendaItemId) {
-          const item = agendaItems.get(w.agendaItemId);
-          const ag = item ? agendas.get(item.agenda_id) : null;
-          if (!item || !ag) push('WORKPACKAGE_AGENDA_ITEM_MISSING', cid);
-          else if (ag.committee_id !== cid) push('WORKPACKAGE_AGENDA_ITEM_MISMATCH', cid);
-        }
-        if (w.mandateId) {
-          const m = mandates.get(w.mandateId);
-          if (!m) push('WORKPACKAGE_MANDATE_MISSING', cid);
-          else if (m.committee_id !== cid) push('WORKPACKAGE_MANDATE_MISMATCH', cid);
-        }
-        let reviews = [];
-        try { reviews = workStore.listReviews(w.workId); } catch { reviews = []; }
-        let latestSnapshot = null;
-        try {
-          const latest = workStore.latestEvidenceSnapshot(w.workId);
-          latestSnapshot = latest ? workStore.getEvidenceSnapshot(latest.snapshotId) : null;
-        } catch { latestSnapshot = null; }
-        if (latestSnapshot && latestSnapshot.snapshotHashValid === false) {
-          push('WORKPACKAGE_EVIDENCE_HASH_INVALID', cid);
-        }
-        for (const rev of reviews) {
-          if (rev.workId !== w.workId || rev.committeeId !== cid) push('WORKPACKAGE_REVIEW_BINDING_MISMATCH', cid);
-          if (rev.reviewerPrincipalId && `principal:${rev.reviewerPrincipalId}` === w.createdBy) {
-            push('WORKPACKAGE_REVIEW_SELF_APPROVAL', cid);
-          }
-          if (rev.reviewerPrincipalId && !principalIds.has(rev.reviewerPrincipalId)) {
-            push('WORKPACKAGE_REVIEWER_MISSING', cid);
-          }
-          if (rev.membershipId && !membershipById.has(rev.membershipId)) {
-            push('WORKPACKAGE_REVIEW_MEMBERSHIP_MISSING', cid);
-          }
-          if (latestSnapshot && rev.evidenceSnapshotHash && rev.evidenceSnapshotHash !== latestSnapshot.evidenceHash) {
-            push('WORKPACKAGE_REVIEW_EVIDENCE_MISMATCH', cid);
-          }
-        }
-        if (w.status === 'completed' && !reviews.some((r) => r.decision === 'approved')) {
-          push('WORKPACKAGE_COMPLETED_WITHOUT_REVIEW', cid);
-        }
-      }
-    }
-
-    const memberIds = new Set(snap.memberships.filter((m) => inScope(m.committee_id)).map((m) => m.membership_id));
-    const visibleMeetingIds = new Set(snap.meetings.filter((m) => inScope(m.committee_id)).map((m) => m.meeting_id));
-    return {
-      scope: scoped ? 'scoped' : 'global', committeeId,
-      status: 'ok', ok: problems.length === 0, problems,
-      counts: {
-        committees: snap.committees.filter((c) => inScope(c.committee_id)).length,
-        memberships: snap.memberships.filter((m) => inScope(m.committee_id)).length,
-        roleAssignments: snap.roleAssignments.filter((a) => memberIds.has(a.membership_id)).length,
-        meetings: visibleMeetingIds.size,
-        agendas: snap.agendas.filter((a) => inScope(a.committee_id)).length,
-        agendaItems: snap.agendaItems.filter((i) => {
-          const a = agendas.get(i.agenda_id);
-          return a && inScope(a.committee_id);
-        }).length,
-        decisions: snap.decisions.filter((d) => inScope(d.committee_id)).length,
-        resolutions: snap.resolutions.filter((r) => inScope(r.committee_id)).length,
-        minutes: snap.minutes.filter((mi) => visibleMeetingIds.has(mi.meeting_id)).length,
-        mandates: snap.mandates.filter((m) => inScope(m.committee_id)).length,
-      },
-    };
-  }
-  return { check };
+      const findings = auditOrganizationRelations({
+        snapshot: store.readSnapshot(), committeeId, workStore: getWorkStore(),
+      });
+      return {
+        scope: 'scoped', committeeId, status: 'ok', ok: findings.length === 0,
+        problems: findings.map((f) => ({ type: f.code, ...(f.details && f.details.workId ? { workId: f.details.workId } : {}) })),
+        findings,
+      };
+    },
+  };
 }
 
 export function openCommittee({
@@ -839,7 +597,7 @@ export function openCommittee({
 
   const organizationIntegrity = createOrganizationIntegrity({ store, getWorkStore: () => workStore });
   const governanceService = createGovernanceService({ store, ruleRegistry, now });
-  const organizationModelService = createOrganizationModelService({ store, now });
+  const organizationModelService = createOrganizationModelService({ store, assertActorContext: boundAssertContext });
   const governanceGate = createGovernancePolicyGate({
     store,
     assertContext: boundAssertContext,
@@ -1137,30 +895,30 @@ export function openCommittee({
     // ---- POC-13：Agenda / AgendaItem / Resolution 组织实体化 ----
     createAgenda: (actorContext, input = {}) => {
       const meeting = governanceServiceReadMeeting(input.meetingId);
-      governanceGate.authorize({ actorContext, action: 'governance.meeting.read', committeeId: meeting.committee_id });
+      governanceGate.authorize({ actorContext, action: 'governance.agenda.create', committeeId: meeting.committee_id });
       return organizationModelService.createAgenda({ actorContext, ...input });
     },
     addAgendaItem: (actorContext, input = {}) => {
       const agenda = store.readSnapshot().agendas.find((a) => a.agenda_id === input.agendaId);
       if (!agenda) throw govErrorForMissing('INVALID_INPUT', `议程不存在：${input.agendaId}`);
-      governanceGate.authorize({ actorContext, action: 'governance.meeting.read', committeeId: agenda.committee_id });
+      governanceGate.authorize({ actorContext, action: 'governance.agenda.edit', committeeId: agenda.committee_id });
       return organizationModelService.addAgendaItem({ actorContext, ...input });
     },
     reorderAgendaItems: (actorContext, input = {}) => {
       const agenda = store.readSnapshot().agendas.find((a) => a.agenda_id === input.agendaId);
       if (!agenda) throw govErrorForMissing('INVALID_INPUT', `议程不存在：${input.agendaId}`);
-      governanceGate.authorize({ actorContext, action: 'governance.meeting.read', committeeId: agenda.committee_id });
+      governanceGate.authorize({ actorContext, action: 'governance.agenda.edit', committeeId: agenda.committee_id });
       return organizationModelService.reorderAgendaItems({ actorContext, ...input });
     },
     freezeAgenda: (actorContext, input = {}) => {
       const agenda = store.readSnapshot().agendas.find((a) => a.agenda_id === input.agendaId);
       if (!agenda) throw govErrorForMissing('INVALID_INPUT', `议程不存在：${input.agendaId}`);
-      governanceGate.authorize({ actorContext, action: 'governance.meeting.read', committeeId: agenda.committee_id });
+      governanceGate.authorize({ actorContext, action: 'governance.agenda.freeze', committeeId: agenda.committee_id });
       return organizationModelService.freezeAgenda({ actorContext, ...input });
     },
     amendAgenda: (actorContext, input = {}) => {
       const meeting = governanceServiceReadMeeting(input.meetingId);
-      governanceGate.authorize({ actorContext, action: 'governance.meeting.read', committeeId: meeting.committee_id });
+      governanceGate.authorize({ actorContext, action: 'governance.agenda.amend', committeeId: meeting.committee_id });
       return organizationModelService.amendAgenda({ actorContext, ...input });
     },
     getAgendaView: (actorContext, meetingId) => {
@@ -1171,13 +929,13 @@ export function openCommittee({
     issueResolution: (actorContext, input = {}) => {
       const decision = store.readSnapshot().decisions.find((d) => d.decision_id === input.decisionId);
       if (!decision) throw govErrorForMissing('DECISION_NOT_FOUND', `Decision 不存在：${input.decisionId}`);
-      governanceGate.authorize({ actorContext, action: 'governance.decision.read', committeeId: decision.committee_id });
+      governanceGate.authorize({ actorContext, action: 'governance.resolution.issue', committeeId: decision.committee_id });
       return organizationModelService.issueResolution({ actorContext, ...input });
     },
     supersedeResolution: (actorContext, input = {}) => {
       const resolution = store.readSnapshot().resolutions.find((r) => r.resolution_id === input.resolutionId);
       if (!resolution) throw govErrorForMissing('INVALID_INPUT', `Resolution 不存在：${input.resolutionId}`);
-      governanceGate.authorize({ actorContext, action: 'governance.decision.read', committeeId: resolution.committee_id });
+      governanceGate.authorize({ actorContext, action: 'governance.resolution.supersede', committeeId: resolution.committee_id });
       return organizationModelService.supersedeResolution({ actorContext, ...input });
     },
     getResolution: (actorContext, resolutionId) => {
@@ -1266,6 +1024,10 @@ export function openCommittee({
       }, { now: now() });
       return decision;
     },
+    authorizeReviewCurrent: ({ reviewerPrincipalId, work, action }) => evaluateOrganizationPolicy(store.readSnapshot(), {
+      actorContext: { principalId: reviewerPrincipalId }, action,
+      resource: { type: 'work_package', id: work.workId, dataDomains: ['knowledge'] },
+    }, { now: now() }),
     now,
   });
   runtime.setWorkPackageService(workService);

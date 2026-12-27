@@ -15,6 +15,7 @@
 //   Governance Proposal→Meeting, Vote→Proposal, Decision→Proposal, Mandate→Decision
 
 import { manifestHashOf } from '../knowledge/work/work-store.mjs';
+import { auditOrganizationRelations } from '../governance/organization-integrity.mjs';
 
 /** 审计结果级别。 */
 export const AUDIT_LEVEL = Object.freeze({
@@ -292,64 +293,15 @@ export function auditAuth({ authStore, snapshot }) {
 }
 
 /**
- * 审计 Governance 引用完整性。
+ * 审计 Governance / POC-13 组织引用完整性（与 organizationModel.integrity 共用同一模块）。
  */
 export function auditGovernance(snapshot) {
-  const out = [];
-  const meetings = new Map((snapshot.meetings ?? []).map((m) => [m.meeting_id, m]));
-  const proposals = new Map((snapshot.proposals ?? []).map((p) => [p.proposal_id, p]));
-  const mandates = new Map((snapshot.mandates ?? []).map((m) => [m.mandate_id, m]));
-  const decisions = new Map((snapshot.decisions ?? []).map((d) => [d.decision_id, d]));
-
-  // Proposal → Meeting
-  for (const p of snapshot.proposals ?? []) {
-    if (p.meeting_id && !meetings.has(p.meeting_id)) {
-      out.push(finding({
-        domain: AUDIT_DOMAIN.GOVERNANCE, level: AUDIT_LEVEL.ERROR,
-        code: 'GOVERNANCE_PROPOSAL_MEETING_MISSING',
-        message: `提案 ${p.proposal_id} 指向不存在的会议 ${p.meeting_id}`,
-        details: { proposalId: p.proposal_id, meetingId: p.meeting_id },
-      }));
-    }
-  }
-
-  // Vote → Proposal
-  for (const v of snapshot.votes ?? []) {
-    if (v.proposal_id && !proposals.has(v.proposal_id)) {
-      out.push(finding({
-        domain: AUDIT_DOMAIN.GOVERNANCE, level: AUDIT_LEVEL.ERROR,
-        code: 'GOVERNANCE_VOTE_PROPOSAL_MISSING',
-        message: `表决 ${v.vote_id} 指向不存在的提案 ${v.proposal_id}`,
-        details: { voteId: v.vote_id, proposalId: v.proposal_id },
-      }));
-    }
-  }
-
-  // Decision → Proposal
-  for (const d of snapshot.decisions ?? []) {
-    if (d.proposal_id && !proposals.has(d.proposal_id)) {
-      out.push(finding({
-        domain: AUDIT_DOMAIN.GOVERNANCE, level: AUDIT_LEVEL.ERROR,
-        code: 'GOVERNANCE_DECISION_PROPOSAL_MISSING',
-        message: `决议 ${d.decision_id} 指向不存在的提案 ${d.proposal_id}`,
-        details: { decisionId: d.decision_id, proposalId: d.proposal_id },
-      }));
-    }
-  }
-
-  // Mandate → Decision（basis）
-  for (const m of snapshot.mandates ?? []) {
-    if (m.basis_decision_id && !decisions.has(m.basis_decision_id)) {
-      out.push(finding({
-        domain: AUDIT_DOMAIN.GOVERNANCE, level: AUDIT_LEVEL.ERROR,
-        code: 'GOVERNANCE_MANDATE_DECISION_MISSING',
-        message: `Mandate ${m.mandate_id} 的依据决议 ${m.basis_decision_id} 不存在`,
-        details: { mandateId: m.mandate_id, decisionId: m.basis_decision_id },
-      }));
-    }
-  }
-
-  return out;
+  return auditOrganizationRelations({ snapshot, includeWork: false }).map((f) => ({
+    ...f,
+    domain: AUDIT_DOMAIN.GOVERNANCE,
+    level: AUDIT_LEVEL.ERROR,
+    code: f.code.startsWith('GOVERNANCE_') ? f.code : `GOVERNANCE_${f.code}`,
+  }));
 }
 
 /**
@@ -382,11 +334,11 @@ export function auditWork({ workStore, runStore = null, knowledgeStore = null, a
     const criteria = Array.isArray(w.acceptanceCriteria) ? w.acceptanceCriteria : [];
     const unmet = criteria.filter((c) => c.required && c.status !== 'satisfied');
     if (['review_required', 'completed'].includes(w.status) && unmet.length > 0) {
-      out.push({
-        domain: AUDIT_DOMAIN.WORK, code: 'WORK_ACCEPTANCE_CRITERIA_UNMET', severity: 'error',
+      out.push(finding({
+        domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.ERROR, code: 'WORK_ACCEPTANCE_CRITERIA_UNMET',
         message: `WorkPackage ${w.workId} 进入 ${w.status} 但 Acceptance Criteria 未满足`,
         details: { workId: w.workId, unmet: unmet.map((c) => c.criterionId) },
-      });
+      }));
     }
     if (w.contextManifestId) {
       const m = typeof workStore.getManifest === 'function' ? workStore.getManifest(w.contextManifestId) : null;
@@ -488,7 +440,21 @@ export function runIntegrityAudit({
   if (knowledgeStore) findings.push(...auditKnowledge({ knowledgeStore, contentStore }));
   if (authStore) findings.push(...auditAuth({ authStore, snapshot }));
   findings.push(...auditGovernance(snapshot));
-  if (workStore) findings.push(...auditWork({ workStore, runStore, knowledgeStore, artifactLookup }));
+  if (workStore) {
+    findings.push(...auditOrganizationRelations({
+      snapshot, workStore, includeOrganization: false, includeWork: true,
+    }));
+    try {
+      findings.push(...auditWork({ workStore, runStore, knowledgeStore, artifactLookup }));
+    } catch {
+      findings.push(finding({
+        domain: AUDIT_DOMAIN.WORK, level: AUDIT_LEVEL.ERROR,
+        code: 'WORK_AUDIT_DEPENDENCY_UNAVAILABLE',
+        message: 'Work Store 审计依赖不可用，无法完成完整性检查',
+        details: { dependency: 'workStore' },
+      }));
+    }
+  }
 
   const errors = findings.filter((f) => f.level === AUDIT_LEVEL.ERROR);
   const warns = findings.filter((f) => f.level === AUDIT_LEVEL.WARN);
