@@ -93,6 +93,20 @@ function requireNonNegativeInt(value, field) {
   return value;
 }
 
+function requirePositiveInt(value, field) {
+  if (!Number.isInteger(value) || value < 1) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 必须是正整数`, { field, value });
+  }
+  return value;
+}
+
+function requireSha256(value, field) {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) {
+    throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 必须是 64 位小写十六进制 SHA-256`, { field });
+  }
+  return value;
+}
+
 function requireIsoString(value, field) {
   if (typeof value !== 'string' || value.trim() === '') {
     throw domainError(ORG_ERROR.INVALID_INPUT, `${field} 必须是 ISO 时间字符串`, { field });
@@ -394,9 +408,9 @@ export function validatePayload(eventType, payload, schemaVersion = EVENT_SCHEMA
         agendaId: requireNonEmptyString(p.agendaId, 'agendaId'),
         meetingId: requireNonEmptyString(p.meetingId, 'meetingId'),
         committeeId: requireNonEmptyString(p.committeeId, 'committeeId'),
-        revision: requireNonNegativeInt(p.revision, 'revision'),
-        status: requireEnum(p.status, ['draft', 'frozen', 'amended'], 'status'),
-        contentHash: requireNonEmptyString(p.contentHash, 'contentHash'),
+        revision: requirePositiveInt(p.revision, 'revision'),
+        status: requireEnum(p.status, ['draft', 'frozen'], 'status'),
+        contentHash: requireSha256(p.contentHash, 'contentHash'),
         ...(p.createdBy === undefined ? {} : { createdBy: requireNonEmptyString(p.createdBy, 'createdBy') }),
         ...(p.supersedesAgendaId === undefined ? {} : { supersedesAgendaId: requireNullableString(p.supersedesAgendaId, 'supersedesAgendaId') }),
       };
@@ -405,7 +419,7 @@ export function validatePayload(eventType, payload, schemaVersion = EVENT_SCHEMA
       return {
         agendaId: requireNonEmptyString(p.agendaId, 'agendaId'),
         agendaItemId: requireNonEmptyString(p.agendaItemId, 'agendaItemId'),
-        sequence: requireNonNegativeInt(p.sequence, 'sequence'),
+        sequence: requirePositiveInt(p.sequence, 'sequence'),
         title: requireNonEmptyString(p.title, 'title'),
         description: requireNullableString(p.description, 'description'),
         itemType: requireEnum(p.itemType, ['report', 'discussion', 'deliberation', 'vote'], 'itemType'),
@@ -422,7 +436,7 @@ export function validatePayload(eventType, payload, schemaVersion = EVENT_SCHEMA
       return {
         agendaId: requireNonEmptyString(p.agendaId, 'agendaId'),
         meetingId: requireNonEmptyString(p.meetingId, 'meetingId'),
-        contentHash: requireNonEmptyString(p.contentHash, 'contentHash'),
+        contentHash: requireSha256(p.contentHash, 'contentHash'),
       };
 
     case 'AgendaAmended':
@@ -431,8 +445,8 @@ export function validatePayload(eventType, payload, schemaVersion = EVENT_SCHEMA
         meetingId: requireNonEmptyString(p.meetingId, 'meetingId'),
         committeeId: requireNonEmptyString(p.committeeId, 'committeeId'),
         supersedesAgendaId: requireNonEmptyString(p.supersedesAgendaId, 'supersedesAgendaId'),
-        revision: requireNonNegativeInt(p.revision, 'revision'),
-        contentHash: requireNonEmptyString(p.contentHash, 'contentHash'),
+        revision: requirePositiveInt(p.revision, 'revision'),
+        contentHash: requireSha256(p.contentHash, 'contentHash'),
         ...(p.createdBy === undefined ? {} : { createdBy: requireNonEmptyString(p.createdBy, 'createdBy') }),
       };
 
@@ -446,8 +460,8 @@ export function validatePayload(eventType, payload, schemaVersion = EVENT_SCHEMA
         agendaItemId: requireNullableString(p.agendaItemId, 'agendaItemId'),
         title: requireNonEmptyString(p.title, 'title'),
         body: requireNonEmptyString(p.body, 'body'),
-        contentHash: requireNonEmptyString(p.contentHash, 'contentHash'),
-        version: requireNonNegativeInt(p.version, 'version'),
+        contentHash: requireSha256(p.contentHash, 'contentHash'),
+        version: requirePositiveInt(p.version, 'version'),
         ...(p.createdBy === undefined ? {} : { createdBy: requireNonEmptyString(p.createdBy, 'createdBy') }),
         ...(p.supersedesResolutionId === undefined ? {} : { supersedesResolutionId: requireNullableString(p.supersedesResolutionId, 'supersedesResolutionId') }),
       };

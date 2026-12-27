@@ -59,7 +59,7 @@ function normalizeCriteria(input = []) {
  * @param {function} [deps.getRunStatus] (runId) => { status } | null（注入运行时查询）
  * @param {function} [deps.now]
  */
-export function createWorkService({ store, getRunStatus = null, artifactVerifier = null, artifactSnapshot = null, toolInvocationLookup = null, modelRequestLookup = null, modelEvidenceCollector = null, sourceVerifier = null, authorizeReview = null, getMembership = null, now = () => Date.now() }) {
+export function createWorkService({ store, getRunStatus = null, artifactVerifier = null, artifactSnapshot = null, toolInvocationLookup = null, modelRequestLookup = null, modelEvidenceCollector = null, sourceVerifier = null, authorizeReview = null, authorizeReviewCurrent = null, getMembership = null, now = () => Date.now() }) {
   function iso() { return new Date(now()).toISOString(); }
 
   function requireWork(workId) {
@@ -889,6 +889,15 @@ export function createWorkService({ store, getRunStatus = null, artifactVerifier
       const reviewerMembership = getMembership({ principalId: review.reviewerPrincipalId, committeeId: work.committeeId });
       if (!reviewerMembership || reviewerMembership.status !== 'active') {
         throw workError(WORK_ERROR.REVIEWER_NOT_MEMBER, '复核人 Membership 已失效，旧复核记录不能用于完成', { workId, reviewId });
+      }
+    }
+    // POC-13.1：完成时必须再次核验 Reviewer 当前的 knowledge.work.review 授权（active/未过期/同委员会/动作覆盖）
+    if (typeof authorizeReviewCurrent === 'function') {
+      const current = authorizeReviewCurrent({ reviewerPrincipalId: review.reviewerPrincipalId, work, action: 'knowledge.work.review' });
+      if (!current || current.outcome !== 'allow') {
+        throw workError(WORK_ERROR.REVIEW_UNAUTHORIZED, '复核人当前授权已失效，旧复核记录不能用于完成', {
+          workId, reviewId, reasonCodes: current?.reasonCodes ?? [],
+        });
       }
     }
     const currentCriteriaHash = evidence ? evidence.snapshot.criteria.definitionHash : criteriaDefinitionHash(work);

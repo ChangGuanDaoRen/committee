@@ -391,7 +391,7 @@ CREATE TABLE IF NOT EXISTS org_projection_agenda (
   meeting_id            TEXT NOT NULL,
   committee_id          TEXT NOT NULL,
   revision              INTEGER NOT NULL CHECK (revision >= 1),
-  status                TEXT NOT NULL CHECK (status IN ('draft', 'frozen', 'amended')),
+  status                TEXT NOT NULL CHECK (status IN ('draft', 'frozen')),
   content_hash          TEXT NOT NULL,
   supersedes_agenda_id  TEXT,
   frozen_at             TEXT,
