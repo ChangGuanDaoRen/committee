@@ -8,7 +8,7 @@
   1. `43e18ca` fix(poc-13-2): fail-closed date and work store integrity checks
   2. `7621806` test(poc-13-2): cover fail-closed authority, dependencies and scope orphans
   3. `4b198a4` docs(poc-13-2): sync ADR-164, architecture, runbook, demo and report
-- 最终 HEAD：待填
+- 最终 HEAD：`1527f78a1b3bbfd58e4a03a3bef03602e1903739`（仅追加本报告读数，无代码变更；4. `1527f78` docs(poc-13-2): record test and CI readings）
 - 范围：仅修复 POC-13.1 引入或回退的审计可靠性问题；不新增业务功能、不进入 POC-14、不开启多 Agent 并行、生产锁定不变。
 
 ## 2. 修复项与依据
