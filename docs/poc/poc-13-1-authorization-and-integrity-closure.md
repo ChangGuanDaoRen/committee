@@ -4,13 +4,15 @@
 
 - 起点基线：`a5fa655d69b8da81f35066a29e74418002a01eeb`（POC-13 代码完成点 `6eabb42`）
 - 分支：`feat/poc-13-1-authorization-and-integrity-closure`（已推送，本地=远程）
-- 最终 HEAD：`be782e96693737c4021afce2914d31fb9f7f6bb3`
+- 代码完成 HEAD：`be782e96693737c4021afce2914d31fb9f7f6bb3`（CI 在此 HEAD 运行）
+- 最终 HEAD：`960f63b`（仅追加本报告读数，无代码变更）
 - 相对基线的 5 个逻辑提交：
   1. `bce71ee` feat(poc-13-1): separate agenda/resolution write actions
   2. `96c59cc` feat(poc-13-1): unify fail-closed organization integrity audit
   3. `82aba96` fix(poc-13-1): tighten org event payload and current review authority
   4. `066561d` test(poc-13-1): cover authorization, integrity and migration closure
   5. `be782e9` docs(poc-13-1): sync architecture, ADRs, runbook and demo
+  6. `960f63b` docs(poc-13-1): record test and CI readings
 
 ## 2. 修复项
 
