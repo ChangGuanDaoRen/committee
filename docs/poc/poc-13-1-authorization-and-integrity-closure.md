@@ -3,9 +3,14 @@
 ## 1. 分支与提交
 
 - 起点基线：`a5fa655d69b8da81f35066a29e74418002a01eeb`（POC-13 代码完成点 `6eabb42`）
-- 分支：`feat/poc-13-1-authorization-and-integrity-closure`
-- 最终 HEAD：待填
-- 提交清单：待填
+- 分支：`feat/poc-13-1-authorization-and-integrity-closure`（已推送，本地=远程）
+- 最终 HEAD：`be782e96693737c4021afce2914d31fb9f7f6bb3`
+- 相对基线的 5 个逻辑提交：
+  1. `bce71ee` feat(poc-13-1): separate agenda/resolution write actions
+  2. `96c59cc` feat(poc-13-1): unify fail-closed organization integrity audit
+  3. `82aba96` fix(poc-13-1): tighten org event payload and current review authority
+  4. `066561d` test(poc-13-1): cover authorization, integrity and migration closure
+  5. `be782e9` docs(poc-13-1): sync architecture, ADRs, runbook and demo
 
 ## 2. 修复项
 
@@ -38,13 +43,13 @@
 
 ## 3. 验收读数
 
-- 全量非 Docker 测试：待填
-- POC-13 专项与新增测试：待填
-- Demo poc10–poc13：待填
-- `npm run audit:legacy`：ok=true, findings=[]
-- `npm run security:posture`：security_ready_for_review；关键锁定状态保持 ROOT NOT ENROLLED / NO FORMAL GOVERNANCE RULE ACTIVATED / PRODUCTION IMPORT LOCKED / sqlite_encryption_unavailable；`production_readiness=not_ready`。
-- CI：待填
-- Docker 既有真实失败：待填
+- 全量非 Docker 测试（`node scripts/test-non-docker.mjs`，`--test-concurrency=1`）：**1531 tests / 1525 pass / 0 fail / 6 skipped**（基线 1517 / 1511 pass / 0 fail / 6 skipped；新增 14 项，未新增 skip，未放宽断言）。
+- POC-13 专项与新增测试：OM1–OM16 16/16；OA1–OA3 3/3；OIC1–OIC5 5/5；PM1–PM4 4/4；RV7 1/1；EV13 1/1；治理/领域/工作包回归 274/274。
+- Demo poc10–poc13（15 个 Demo）：退出码全部 0；POC-13 Demo 第 8 步演示只读 Mandate 被拒（`AUTH_POLICY_DENIED`），第 16 步演示议程 `committee_id` 篡改后 `ok=false`，第 17 步投影重建后恢复 `ok=true`。
+- `npm run audit:legacy`：ok=true, findings=[]。
+- `npm run security:posture`：`security_ready_for_review`；关键锁定状态保持 ROOT NOT ENROLLED / NO FORMAL GOVERNANCE RULE ACTIVATED / PRODUCTION IMPORT LOCKED / sqlite_encryption_unavailable；`production_readiness=not_ready`。
+- Non-Docker CI：https://github.com/ChangGuanDaoRen/committee/actions/runs/52039533777 （手动触发；Windows non-docker `160904759285` success，含原生沙箱 12 判据与 AppContainer 实测；Linux non-docker `160904759481` success；Docker scope notice `160904759581` success）。push 触发同 HEAD run `52039491888` 同样 Linux/Docker notice success。
+- Docker CI（poc09-ci.yml）：https://github.com/ChangGuanDaoRen/committee/actions/runs/52039491830 — Windows platform (DPAPI) `160904624501` success；Linux unit + integration `160904624847` failure（Sub-suites，既有 DW9/DW10）；Linux Docker real containers `160904624903` failure（Sandbox isolation verification，既有 DNS 未隔离 / `/proc/1/root/etc/shadow` 可见 / rootfs UNKNOWN）。上述真实失败原样保留，未跳过、未修绿、未放宽断言。
 
 ## 4. 对照 POC-13 任务书 15 条完成标准
 
