@@ -17,3 +17,8 @@
 
 ## 未验证
 真实 Root Enrollment、正式 Governance Activation、Production Import、SQLite 加密、真实 Vault 写入、真实商业模型 API、跨机器 Windows 安全边界、Runtime Supervisor Resume 均未验证；`production_readiness=not_ready`。
+
+## POC-13.1 收口
+- 统一完整性审计模块 `src/governance/organization-integrity.mjs`；Work Store 依赖失败 `WORK_AUDIT_DEPENDENCY_UNAVAILABLE` fail-closed；公开 API 仅范围审计。
+- 治理写动作独立（ADR-161），领域服务入口要求可信 ActorContext。
+- `workService.complete()` 复核当前 review 授权；撤销 Mandate/Membership 后旧 Review 失效。

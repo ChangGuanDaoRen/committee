@@ -10,3 +10,6 @@ Accepted（POC-13）
 
 ## 理由
 组织模型实体化后，关系断裂、Hash 不一致与跨委员会引用错误必须可检测且可审计，同时不引入新的事实源或静默修复。
+
+## POC-13.1 修订
+- 关系完整性检查统一由 `src/governance/organization-integrity.mjs` 提供；公开 API 仅范围审计（`committeeId` 必填），全局审计仅维护者通道；Work Store 依赖失败 fail-closed（ADR-162）。

@@ -16,6 +16,11 @@
 - `basisResolutionId` 必须存在且 `issued`、同委员会，并与 `basisDecisionId` 一致；不一致直接 `AUTH_MANDATE_INVALID_FIELDS`。
 - Chair 只是职务身份；没有 Mandate 的 Chair 无法执行治理动作。
 
+## 3.1 读写动作分离（POC-13.1）
+- 写：`governance.agenda.create` / `governance.agenda.edit` / `governance.agenda.freeze` / `governance.agenda.amend` / `governance.resolution.issue` / `governance.resolution.supersede`。
+- 读：`governance.meeting.read` / `governance.decision.read` / `governance.minutes.read`。
+- 仅持读动作的 Mandate 不能执行上述任何写操作；领域服务入口要求可信 ActorContext，不接受输入自报 `actorRef`。
+
 ## 4. 会议纪要（Minutes）
 - `draftMinutes` 可带 `agendaId`、`agendaItemIds`、`proposalIds`、`resolutionIds`，必须同会议同委员会；跨会议/跨委员会引用拒绝（`GOVERNANCE_MINUTES_REFERENCE_INVALID`）。
 
@@ -24,7 +29,7 @@
 
 ## 6. 只读视图与审计
 - `queries.organization.committeeOverview(actorContext, { committeeId })` 需要 `organization.committee.read`；返回成员与历史、职务、主席、Mandate、会议、议程、提案、表决、决策、决议、纪要、工作包与 `relationshipSummary`。
-- `organizationModel.integrity(actorContext, { committeeId })` 只读审计，不修复、不删除；范围审计只报告该委员会问题，范围外异常不泄露；全局审计用 `organizationModel.integrity(actorContext, {})`。
+- `organizationModel.integrity(actorContext, { committeeId })` 只读审计，不修复、不删除；公开 API 仅允许范围审计，必须显式传 `committeeId`，不返回范围外详情；内部审计由 `queries.integrityAudit()`（维护者通道）执行全局检查。
 
 ## 7. 数据迁移
 - Org Store schema 5→6、Work Store 6→7 自动迁移补列；历史行保持 `null` / 空数组，不伪造历史关联。

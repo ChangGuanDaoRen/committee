@@ -42,7 +42,7 @@ Chair ≠ Authority、层级不隐式继承、Resolution 不自动签发 Mandate
 7. **Minutes 关联**：`agendaId`、`agendaItemIds`、`proposalIds`、`resolutionIds` 必须真实存在且同会议同委员会；Hash、批准不可改、更正新版本语义保持不变。
 8. **WorkPackage 组织引用**：`resolutionId` / `agendaItemId` / `mandateId` 必须属于当前委员会；Resolution 必须 `issued`；Mandate 必须 `active` 且在有效期内；Resolution 与 AgendaItem 必须同会议；Mandate 来源 Resolution 若存在必须一致。
 9. **Committee Overview**：`queries.organization.committeeOverview(actorContext, { committeeId })` 按 `organization.committee.read` 授权返回成员/历史/职务/主席/授权/会议/议程/提案/表决/决策/决议/纪要/工作包与 `relationshipSummary`。
-10. **关系完整性审计**：`organizationModel.integrity(actorContext, { committeeId })` 只读审计委员会父子环、Membership/Principal、Role 语义键唯一、Agenda/AgendaItem/Resolution 归属与 Hash、Meeting 议程绑定、Minutes 关联、WorkPackage 组织引用与 Review 绑定；支持全局与范围审计，范围外异常不泄露。
+10. **关系完整性审计**：`organizationModel.integrity(actorContext, { committeeId })` 只读审计委员会父子环、Membership/Principal、Role 语义键唯一、Agenda/AgendaItem/Resolution 归属与 Hash、Meeting 议程绑定、Minutes 关联、WorkPackage 组织引用与 Review 绑定；公开 API 仅支持范围审计，必须显式传 `committeeId`，范围外异常不泄露；全局内部审计仅由维护者通道 `queries.integrityAudit()` 执行。
 
 ## 四、事件、投影与版本兼容
 

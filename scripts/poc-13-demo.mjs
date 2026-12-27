@@ -11,6 +11,7 @@ import path from 'node:path';
 import { openCommittee, MODES } from '../src/index.mjs';
 import { CANDIDATE_SIMPLE_MAJORITY_V1_REF as REF } from '../src/governance/policy/candidate-simple-majority-v1.mjs';
 import { createFakeObsidianCli, createFakeVault } from '../src/knowledge/providers/obsidian-cli/testing/fake-obsidian-cli.mjs';
+import { openDatabase } from '../src/persistence/database-adapter.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poc13-demo-'));
 const steps = [];
@@ -52,7 +53,6 @@ try {
     .find((r) => r.committee_id === seed.committeeId && r.semantic_key === 'committee.chair');
   c.commands.assignRole(root, { membershipId: p1Membership, roleDefinitionId: chairRole.role_definition_id, assignedBy: seed.rootPrincipal });
   const p1 = await c.authenticator.authenticate({ principalId: 'p1' });
-  const p2 = await c.authenticator.authenticate({ principalId: 'p2' });
   const agent = await c.authenticator.authenticate({ principalId: 'agent-1' });
   const reviewer = await c.authenticator.authenticate({ principalId: 'reviewer-1' });
   record('Principal / Membership / RoleAssignment', 'p1 被任命为 Chair（committee.chair 语义）');
@@ -74,6 +74,8 @@ try {
     'governance.meeting.attendance.record', 'governance.meeting.close', 'governance.meeting.read',
     'governance.proposal.submit', 'governance.proposal.read', 'governance.vote.open',
     'governance.vote.cast', 'governance.vote.close', 'governance.vote.read', 'governance.decision.read',
+    'governance.agenda.create', 'governance.agenda.edit', 'governance.agenda.freeze', 'governance.agenda.amend',
+    'governance.resolution.issue', 'governance.resolution.supersede',
     'governance.minutes.draft', 'governance.minutes.approve', 'governance.minutes.read',
   ];
   const issueMandate = (input) => c.commands.issueMandate(root, {
@@ -85,8 +87,13 @@ try {
   });
   issueMandate({ granteePrincipalId: 'p1', committeeId: seed.committeeId, membershipId: p1Membership, actions: govActions });
   issueMandate({ granteePrincipalId: 'p2', committeeId: seed.committeeId, membershipId: p2Membership, actions: govActions });
+  issueMandate({ granteePrincipalId: 'reviewer-1', committeeId: seed.committeeId, membershipId: reviewerMembership, actions: govActions });
+  const p2 = await c.authenticator.authenticate({ principalId: 'p2' });
   issueMandate({ granteePrincipalId: 'agent-1', committeeId: seed.committeeId, membershipId: agentMembership, actions: govActions });
-  record('显式 Mandate', 'p1 / p2 / agent-1 获得治理动作授权');
+  c.commands.registerPrincipal(root, { principalId: 'reader-1', kind: 'agent', displayName: '只读成员' });
+  const readerMembership = c.commands.grantMembership(root, { principalId: 'reader-1', committeeId: seed.committeeId }).payload.membershipId;
+  issueMandate({ granteePrincipalId: 'reader-1', committeeId: seed.committeeId, membershipId: readerMembership, actions: govActions });
+  record('显式 Mandate', 'p1 / p2 / agent-1 / reviewer-1 获得治理动作授权');
 
   // 5. 父委员会主席不能自动操作下级委员会
   let crossCommitteeDenied = false;
@@ -113,18 +120,35 @@ try {
   c.governance.recordAttendance(p1, { meetingId, membershipId: p1Membership });
   c.governance.recordAttendance(p2, { meetingId, membershipId: p2Membership });
   c.governance.recordAttendance(agent, { meetingId, membershipId: agentMembership });
-  record('会议出席', 'p1 / p2 / agent-1 登记出席');
+  c.governance.recordAttendance(reviewer, { meetingId, membershipId: reviewerMembership });
+  record('会议出席', 'p1 / p2 / agent-1 / reviewer-1 / reader-1 登记出席');
 
   // 7. Proposal / Vote / Decision
-  const mandateCountBeforeDecision = c.__internal.store.readSnapshot().mandates.length;
   const proposal = c.governance.submitProposal(p1, { meetingId, title: '授权执行提案', proposalType: 'general' });
   const vote = c.governance.openVote(p1, { proposalId: proposal.proposalId });
+
   c.governance.castVote(p1, { voteId: vote.voteId, choice: 'for' });
+  c.governance.castVote(reviewer, { voteId: vote.voteId, choice: 'for' });
   c.governance.castVote(p2, { voteId: vote.voteId, choice: 'for' });
   c.governance.castVote(agent, { voteId: vote.voteId, choice: 'for' });
   const closed = c.governance.closeVote(p1, { voteId: vote.voteId });
   if (closed.outcome !== 'adopted') throw new Error(`表决未通过：${closed.outcome}`);
-  record('表决与决策', `outcome=${closed.outcome} decision=${closed.decisionId}`);
+
+  // POC-13.1：撤销 reader-1 治理 Mandate，改签只含读动作的 Mandate，验证读写分离。
+  const readerMandate = c.__internal.store.readSnapshot().mandates.find((m) => m.grantee_principal_id === 'reader-1' && m.status === 'active');
+  const activeMandatesAfterDecision = c.__internal.store.readSnapshot().mandates.filter((m) => m.status === 'active').length;
+  c.commands.revokeMandate(root, { mandateId: readerMandate.mandate_id, reason: 'POC-13.1 读写分离演示' });
+  issueMandate({
+    granteePrincipalId: 'reader-1', committeeId: seed.committeeId, membershipId: readerMembership,
+    actions: ['organization.committee.read', 'governance.meeting.read', 'governance.decision.read'],
+  });
+  const reader = await c.authenticator.authenticate({ principalId: 'reader-1' });
+  let readonlyWriteDenied = false;
+  try { c.governance.createAgenda(reader, { meetingId }); }
+  catch (e) { readonlyWriteDenied = e.code === 'AUTH_POLICY_DENIED'; }
+  if (!readonlyWriteDenied) throw new Error('只读 Mandate 未被拒绝执行 agenda.create');
+  record('治理读写动作分离', 'reader-1 仅有 read 动作，agenda.create 返回 AUTH_POLICY_DENIED');
+  record('表决与决策', `outcome=${closed.outcome} decision=${closed.decisionId} activeMandates=${activeMandatesAfterDecision}`);
 
   // 8. Decision / Resolution（adopted 不等于 Mandate 生效）
   const res1 = c.governance.issueResolution(p1, {
@@ -134,7 +158,7 @@ try {
     decisionId: closed.decisionId, title: '正式决议（更正）', body: '批准执行提案并补充范围',
     supersedesResolutionId: res1.resolutionId,
   });
-  if (c.__internal.store.readSnapshot().mandates.length !== mandateCountBeforeDecision) {
+  if (c.__internal.store.readSnapshot().mandates.filter((m) => m.status === 'active').length !== activeMandatesAfterDecision) {
     throw new Error('Decision / Resolution 不应自动签发 Mandate');
   }
   record('Decision→Resolution', `v1 superseded，v2=${res2.resolutionId}；未自动生成 Mandate`);
@@ -225,6 +249,18 @@ try {
   const overview = c.queries.organization.committeeOverview(agent, { committeeId: seed.committeeId });
   const integrity = c.organizationModel.integrity(agent, { committeeId: seed.committeeId });
   if (!integrity.ok) throw new Error(`完整性审计失败：${JSON.stringify(integrity.problems)}`);
+  // 故意把议程 projection 的 committee_id 改成范围外，范围审计必须 fail-closed。
+  const rawDb = openDatabase(path.join(dir, 'org.db'));
+  try {
+    rawDb.run("UPDATE org_projection_agenda SET committee_id = 'cmt-other' WHERE agenda_id = ?", opened.agendaId);
+  } finally { rawDb.close(); }
+  const tampered = c.organizationModel.integrity(agent, { committeeId: seed.committeeId });
+  if (tampered.ok) throw new Error('投影篡改未被完整性审计发现');
+  record('Integrity fail-closed', `篡改后 ok=${tampered.ok} problems=${tampered.problems.map((p) => p.type).join(',')}`);
+  const rawDbRestore = openDatabase(path.join(dir, 'org.db'));
+  try {
+    rawDbRestore.run('UPDATE org_projection_agenda SET committee_id = ? WHERE agenda_id = ?', seed.committeeId, opened.agendaId);
+  } finally { rawDbRestore.close(); }
   const viewBefore = c.governance.getAgendaView(p1, meetingId);
   c.__internal.store.rebuildProjection();
   const viewAfter = c.governance.getAgendaView(p1, meetingId);
